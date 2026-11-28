@@ -37,7 +37,7 @@ require (
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
-	google.golang.org/grpc v1.84.0
+	google.golang.org/grpc v1.85.0
 	gvisor.dev/gvisor v0.0.0-20261005183124-7d7fec1ac6f4
 	k8s.io/kubelet v0.37.3
 	oras.land/oras-go/v2 v2.7.0
