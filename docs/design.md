@@ -67,7 +67,16 @@ Packages (sibling layering, see [development.md](development.md) "Layout"):
   (installed), seeds the per-VM OVMF vars copy, talks QMP (status, powerdown, events),
   captures the serial console to a file, listens on AF_VSOCK for `READY=1` from the guest
   (`vmm.notify_socket` credential). `internal/tpm` runs the per-VM swtpm process,
-  `internal/runtime/proc` supervises both.
+  `internal/runtime/proc` supervises both. Every QEMU runs under its own seccomp filter
+  (`-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`)
+  plus vm-manager's `io_uring_setup` denial, and when vm-manager runs as root (the chart's
+  pod) QEMU and swtpm of each VM run as a user of their own (`--vm-uid-base`, one uid per
+  VM, one group per network), started that way rather than dropping privileges
+  themselves (`-run-with user=` would be killed by `elevateprivileges=deny`), with no
+  capability in any set and `no_new_privs`. The VM's user owns only what its processes
+  write (disk, variable store, console, `tpm/`, `run/`); vm-manager's own files of the VM
+  stay root's, and the network socket is open to the network's group alone
+  (`internal/vm/isolation.go`).
 - `internal/network`: one gvisor-tap-vsock `VirtualNetwork` per network (subnet, gateway,
   DHCP static leases keyed by the VM MAC, DNS, NAT to host, `GatewayVirtualIPs` including
   169.254.169.254). QEMU attaches with `-netdev stream,addr.type=unix`. `Listen` serves IMDS

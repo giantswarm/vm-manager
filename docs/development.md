@@ -36,7 +36,7 @@ the mode-4110 files mkosi leaves, which the user namespace's root can read. A pl
 development host and `go test` gets a 45 m ceiling. A host without `/dev/kvm`,
 `/dev/vhost-vsock`, `qemu-system-x86_64`, `swtpm` 0.8+, OVMF (Arch `edk2-ovmf` or Ubuntu
 `ovmf`), `sfdisk` or the artifacts skips with a message naming what is missing
-(`e2e/doc.go`); ssh into the guests is dialed over AF_VSOCK from Go, so no ssh client or
+(`e2e/doc.go`), and `TestHostIsolation` skips without Docker; ssh into the guests is dialed over AF_VSOCK from Go, so no ssh client or
 `systemd-ssh-proxy` is needed. Every test prints its timings as `<name>_seconds=` lines; the numbers
 below are the last full run on the development host.
 
@@ -48,6 +48,7 @@ below are the last full run on the development host.
 | `TestNetworkIMDSOverlappingCIDRs` | `vm-manager serve` through `/mcp` with `--attestation=verify` in learn mode | two networks with one CIDR, a VM with its own user-data on each at the same address: each applied its own user-data and reads its own instance id and hostname from the IMDS every time, both attest with their own keys | 60 s for two VMs |
 | `TestNetworkIMDSUserDataGone` | MCP with `--attestation=verify` in learn mode | attested user-data applied by Ignition, then consumed: `userDataConsumedAt` recorded, no file below the VM's state directory holds it, `/user-data` answers 410 from the guest; after `reboot_vm` the boot attests again, Ignition stays idle, what it wrote is there and `/user-data` is still 410 | 46 s |
 | `TestIgnition` | MCP | user-data as Ignition JSON: the first installed boot applies its files and unit from the initrd stages, a reboot leaves Ignition idle | first installed boot |
+| `TestHostIsolation` | `vm-manager serve` as root in its container image built from the Dockerfile (`--launcher process`, the chart's security context), through MCP | two VMs on two networks reach READY=1; from `/proc/<pid>/status` each VM's QEMU and swtpm run as the VM's own uid and group, distinct per VM, with every capability set empty, `NoNewPrivs`, QEMU under two seccomp filters (its `-sandbox` and the io_uring denial) and its network's group; as one VM's user inside the container, the other VM's variable store, vTPM state, disk, network socket and processes and vm-manager's record and key of the VM itself are out of reach | VM boot times as `TestNetworkIMDS` |
 | `TestPersistentEtc` | MCP | a file and an enabled unit in `/etc` survive `reboot_vm`; host key and machine ID unchanged; var unmounted cleanly (no `recovering journal`); a reboot from inside the guest comes back ready as a new QEMU process | `reboot_to_ready_seconds=11` |
 | `TestKubernetesSysext` | MCP | lockdown at integrity (root cannot open `/dev/port`) and `kptr_restrict` 1 (zeros in `/proc/net/unix` without `CAP_SYSLOG`); `vm-kubernetes.service` pulls the sysext, merges it, containerd and kubelet up, PCR 13 equals `policy.json`, the root's and the sysext's verity devices verified by the kernel, the Cilium CNI sysext's `cilium-cni` executes from `/usr/lib/cni`, cgroup2 is at `/sys/fs/cgroup` and its sysctl drop-in sets `rp_filter` 0 on `all` and on a new `lxc*` link; with IPE, a copy of `cilium-cni` in `/opt/cni/bin` is refused, a sysext file executes but is refused as a kernel module and firmware by IPE and as a kexec image (by `kexec_load_disabled`, before IPE) while the base root's modules load | `kubernetes_pull_seconds=2`, `kubernetes_unit_seconds=2.7` |
 | `TestIPE` | QEMU directly, as `TestInstallBoot`, with the image certificate in the VM's db | the IPE policy active and enforcing, the certificate on `.platform`, the root opened with its signature; a copy of an image binary does not run from `/var/tmp`, `/etc`, `/run`, `/tmp` or `/root`, nor does a script on var (bash reading it does); no `CAP_MAC_ADMIN` anywhere, usermode helpers included, so root can neither switch enforcement off (a core_pattern helper tries) nor load a policy; the policy, from the initrd's `/run/ipe`, pins every operation but EXECUTE to the image's root hash; the layer keyring flags on the command line, kexec off, the `.dm-verity` keyring sealed with the image's Giant Swarm layer certificate alone, a key from the root refused; after a reboot that root prepared (a mask for the policy in `/etc/ipe`, a manager drop-in restoring the capability) both are dropped, and var was unmounted cleanly through the exitrd | 42 s for install and two boots |
@@ -152,8 +153,15 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   show`); `SelectLauncher` chooses it when a manager is reachable and
   `OSExec` (plain children) otherwise. `FakeExec` is for tests (records
   commands, the test drives exit codes and signals; it attaches by PID),
-  `Tail`/`TailFile` the bounded output capture. The integration test
-  `TestIntegrationSystemdExec` drives the host's real user manager.
+  `Tail`/`TailFile` the bounded output capture. `Cmd.User` starts a process
+  as an unprivileged `Identity` (root only): `OSExec` empties the bounding and
+  inheritable capability sets and sets `no_new_privs` on the locked thread that
+  forks it, `SystemdExec` passes `--uid`, `--gid`, `SupplementaryGroups=`, an
+  empty `CapabilityBoundingSet=` and `NoNewPrivileges=yes`;
+  `Identity.VerifyPeer` checks who serves a unix socket (`SO_PEERCRED`). The
+  integration test `TestIntegrationSystemdExec` drives the host's real user
+  manager; `TestOSExecUser` needs root (run the package's test binary in the
+  vm-manager container image).
 - `internal/runtime/qemu` — the VM process runtime. `Command(Spec)` is a pure
   function from a `Spec` (phase `install` or `boot`, UKI, installer DDI, target
   disk, netdevs, SMBIOS type 1, credentials as SMBIOS type 11
@@ -163,8 +171,12 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   launches QEMU and returns an `Instance` (`Wait`, `Stop` = QMP
   `system_powerdown` -> SIGTERM -> SIGKILL, `Kill`, `QMP`); `NotifyListener`
   binds AF_VSOCK for the guest's `READY=1` and renders the `vmm.notify_socket`
-  credential (`vsock-stream:2:<port>`). `integration_test.go` boots real OVMF
-  with swtpm and user networking, no image needed.
+  credential (`vsock-stream:2:<port>`). Every command carries `-sandbox`
+  (`Sandbox`); with `Spec.User` QEMU starts as that identity, the files it
+  writes and its QMP socket's directory are handed to it, the groups of
+  `/dev/kvm` and `/dev/vhost-vsock` are added where they are not open to every
+  user, and the QMP socket must be served by that user. `integration_test.go`
+  boots real OVMF with swtpm and user networking, no image needed.
 - `internal/server` — the single HTTP listener (`/healthz`, `/readyz`,
   `/metrics`, `/api/v1`, `/mcp`); with `--enable-oauth` the mcp-oauth resource
   server (Dex or Google) in front of REST and MCP; probes and `/metrics` stay
@@ -177,7 +189,7 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   `swtpm socket --tpm2 --terminate` with a unixio control socket (the process
   ends once QEMU closes its data channel), returns once swtpm has answered
   `CMD_GET_CAPABILITY` on the control socket (`tpm.ErrUnresponsive` after
-  `StartTimeout`), logs every command at level 2 to `swtpm.log` in the state
+  `StartTimeout`), logs every command at level 2 to `swtpm.log` next to the state
   dir (the previous run's in `swtpm.prev.log`); `Instance` stops it.
 - `internal/tpmquote` — pure parsing and cryptographic verification of a
   `TPM2_Quote` (TPMS_ATTEST, TPMT_SIGNATURE, AK TPMT_PUBLIC): magic and type,
@@ -403,7 +415,7 @@ option as `reconnect=<s>` instead of `reconnect-ms=`. `test` downloads the artif
 socket paths) and `VM_MANAGER_E2E_KEEP=1`.
 
 Fast subset (PRs, 40-minute job timeout): `TestInstallBoot`, `TestInstallBootSystemdBoot`, `TestNetworkIMDS`,
-`TestPersistentEtc`, `TestKubernetesSysext`, `TestIPE`. Full suite (nightly, 60 minutes): those plus
+`TestPersistentEtc`, `TestKubernetesSysext`, `TestIPE`, `TestHostIsolation`. Full suite (nightly, 60 minutes): those plus
 `TestIgnition`, `TestKubernetesVersions` (one VM per published sysext version),
 `TestAttestation` (the tamper case uses Ubuntu's `OVMF_CODE_4M.secboot.fd`) and
 `TestKubernetesCluster` (needs the runner's `kubectl` and internet access from the VMs). The job

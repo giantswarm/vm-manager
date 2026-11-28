@@ -168,6 +168,18 @@ func TestServeOptionsComplete(t *testing.T) {
 	o = base()
 	o.attestation, o.learnGolden = attestationVerify, true
 	require.NoError(t, o.complete())
+
+	o = base()
+	require.NoError(t, o.complete())
+	assert.Equal(t, vm.DefaultUIDBase, o.vmUIDBase, "an unset base is the default")
+	o = base()
+	o.vmUIDBase = 1000
+	assert.ErrorContains(t, o.complete(), "--vm-uid-base")
+	o = base()
+	require.NoError(t, o.complete())
+	st, err := os.Stat(o.imageDir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), st.Mode().Perm(), "every VM's user may read the images")
 }
 
 // TestAttestorWiring builds both attestors; the verifier resolves the VM

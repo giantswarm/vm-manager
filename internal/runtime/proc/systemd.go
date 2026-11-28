@@ -122,6 +122,9 @@ func (x *SystemdExec) Start(ctx context.Context, c Cmd) (Process, error) {
 	if c.Unit == "" {
 		return nil, fmt.Errorf("start %s: systemd launcher needs a unit name", c.Path)
 	}
+	if c.User != nil && x.Manager == ManagerUser {
+		return nil, fmt.Errorf("start %s as uid %d: a user service manager cannot switch users", c.Path, c.User.UID)
+	}
 	path, err := exec.LookPath(c.Path)
 	if err != nil {
 		return nil, fmt.Errorf("start %s: %w", c.Path, err)
@@ -182,8 +185,34 @@ func (x *SystemdExec) runArgs(unit, path string, c Cmd) []string {
 	if c.NoIOUring {
 		args = append(args, "--property=SystemCallFilter=~io_uring_setup", "--property=SystemCallErrorNumber=EPERM")
 	}
+	if u := c.User; u != nil {
+		args = append(args, userArgs(u)...)
+	}
 	args = append(args, "--", path)
 	return append(args, c.Args...)
+}
+
+// userArgs run the unit as u without privileges, what OSExec does for
+// Cmd.User: numeric User= and Group= (no passwd entry needed), its
+// supplementary groups, an empty bounding and ambient set and
+// NoNewPrivileges.
+func userArgs(u *Identity) []string {
+	args := []string{
+		"--uid=" + strconv.FormatUint(uint64(u.UID), 10),
+		"--gid=" + strconv.FormatUint(uint64(u.GID), 10),
+	}
+	if len(u.Groups) > 0 {
+		groups := make([]string, len(u.Groups))
+		for i, g := range u.Groups {
+			groups[i] = strconv.FormatUint(uint64(g), 10)
+		}
+		args = append(args, "--property=SupplementaryGroups="+strings.Join(groups, " "))
+	}
+	return append(args,
+		"--property=NoNewPrivileges=yes",
+		"--property=CapabilityBoundingSet=",
+		"--property=AmbientCapabilities=",
+	)
 }
 
 // Attach implements Attacher: the unit of h is looked up and, when loaded,

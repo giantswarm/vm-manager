@@ -18,8 +18,10 @@
 // Like QEMU, swtpm is launched through a proc.Exec; with the systemd
 // launcher it is the transient unit vm-manager-<id>-swtpm and survives a
 // vm-manager restart, after which Manager.Attach picks it up again from
-// the Handle the caller persisted. Its own output goes to swtpm.log in the
-// state directory so it is not lost with the vm-manager that started it,
+// the Handle the caller persisted. Its own output goes to a log file (the
+// VM's swtpm.log, next to the state directory: with a Config.User that
+// directory is the VM user's, and vm-manager opens the log as root) so it
+// is not lost with the vm-manager that started it,
 // at a level that logs every control and TPM command and its response, so
 // a command swtpm never answered is the last one in the log. Start moves
 // the previous run's log to PrevLogName, which bounds the logs to the
@@ -149,9 +151,15 @@ type Config struct {
 	// StateDir. Unix socket paths are limited to 107 bytes.
 	SocketPath string
 	// Log, when set, is the file swtpm's own output is appended to
-	// (proc.Cmd.Log; LogName in StateDir is the convention). Empty keeps
-	// the output in memory, lost with the vm-manager that started it.
+	// (proc.Cmd.Log). Empty keeps the output in memory, lost with the
+	// vm-manager that started it. With a User it must lie outside
+	// StateDir: vm-manager opens it as root, and StateDir is the user's.
 	Log string
+	// User is the unprivileged identity swtpm runs as (proc.Cmd.User); nil
+	// runs it as vm-manager's own user. Start hands it StateDir (0700),
+	// where swtpm keeps its state and creates its control socket, and the
+	// readiness probe checks that the socket is served by User.
+	User *proc.Identity
 }
 
 // socket is the effective control socket path.
@@ -196,6 +204,14 @@ func (m *Manager) Start(ctx context.Context, cfg Config) (*Instance, error) {
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("tpm state dir: %w", err)
 	}
+	if cfg.User != nil {
+		if inside(cfg.StateDir, cfg.Log) {
+			return nil, fmt.Errorf("%w: swtpm log %s lies in the state dir its user can write", apierr.ErrInvalid, cfg.Log)
+		}
+		if err := handOver(cfg.StateDir, cfg.User); err != nil {
+			return nil, err
+		}
+	}
 	socket := cfg.socket()
 	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("stale tpm socket: %w", err)
@@ -204,7 +220,7 @@ func (m *Manager) Start(ctx context.Context, cfg Config) (*Instance, error) {
 		return nil, err
 	}
 	stderr := proc.NewTail(0)
-	cmd := proc.Cmd{Path: m.binary, Args: Args(cfg, m.logLevel), Stdout: stderr, Stderr: stderr, Log: cfg.Log, Unit: proc.UnitName(cfg.ID, UnitRole)}
+	cmd := proc.Cmd{Path: m.binary, Args: Args(cfg, m.logLevel), Stdout: stderr, Stderr: stderr, Log: cfg.Log, Unit: proc.UnitName(cfg.ID, UnitRole), User: cfg.User}
 	p, err := m.exec.Start(ctx, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("swtpm: %w", err)
@@ -260,9 +276,12 @@ func (i *Instance) waitReady(ctx context.Context, timeout time.Duration) error {
 	defer timer.Stop()
 	exited := i.proc.Wait()
 	for {
-		err := probe(ctx, i.socket, deadline)
+		err := probe(ctx, i.socket, i.cfg.User, deadline)
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, proc.ErrForeignPeer) {
+			return fmt.Errorf("swtpm control socket %s: %w", i.socket, err)
 		}
 		select {
 		case st := <-exited:
@@ -277,8 +296,9 @@ func (i *Instance) waitReady(ctx context.Context, timeout time.Duration) error {
 }
 
 // probe sends CMD_GET_CAPABILITY over the control socket and reads the
-// answer, giving up at deadline or when ctx ends.
-func probe(ctx context.Context, socket string, deadline time.Time) error {
+// answer, giving up at deadline or when ctx ends. A socket that peer does
+// not serve (proc.Identity.VerifyPeer) gets no command.
+func probe(ctx context.Context, socket string, peer *proc.Identity, deadline time.Time) error {
 	dctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	var d net.Dialer
@@ -287,6 +307,9 @@ func probe(ctx context.Context, socket string, deadline time.Time) error {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
+	if err := peer.VerifyPeer(conn); err != nil {
+		return err
+	}
 	stop := context.AfterFunc(dctx, func() { _ = conn.Close() })
 	defer stop()
 	req := binary.BigEndian.AppendUint32(nil, cmdGetCapability)

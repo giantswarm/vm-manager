@@ -89,9 +89,14 @@
 //	<state>/vms/<id>/ssh_host_key  the guest's host key, pinned on first Exec
 //	<state>/vms/<id>/ovmf_vars.fd  per-VM copy of the OVMF variable store
 //	<state>/vms/<id>/tpm/          swtpm state, shared by both phases
+//	<state>/vms/<id>/swtpm.log     swtpm's log (swtpm.prev.log the previous run's)
 //	<state>/vms/<id>/console.log   serial console
-//	<state>/vms/<id>/qmp.sock      QMP socket of the running QEMU
+//	<state>/vms/<id>/run/qmp.sock  QMP socket of the running QEMU
 //	<state>/vms/<id>/report.json   last guest report
+//
+// When vm-manager runs as root, the VM's QEMU and swtpm run as a user of
+// their own (VM.UID), which owns only the files they write; isolation.go
+// has the ownership of every path.
 //
 // The target disk is the storage volume vm-<id>. Keep <state> short: unix
 // socket paths below it are limited to qemu.MaxUnixSocketPath bytes.

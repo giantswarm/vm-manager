@@ -404,7 +404,11 @@ func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, 
 	if err != nil {
 		return nil, fmt.Errorf("attach network: %w", err)
 	}
-	t, err := s.opts.TPM.Start(ctx, tpmConfig(rec))
+	if err := s.prepareRun(e, phase, img, att.SocketPath); err != nil {
+		return nil, err
+	}
+	rec = s.snapshot(e)
+	t, err := s.opts.TPM.Start(ctx, s.tpmConfig(rec))
 	if err != nil {
 		return nil, fmt.Errorf("start swtpm: %w", err)
 	}
@@ -450,10 +454,28 @@ func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, 
 	return p, nil
 }
 
-// tpmConfig is the swtpm of a VM: state and log in Paths.TPMState, the
-// unit named after the VM.
-func tpmConfig(rec *VM) tpm.Config {
-	return tpm.Config{ID: rec.ID, StateDir: rec.Paths.TPMState, Log: filepath.Join(rec.Paths.TPMState, tpm.LogName)}
+// prepareRun readies the VM's directory for a fresh start of its processes:
+// the QMP socket moves to the layout's place (records from before run/
+// had it in the VM's directory, which QEMU as the VM's user cannot write),
+// and the processes get the VM's user (isolate).
+func (s *Service) prepareRun(e *entry, phase qemu.Phase, img images.Image, netSocket string) error {
+	s.mu.Lock()
+	if qmp := s.paths(e.rec.ID).QMPSocket; e.rec.Paths.QMPSocket != qmp {
+		e.rec.Paths.QMPSocket = qmp
+		if err := s.persist(e); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+	}
+	s.mu.Unlock()
+	return s.isolate(e, phase, img, netSocket)
+}
+
+// tpmConfig is the swtpm of a VM: state in Paths.TPMState, its log next to
+// it in the VM's directory, which the VM's user cannot write, the unit
+// named after the VM, and the VM's user.
+func (s *Service) tpmConfig(rec *VM) tpm.Config {
+	return tpm.Config{ID: rec.ID, StateDir: rec.Paths.TPMState, Log: filepath.Join(rec.Paths.Dir, tpm.LogName), User: s.tpmUser(rec)}
 }
 
 // handles are the process handles the record persists for reattaching.
@@ -490,6 +512,7 @@ func (s *Service) qemuSpec(rec *VM, phase qemu.Phase, img images.Image, netSocke
 		SerialLog:   rec.Paths.Console,
 		QMPSocket:   rec.Paths.QMPSocket,
 		ProcessLog:  rec.Paths.QEMULog,
+		User:        s.qemuUser(rec),
 	}
 	switch phase {
 	case qemu.PhaseInstall:

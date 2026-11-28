@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 )
 
 // ErrGone is returned by Attach when the process (or its unit) no longer
@@ -67,6 +68,12 @@ type Cmd struct {
 	// 10.2+ then monitors its main loop with epoll instead of io_uring, whose
 	// fd monitoring loses TPM emulator commands (vm-manager#84).
 	NoIOUring bool
+	// User, when set, runs the process as that unprivileged identity from
+	// its first instruction, with no capability in any set (the bounding set
+	// included) and no_new_privs, so neither a setuid binary nor file
+	// capabilities give any back. Only root can start such a process; the
+	// systemd launcher on a user manager refuses.
+	User *Identity
 }
 
 // Handle identifies a launched process for Attacher.Attach. The caller
@@ -158,9 +165,13 @@ func (OSExec) Start(ctx context.Context, c Cmd) (Process, error) {
 		defer func() { _ = f.Close() }() // the child holds its own descriptor
 		cmd.Stdout, cmd.Stderr = f, f
 	}
+	if u := c.User; u != nil {
+		// Go's fork applies it in the child: setgroups, setgid, setuid.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: u.UID, Gid: u.GID, Groups: u.Groups}}
+	}
 	start := cmd.Start
-	if c.NoIOUring {
-		start = func() error { return startDenyingIOUring(cmd) }
+	if r := (restrictions{dropCaps: c.User != nil, noIOUring: c.NoIOUring}); r != (restrictions{}) {
+		start = func() error { return startRestricted(cmd, r) }
 	}
 	if err := start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", c.Path, err)

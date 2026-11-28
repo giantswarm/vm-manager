@@ -31,6 +31,16 @@ func TestEnvFallbacks(t *testing.T) {
 	assert.Equal(t, time.Minute, envDuration("VM_MANAGER_TEST_UNSET", time.Minute))
 }
 
+func TestEnvUint32(t *testing.T) {
+	t.Setenv("VM_MANAGER_TEST_UINT", "0x70000000")
+	t.Setenv("VM_MANAGER_TEST_DEC", "1879048192")
+	t.Setenv("VM_MANAGER_TEST_BIG", "4294967296")
+	assert.Equal(t, uint32(0x70000000), envUint32("VM_MANAGER_TEST_UINT", 1), "hexadecimal")
+	assert.Equal(t, uint32(0x70000000), envUint32("VM_MANAGER_TEST_DEC", 1))
+	assert.Equal(t, uint32(1), envUint32("VM_MANAGER_TEST_BIG", 1), "out of range keeps the default")
+	assert.Equal(t, uint32(1), envUint32("VM_MANAGER_TEST_UNSET", 1))
+}
+
 func TestSplitList(t *testing.T) {
 	assert.Nil(t, splitList(""))
 	assert.Equal(t, []string{"a", "b"}, splitList(" a, ,b,"))

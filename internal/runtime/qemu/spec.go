@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/giantswarm/vm-manager/internal/apierr"
+	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 )
 
 // Phase is the boot flow a Spec describes.
@@ -93,6 +94,14 @@ const (
 // corrects, the link never configures and the boot waits for
 // network-online.target.
 const netDeviceOptions = ",status=off"
+
+// Sandbox is the -sandbox value of every VM: QEMU's own seccomp filter
+// kills the process on the obsolete system calls, on changing its user or
+// group ids, on spawning a process (fork, execve) and on changing
+// scheduling or resource limits. QEMU therefore starts as the VM's
+// unprivileged user already (Spec.User): -run-with user= drops privileges
+// after the filter is in place, and elevateprivileges=deny kills it there.
+const Sandbox = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
 
 // virtioSerialMax is VIRTIO_BLK_ID_BYTES, the longest serial virtio-blk
 // reports to the guest.
@@ -178,6 +187,15 @@ type Spec struct {
 	// NoReboot makes a guest reboot end the process instead, with a
 	// SHUTDOWN event of reason ShutdownGuestReset (Instance.ShutdownReason).
 	NoReboot bool
+	// User is the unprivileged identity QEMU runs as (proc.Cmd.User); nil
+	// runs it as vm-manager's own user. Runtime.Start hands it what QEMU
+	// writes: Target, the writable ExtraDrives, OVMFVars, SerialLog and the
+	// directory of QMPSocket, which must therefore hold nothing else. It
+	// adds the groups of /dev/kvm and /dev/vhost-vsock where those are not
+	// open to every user, and checks that the QMP socket is served by User.
+	// Everything else QEMU opens (OVMFCode, UKI, Installer, read-only
+	// drives, the netdev sockets) must be reachable by it already.
+	User *proc.Identity
 }
 
 // Drive is an additional virtio-blk disk.
@@ -242,6 +260,7 @@ func Command(spec Spec) ([]string, error) {
 		"-smp", strconv.Itoa(spec.CPUs),
 		"-m", strconv.Itoa(spec.MemoryMiB) + "M",
 		"-nodefaults",
+		"-sandbox", Sandbox,
 		"-display", "none",
 		"-serial", "file:" + escape(spec.SerialLog),
 		"-qmp", "unix:" + escape(spec.QMPSocket) + ",server=on,wait=off",

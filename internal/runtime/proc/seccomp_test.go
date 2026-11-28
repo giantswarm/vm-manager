@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -59,4 +61,30 @@ func TestOSExecNoIOUring(t *testing.T) {
 	assert.Contains(t, out.String(), "NoNewPrivs: 1")
 	assert.Contains(t, out.String(), fmt.Sprintf("io_uring_setup errno=%d", int(unix.EPERM)))
 	assert.Equal(t, before, ioUringSetup(), "the filter stays with the child")
+}
+
+// TestMainThreadReserved holds many goroutines on threads of their own at
+// once, as concurrent restricted starts do: none gets the main thread, which
+// init keeps for the main goroutine.
+func TestMainThreadReserved(t *testing.T) {
+	const n = 64
+	var ready, release sync.WaitGroup
+	ready.Add(n)
+	release.Add(1)
+	tids := make(chan int, n)
+	for range n {
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			tids <- unix.Gettid()
+			ready.Done()
+			release.Wait()
+		}()
+	}
+	ready.Wait()
+	release.Done()
+	close(tids)
+	for tid := range tids {
+		require.NotEqual(t, unix.Getpid(), tid, "a goroutine ran on the main thread")
+	}
 }

@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 )
 
 // Event names the runtime reacts to. SHUTDOWN carries data.guest (true when
@@ -103,13 +105,19 @@ type qmpRequest struct {
 // DialQMP connects to the QMP socket at path, reads the greeting and
 // negotiates capabilities. ctx bounds the handshake.
 func DialQMP(ctx context.Context, path string) (*QMP, error) {
-	return dialQMP(ctx, path, slog.Default())
+	return dialQMP(ctx, path, nil, slog.Default())
 }
 
-func dialQMP(ctx context.Context, path string, log *slog.Logger) (*QMP, error) {
+// dialQMP connects to path and, before a byte is exchanged, checks that the
+// socket is served by peer (proc.Identity.VerifyPeer; nil checks nothing).
+func dialQMP(ctx context.Context, path string, peer *proc.Identity, log *slog.Logger) (*QMP, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if err != nil {
 		return nil, err
+	}
+	if err := peer.VerifyPeer(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: %s: %w", errForeignQMP, path, err)
 	}
 	q := &QMP{
 		conn:    conn,
