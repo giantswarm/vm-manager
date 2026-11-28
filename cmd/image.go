@@ -77,8 +77,27 @@ func newImageCmd() *cobra.Command {
 	return cmd
 }
 
+// imagePullOptions add what the pull requires of the artifact's signature.
+type imagePullOptions struct {
+	imageArtifactOptions
+	allowUnsigned bool
+}
+
+func (o *imagePullOptions) addFlags(f *pflag.FlagSet) {
+	o.imageArtifactOptions.addFlags(f)
+	f.BoolVar(&o.allowUnsigned, "allow-unsigned", envBool("VM_MANAGER_GUEST_IMAGE_ALLOW_UNSIGNED", false), "Accept an artifact without a valid signature of a vm-manager release: a lab's own builds only, since the artifact decides what every VM trusts and what attestation accepts (VM_MANAGER_GUEST_IMAGE_ALLOW_UNSIGNED)")
+}
+
+func (o *imagePullOptions) options() guestimage.Options {
+	opts := o.imageArtifactOptions.options()
+	if !o.allowUnsigned {
+		opts.Verification = &guestimage.Verification{Identity: &guestimage.ReleaseIdentity}
+	}
+	return opts
+}
+
 func newImagePullCmd() *cobra.Command {
-	o := &imageArtifactOptions{}
+	o := &imagePullOptions{}
 	cmd := &cobra.Command{
 		Use:   "pull <reference>",
 		Short: "Fetch a published guest image artifact into the image directory",
@@ -89,6 +108,13 @@ the image directory the server reads. A directory that already holds that artifa
 values recorded since included; another digest replaces its contents. Registry
 credentials come from the Docker config ($DOCKER_CONFIG/config.json or
 ~/.docker/config.json) when one exists; without one the pull is anonymous.
+
+Before it writes anything, the pull requires a valid signature of the artifact by a
+vm-manager release: cosign keyless, a certificate issued to the CircleCI project of
+giantswarm/vm-manager on a v* tag (and on the tag the reference names, when it names
+one), logged in Sigstore's transparency log. The Sigstore trust root comes from its TUF
+repository (tuf-repo-cdn.sigstore.dev). An unsigned artifact, or one signed by anybody
+else, is refused; --allow-unsigned accepts a lab's own builds.
 
 The pod runs this as its init container.`,
 		Args: cobra.ExactArgs(1),

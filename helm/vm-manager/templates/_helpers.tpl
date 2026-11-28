@@ -96,13 +96,20 @@ the container. Short on purpose: unix socket paths live below the state dir.
 {{- define "vm-manager.imageDir" -}}/var/lib/vm-manager/images{{- end }}
 
 {{/*
-The guest image artifact the init container pulls: by digest when one is set,
-else by tag, the chart appVersion by default.
+The guest image artifact the init container pulls: by digest when one is set;
+else, with no tag set either, by the digest the release signed and recorded in
+the chart's guest-image.digest (the release pipeline writes it before it
+packages the chart; a branch build has none); else by tag, the chart
+appVersion by default.
 */}}
 {{- define "vm-manager.guestImageRef" -}}
 {{- $g := .Values.guestImage -}}
-{{- if $g.digest -}}
-{{ $g.registry }}/{{ $g.repository }}@{{ $g.digest }}
+{{- $digest := $g.digest -}}
+{{- if and (not $digest) (not $g.tag) -}}
+{{- $digest = .Files.Get "guest-image.digest" | trim -}}
+{{- end -}}
+{{- if $digest -}}
+{{ $g.registry }}/{{ $g.repository }}@{{ $digest }}
 {{- else -}}
 {{ $g.registry }}/{{ $g.repository }}:{{ $g.tag | default .Chart.AppVersion }}
 {{- end -}}

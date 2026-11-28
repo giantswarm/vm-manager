@@ -73,6 +73,23 @@ initc --set guestImage.tag=1.2.3 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-
 initc --set guestImage.digest=sha256:0123 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image@sha256:0123' || fail "guestImage.digest is not used"
 initc --set guestImage.registry=agentlab-registry:5000 --set guestImage.repository=vm-manager-guest-image --set guestImage.plainHTTP=true | grep -qx ' *- --plain-http' || fail "guestImage.plainHTTP renders no --plain-http"
 initc | grep -qx ' *- --image-dir=/var/lib/vm-manager/images' || fail "the init container pulls into another directory than the server reads"
+# The pull verifies the release's signature unless a lab opts out.
+if initc | grep -q -- '--allow-unsigned'; then
+  fail "the init container accepts unsigned guest images by default"
+fi
+initc --set guestImage.allowUnsigned=true | grep -qx ' *- --allow-unsigned' || fail "guestImage.allowUnsigned renders no --allow-unsigned"
+# A released chart pulls the digest its release signed (guest-image.digest,
+# written by the release pipeline before it packages the chart); a set tag or
+# digest wins over it.
+released=$(mktemp -d)
+cp -r "$CHART" "$released/"
+release_digest="sha256:$(printf '%064d' 7)"
+echo "$release_digest" > "$released/$(basename "$CHART")/guest-image.digest"
+released_initc() { helm template vmm "$released/$(basename "$CHART")" --show-only templates/deployment.yaml "$@" | sed -n '/^ *- name: guest-image$/,/^ *volumeMounts:$/p'; }
+released_initc | grep -qx " *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image@$release_digest" || fail "a released chart does not pull its release's digest"
+released_initc --set guestImage.tag=1.2.3 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image:1.2.3' || fail "a set tag does not win over the release's digest"
+released_initc --set guestImage.digest=sha256:0123 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image@sha256:0123' || fail "a set digest does not win over the release's digest"
+rm -rf "$released"
 if initc | grep -q 'privileged: true'; then
   fail "the init container must not be privileged"
 fi

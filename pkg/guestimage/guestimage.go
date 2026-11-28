@@ -68,6 +68,10 @@ const (
 type Options struct {
 	// PlainHTTP talks to the registry over HTTP, for a lab registry.
 	PlainHTTP bool
+	// Verification is what Pull requires of the artifact's signature before
+	// it writes anything; nil accepts an unsigned artifact (a lab's own
+	// builds). Push ignores it.
+	Verification *Verification
 	// Logger receives a line per file; nil means slog.Default().
 	Logger *slog.Logger
 }
@@ -168,6 +172,19 @@ func Pull(ctx context.Context, reference, dir string, opts Options) (Result, err
 	if err != nil {
 		return Result{}, fmt.Errorf("resolve %s: %w", reference, err)
 	}
+	if v := opts.Verification; v != nil && v.Identity != nil {
+		tag := ""
+		if repo.Reference.ValidateReferenceAsTag() == nil {
+			tag = repo.Reference.Reference
+		}
+		sig, err := verifySignature(ctx, repo, desc, tag, v)
+		if err != nil {
+			return Result{}, fmt.Errorf("%s: %w", reference, err)
+		}
+		log.Info("guest image signature verified", "reference", reference, "digest", desc.Digest, "subject", sig.Subject, "issuer", sig.Issuer, "ref", sig.Ref)
+	} else {
+		log.Warn("guest image signature not checked", "reference", reference, "digest", desc.Digest)
+	}
 	files, err := artifactFiles(ctx, repo, desc)
 	if err != nil {
 		return Result{}, fmt.Errorf("%s: %w", reference, err)
@@ -201,7 +218,8 @@ func Pull(ctx context.Context, reference, dir string, opts Options) (Result, err
 		}
 		return nil
 	}
-	if _, err := oras.Copy(ctx, repo, tag, store, tag, copyOpts); err != nil {
+	// By the digest that was resolved and verified: the tag may have moved.
+	if _, err := oras.Copy(ctx, repo, desc.Digest.String(), store, tag, copyOpts); err != nil {
 		return Result{}, fmt.Errorf("pull %s: %w", reference, err)
 	}
 	marker := Marker{Reference: reference, Digest: desc.Digest.String(), Files: len(files), PulledAt: time.Now().UTC()}

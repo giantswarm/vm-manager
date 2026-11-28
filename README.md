@@ -272,7 +272,8 @@ PCRs 0, 4, 7, 11, 12 and 13, and on the verity signature and `SHA256SUMS.gpg` fo
 content itself.
 
 Released golden values. The release pipeline records the golden values of every
-release before it pushes and signs the guest image artifact: the `guest-image` job of
+release before it pushes and signs the guest image artifact (which `vm-manager image
+pull`, the pod's init container, refuses without that signature): the `guest-image` job of
 `.circleci/custom.yml` runs `hack/guest-image-golden.sh`, which boots the release's guest
 image on the release's container image as a pod of the release does, with its
 vm-manager, QEMU, swtpm and OVMF (the firmware PCRs measure its OVMF code and variable

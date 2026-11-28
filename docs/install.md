@@ -326,10 +326,19 @@ What the chart renders, and why:
   `persistence.create: true`); without one the state is an emptyDir.
 - The **guest image** is a published artifact: an init container runs `vm-manager image
   pull` before the server starts and fetches `guestImage.registry/repository:tag` (the
-  chart's appVersion by default; `guestImage.digest` pins a manifest, `guestImage.plainHTTP`
+  chart's appVersion by default, the digest its release signed when the chart carries one
+  in `guest-image.digest`; `guestImage.digest` pins a manifest, `guestImage.plainHTTP`
   reaches a lab registry over HTTP, `guestImage.pullSecret` names a `dockerconfigjson`
   Secret for a private mirror) into `/var/lib/vm-manager/images` — the image directory is
-  part of the state volume. A released artifact's `policy.json` carries the golden PCR
+  part of the state volume. Before it writes anything the pull requires the release's
+  signature on that digest: cosign keyless, a Fulcio certificate issued to the CircleCI
+  project of giantswarm/vm-manager on a `v*` tag (the tag it pulls, when it pulls by tag),
+  logged in Sigstore's transparency log, the trust root fetched from Sigstore's TUF
+  repository (`tuf-repo-cdn.sigstore.dev`, HTTPS, like the registry). An unsigned
+  artifact, or one signed by anybody else or for another release, fails the init container
+  with that reason: the artifact decides the UEFI db certificate, the IPE policy, the
+  sysexts and the golden values attestation compares against. `guestImage.allowUnsigned`
+  accepts a lab's own builds. A released artifact's `policy.json` carries the golden PCR
   values its release pipeline recorded for the same release's container image, so the
   pod verifies its VMs' attestation quotes from the first boot. A directory that already
   holds that digest (`.guest-image.json`) is left alone, so golden values `vm-manager
@@ -361,8 +370,8 @@ What the chart renders, and why:
 
 Pod restarts and the golden values: the chart's default guest image is the artifact of
 its own release and brings values recorded for the container image's firmware. A guest
-image from elsewhere (a local build pushed to a lab registry, `guestImage.repository`)
-whose `policy.json` was recorded against another firmware needs `vm-manager image golden`
+image from elsewhere (a local build pushed to a lab registry, `guestImage.repository`,
+unsigned and therefore with `guestImage.allowUnsigned: true`) whose `policy.json` was recorded against another firmware needs `vm-manager image golden`
 once against a VM the pod booted in learn mode (`vm.learnGolden: true` for that one boot),
 run from a machine that has the image directory — the recipe of [First VM](#first-vm)
 with the pod's API behind a port-forward or the platform's muster — or

@@ -39,8 +39,9 @@ chart installs it as `components.vm-manager`.
 | guestImage.registry | string | `"gsoci.azurecr.io"` | Registry of the artifact. |
 | guestImage.repository | string | `"giantswarm/vm-manager-guest-image"` | Repository of the artifact. |
 | guestImage.tag | string | `""` | Tag. Defaults to the chart appVersion: a release publishes its guest image next to its container image and chart. |
-| guestImage.digest | string | `""` | Manifest digest (`sha256:…`) to pull instead of the tag: exact content, and a changed digest rolls the pod (a lab pushing local builds). |
+| guestImage.digest | string | `""` | Manifest digest (`sha256:…`) to pull instead of the tag: exact content, and a changed digest rolls the pod (a lab pushing local builds). Empty, with the tag empty too, a released chart pulls the digest its release signed and recorded in the chart (guest-image.digest), else the tag. |
 | guestImage.plainHTTP | bool | `false` | Reach the registry over HTTP instead of HTTPS (a lab registry). |
+| guestImage.allowUnsigned | bool | `false` | Accept a guest image without a valid signature of a vm-manager release. The artifact decides what every VM trusts (the UEFI db certificate, the IPE policy, the sysexts) and what attestation accepts (the golden PCR values), so the init container refuses one the release did not sign: cosign keyless by the CircleCI project of giantswarm/vm-manager, on the tag it pulls. On for a lab's own builds only. |
 | guestImage.pullSecret | string | `""` | Secret of type kubernetes.io/dockerconfigjson with the registry's credentials, for a private mirror; empty pulls anonymously. |
 | guestImage.resources | object | `{"requests":{"cpu":"100m","memory":"128Mi"}}` | Resources of the init container. It streams the artifact's files to the volume, so its memory is the page cache of what it writes, and a memory limit turns a registry that delivers faster than the volume writes back into an OOM kill of the pull (seen at 256Mi with a registry on the node). The chart sets requests only; a limit is the installation's call. |
 | vm.networkSubnet | string | `"192.168.127.0/24"` | CIDR of the default network, created at startup when missing. |
