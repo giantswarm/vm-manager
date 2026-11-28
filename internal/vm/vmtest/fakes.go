@@ -290,8 +290,17 @@ type TPM struct {
 	// live are the running swtpms by state dir: one process per VM, which
 	// an Attach finds again rather than duplicates.
 	live      map[string]bool
+	configs   []tpm.Config
 	StartErr  error
 	AttachErr error
+}
+
+// Configs are the configurations Start and Attach were called with, in
+// order.
+func (m *TPM) Configs() []tpm.Config {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]tpm.Config(nil), m.configs...)
 }
 
 func (m *TPM) Start(_ context.Context, cfg tpm.Config) (vm.TPMInstance, error) {
@@ -318,6 +327,7 @@ func (m *TPM) Attach(_ context.Context, cfg tpm.Config, _ proc.Handle) (vm.TPMIn
 
 // instance marks cfg's swtpm live; the caller holds m.mu.
 func (m *TPM) instance(cfg tpm.Config) *TPMInstance {
+	m.configs = append(m.configs, cfg)
 	if m.live == nil {
 		m.live = make(map[string]bool)
 	}

@@ -250,7 +250,8 @@ vms/<id>/user-data          Ignition JSON served as /user-data, removed once the
 vms/<id>/ssh_key            vm-manager's per-VM key for exec_vm, ssh_host_key the pinned guest key
 vms/<id>/ovmf_vars.fd       per-VM OVMF variable store
 vms/<id>/tpm/               swtpm state (the vTPM's identity; delete_vm removes it)
-vms/<id>/qmp.sock           QMP socket while QEMU runs
+vms/<id>/swtpm.log          swtpm's own log, the previous run's in swtpm.prev.log
+vms/<id>/run/qmp.sock       QMP socket while QEMU runs
 vms/<id>/report.json        last guest report
 volumes/                    VM disks when no systemd storage provider is present
 images/                     the image directory of this guide
@@ -305,6 +306,11 @@ What the chart renders, and why:
   `CAP_NET_ADMIN`). A node without the devices starts the pod all the same; the host
   report names them under `missing`. A device plugin handing the two devices to an
   unprivileged pod is the refinement.
+- vm-manager runs as root in the pod, so QEMU and swtpm of each VM run as a user of
+  their own (`--vm-uid-base`, default 0x70000000: one uid per VM, then one group per
+  network), with no capability and QEMU under its `-sandbox`. A guest that takes over its
+  QEMU reaches neither the node nor another VM's disk, vTPM state or files. Two
+  vm-managers on one node need different bases.
 - No service manager in the pod, so QEMU and swtpm are children of the process and end
   with it: a pod restart stops the VMs. Their records, disks (plain files, no storage
   provider) and vTPM state survive on a claim (`persistence.existingClaim`, or
@@ -355,6 +361,9 @@ with the pod's API behind a port-forward or the platform's muster — or
 
 ## Known limitations
 
+- Installed as above, vm-manager is unprivileged and QEMU and swtpm of every VM run as
+  the `vm-manager` user, under QEMU's `-sandbox` but shared by all VMs; a user of their
+  own per VM needs vm-manager to run as root, as the chart does.
 - VMs survive service restarts only with a service manager for the vm-manager user
   (lingering, see above); without one they are child processes and stop with the service.
   A swtpm whose unit cannot be queried at reattach is treated as gone and no longer

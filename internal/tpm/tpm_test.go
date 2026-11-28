@@ -314,7 +314,7 @@ func TestRealSwtpm(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, os.ModeSocket, st.Mode().Type())
 	assert.Positive(t, inst.PID())
-	require.NoError(t, probe(ctx, inst.SocketPath(), time.Now().Add(5*time.Second)), "a second client is served too: %s", inst.Stderr())
+	require.NoError(t, probe(ctx, inst.SocketPath(), nil, time.Now().Add(5*time.Second)), "a second client is served too: %s", inst.Stderr())
 	select {
 	case s := <-inst.Wait():
 		t.Fatalf("swtpm exited after the probe hung up: %s: %s", s, inst.Stderr())

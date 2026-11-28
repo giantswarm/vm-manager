@@ -451,7 +451,7 @@ are plain child processes and end with vm-manager, which logs a warning.
 
 The state directory holds `networks.json`, `networks/<name>/qemu.sock`, one `vms/<id>/`
 per VM (`vm.json`, `console.log`, `user-data`, `ssh_key` and the pinned `ssh_host_key`,
-`ovmf_vars.fd`, `tpm/`, `qmp.sock`, `report.json`), `volumes/` when no systemd storage
+`ovmf_vars.fd`, `tpm/`, `swtpm.log`, `run/qmp.sock`, `report.json`), `volumes/` when no systemd storage
 provider is present, and by default `images/`. Startup order: storage detection (the
 `fs` provider's socket under `/run/systemd/io.systemd.StorageProvider/`, else files),
 networks restored with their leases, the vsock notify listener, the image catalog, the
@@ -482,7 +482,8 @@ with QEMU, swtpm and Ubuntu's OVMF; the chart in the giantswarm catalog,
 `oci://gsoci.azurecr.io/charts/giantswarm/vm-manager`; both released by the generated
 CircleCI pipeline on every tag) runs `serve --launcher process` privileged — the runtime
 hands a privileged container the node's `/dev/kvm` and `/dev/vhost-vsock`, nothing is
-mounted from the node — with the state directory on an emptyDir or a claim
+mounted from the node; QEMU and swtpm of each VM run as a user of their own, without
+capabilities, QEMU under its `-sandbox` — with the state directory on an emptyDir or a claim
 (`persistence`), the guest image fetched into it at pod start by an init container from
 the OCI artifact every release publishes (`guestImage`,
 `gsoci.azurecr.io/giantswarm/vm-manager-guest-image:<version>`; `vm-manager image pull` /

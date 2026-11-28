@@ -43,6 +43,7 @@ const (
 	ovmfVarsFile = "ovmf_vars.fd"
 	uefiDBFile   = "uefi-db.crt"
 	qmpFile      = "qmp.sock"
+	runDir       = "run"
 	qemuLogFile  = "qemu.log"
 	sshKeyFile   = "ssh_key"
 	userDataFile = "user-data"
@@ -98,6 +99,10 @@ type Options struct {
 	InstallTimeout time.Duration
 	BootTimeout    time.Duration
 	StopTimeout    time.Duration
+	// UIDBase, when not 0, runs the QEMU and swtpm of every VM as a user of
+	// its own, from this uid up (isolation.go); vm-manager must be root.
+	// 0 runs them as vm-manager's own user.
+	UIDBase uint32
 	// DetachOnClose makes Close leave the running VMs to the next
 	// vm-manager instead of stopping them: their records keep the process
 	// handles and Load reattaches. Only sound with a launcher whose
@@ -125,6 +130,9 @@ func (o *Options) defaults() error {
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		return fmt.Errorf("vm: options missing %s", strings.Join(missing, ", "))
+	}
+	if o.UIDBase != 0 && (o.UIDBase < MinUIDBase || o.UIDBase > MaxUIDBase) {
+		return fmt.Errorf("vm: UIDBase %d is outside %d..%d", o.UIDBase, MinUIDBase, MaxUIDBase)
 	}
 	if o.Attestor == nil {
 		o.Attestor = &imds.NoopAttestor{}
@@ -595,7 +603,7 @@ func (s *Service) paths(id string) Paths {
 		Console:   filepath.Join(dir, consoleFile),
 		TPMState:  filepath.Join(dir, tpmDir),
 		OVMFVars:  filepath.Join(dir, ovmfVarsFile),
-		QMPSocket: filepath.Join(dir, qmpFile),
+		QMPSocket: filepath.Join(dir, runDir, qmpFile),
 		QEMULog:   filepath.Join(dir, qemuLogFile),
 		SSHKey:    filepath.Join(dir, sshKeyFile),
 		UserData:  filepath.Join(dir, userDataFile),

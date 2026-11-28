@@ -167,7 +167,7 @@ type Paths struct {
 	UserData  string `json:"userData"`
 	Report    string `json:"report"`
 	// QEMULog is QEMU's own stdout/stderr (not the serial console); the
-	// swtpm log sits in TPMState.
+	// swtpm log (tpm.LogName) sits next to it in Dir.
 	QEMULog string `json:"qemuLog"`
 	// UEFIDB is the VM's copy of the certificate of the image it was
 	// created from, which every QEMU start writes into OVMFVars as db
@@ -195,6 +195,10 @@ type VM struct {
 	IP  string `json:"ip,omitempty"`
 	MAC string `json:"mac,omitempty"`
 	CID uint32 `json:"cid"`
+	// UID is the user, and group, the VM's QEMU and swtpm run as when
+	// vm-manager runs as root (Options.UIDBase, isolation.go); 0 otherwise,
+	// and on a record from before per-VM users until its next start.
+	UID uint32 `json:"uid,omitempty"`
 	// MachineID seeds /etc/machine-id; it must not change between phases.
 	MachineID string `json:"machineID"`
 	// Booted is set once an installed boot reached READY=1; only the first

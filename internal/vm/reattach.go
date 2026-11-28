@@ -46,8 +46,14 @@ func (s *Service) reattach(ctx context.Context, e *entry) (err error) {
 	if err != nil {
 		return fmt.Errorf("attach network: %w", err)
 	}
+	if s.tpmUser(rec) != nil {
+		// The network's socket is new: let the VM's QEMU reconnect.
+		if err := s.shareNetwork(att.SocketPath, rec.Network); err != nil {
+			return err
+		}
+	}
 
-	t, err := s.opts.TPM.Attach(ctx, tpmConfig(rec), rec.Processes.TPM)
+	t, err := s.opts.TPM.Attach(ctx, s.tpmConfig(rec), rec.Processes.TPM)
 	if err != nil {
 		// QEMU runs on without its TPM; the guest sees a device that no
 		// longer answers. Track the VM regardless. Known limitation: a

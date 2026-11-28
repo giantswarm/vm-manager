@@ -276,7 +276,7 @@ jobs:
         run: |
           args=(-tags e2e -count=1 -timeout 60m -v)
           if [ "$SUITE" = fast ]; then
-            args+=(-run 'TestInstallBoot|TestNetworkIMDS|TestPersistentEtc|TestKubernetesSysext|TestIPE')
+            args+=(-run 'TestInstallBoot|TestNetworkIMDS|TestPersistentEtc|TestKubernetesSysext|TestIPE|TestHostIsolation')
           fi
           go test "${args[@]}" ./e2e/... 2>&1 | tee "$E2E_ROOT/e2e.log"
 

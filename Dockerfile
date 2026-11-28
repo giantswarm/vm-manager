@@ -32,7 +32,8 @@ ARG TARGETOS
 ARG TARGETARCH
 COPY vm-manager-${TARGETOS}-${TARGETARCH} /usr/local/bin/vm-manager
 # Root, on purpose: the pod runs privileged for the node's devices (the chart
-# says why) and /dev/kvm is root:kvm on every node; QEMU and swtpm are its
-# children and the state directory is the pod's own volume.
+# says why), and as root vm-manager starts the QEMU and swtpm of each VM as a
+# user of their own, without capabilities (--vm-uid-base); the state
+# directory is the pod's own volume.
 ENTRYPOINT ["/usr/local/bin/vm-manager"]
 CMD ["serve"]

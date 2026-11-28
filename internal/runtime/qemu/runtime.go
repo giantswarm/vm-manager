@@ -64,6 +64,9 @@ type Runtime struct {
 	startTimeout     time.Duration
 	powerdownTimeout time.Duration
 	stopGrace        time.Duration
+	// devices are the nodes whose groups a VM's user gets (Devices; tests
+	// point it at files of their own).
+	devices []string
 
 	// The binary's release, probed once on the first Start (compat.go);
 	// versionKnown is false when the probe failed, and args then go to
@@ -83,6 +86,7 @@ func New(opts Options) *Runtime {
 		startTimeout:     opts.StartTimeout,
 		powerdownTimeout: opts.PowerdownTimeout,
 		stopGrace:        opts.StopGrace,
+		devices:          Devices,
 	}
 	if r.exec == nil {
 		r.exec = proc.OSExec{}
@@ -158,8 +162,12 @@ func (r *Runtime) Start(ctx context.Context, spec Spec) (*Instance, error) {
 	// NoIOUring keeps QEMU's main loop off io_uring (epoll instead): since
 	// QEMU 10.2 its io_uring fd monitoring loses TPM emulator commands, which
 	// stalls the firmware for minutes and leaves PCR 11 unmeasured. No disk
-	// uses aio=io_uring (driveArgs), so nothing else needs io_uring.
+	// uses aio=io_uring (driveArgs), so nothing else needs io_uring. The
+	// filter stacks with QEMU's -sandbox; the stricter verdict wins.
 	cmd := proc.Cmd{Path: r.binary, Args: args, Stdout: stderr, Stderr: stderr, Log: spec.ProcessLog, Unit: proc.UnitName(spec.ID, UnitRole), NoIOUring: true}
+	if spec.User != nil {
+		cmd.User = withDeviceGroups(spec.User, r.devices)
+	}
 	p, err := r.exec.Start(ctx, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("qemu: %w", err)
@@ -283,6 +291,9 @@ func (r *Runtime) prepare(spec Spec) error {
 	if err := os.Remove(spec.QMPSocket); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stale QMP socket: %w", err)
 	}
+	if spec.User != nil {
+		return handOver(spec)
+	}
 	return nil
 }
 
@@ -323,10 +334,13 @@ func (i *Instance) connectQMP(ctx context.Context, timeout time.Duration) (*QMP,
 	defer deadline.Stop()
 	for {
 		dctx, cancel := context.WithTimeout(ctx, qmpDialTimeout)
-		q, err := dialQMP(dctx, i.spec.QMPSocket, i.log)
+		q, err := dialQMP(dctx, i.spec.QMPSocket, i.spec.User, i.log)
 		cancel()
 		if err == nil {
 			return q, nil
+		}
+		if errors.Is(err, errForeignQMP) {
+			return nil, err
 		}
 		select {
 		case <-i.exited:

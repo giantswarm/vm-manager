@@ -762,6 +762,9 @@ components:
         cid:
           type: integer
           description: vsock context id.
+        uid:
+          type: integer
+          description: The user and group the VM's QEMU and swtpm run as when vm-manager runs as root (`--vm-uid-base`); absent otherwise.
         machineID:
           type: string
         booted:

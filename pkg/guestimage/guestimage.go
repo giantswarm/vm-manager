@@ -172,7 +172,12 @@ func Pull(ctx context.Context, reference, dir string, opts Options) (Result, err
 	if err != nil {
 		return Result{}, fmt.Errorf("%s: %w", reference, err)
 	}
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	// Public content, and QEMU reads the UKI and the disk image as each
+	// VM's own user when vm-manager runs as root: every user may enter.
+	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- see above
+		return Result{}, err
+	}
+	if err := os.Chmod(dir, 0o755); err != nil { // #nosec G302 -- see above
 		return Result{}, err
 	}
 	if marker, err := ReadMarker(dir); err == nil && marker.Digest == desc.Digest.String() {
