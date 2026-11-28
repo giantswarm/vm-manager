@@ -160,13 +160,18 @@ does the following in order:
    `kubeadm init|join`.
 10. **Attestation, ready stage.** `vm-agent attest --stage=ready` quotes PCRs 0-7, 11, 13 and 15
     once the phase path is `enter-initrd:leave-initrd:sysinit:ready`; recorded for
-    `get_vm_attestation`.
+    `get_vm_attestation`. A verified ready quote tells vm-manager that the boot is past
+    Ignition: it drops the user-data from memory and from the state directory
+    (`userDataConsumedAt` on the VM), and `/user-data` answers 410 for the rest of the VM's
+    life, so nothing that runs on the node later, pods included, can read it.
 11. **READY.** PID 1 sends `READY=1` over vsock when the boot transaction is complete, so
-    with user-data `ready` means `kubeadm` succeeded. `vm-report-upload.timer` posts
+    with user-data `ready` means `kubeadm` succeeded; it consumes the user-data as well
+    when no verified ready quote did. `vm-report-upload.timer` posts
     `systemd-report upload` to the IMDS every 15 s from then on.
 
 Attestation and the user-data gate reset on every installed boot, so `start_vm` and
-`reboot_vm` attest again, as does a reboot from inside the guest: QEMU runs with
+`reboot_vm` attest again (the user-data itself is gone after the first boot, which no
+later boot needs: none of them runs Ignition), as does a reboot from inside the guest: QEMU runs with
 `-no-reboot`, ends on it, and vm-manager starts the next boot as a new process, so that the
 firmware starts from a variable store vm-manager wrote. A reboot to ready takes 11 s; what user-data and
 firstboot wrote survives it, as do the machine ID and the ssh host key. vm-manager does not

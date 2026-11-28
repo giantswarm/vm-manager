@@ -496,7 +496,10 @@ func (s *Service) qemuSpec(rec *VM, phase qemu.Phase, img images.Image, netSocke
 		spec.NoReboot = true
 		creds[qemu.CredentialInstallTarget] = qemu.InstallTargetDevice
 	case qemu.PhaseBoot:
-		if !rec.Booted {
+		// Ignition runs until an installed boot reached READY=1, and never
+		// once the user-data was consumed: a boot that got past Ignition
+		// and then failed comes back on what it applied.
+		if !rec.Booted && rec.UserDataConsumedAt == nil {
 			spec.KernelCmdlineExtra = firstBootCmdline
 		}
 		// A guest's reboot ends QEMU, and onExit starts it again: a reset of
@@ -577,7 +580,8 @@ func (s *Service) onTimeout(e *entry, p *process, timeout time.Duration) {
 }
 
 // onNotify records STATUS= and turns READY=1 into StateReady, which clears
-// LastError but for a rejected attestation quote.
+// LastError but for a rejected attestation quote and consumes the
+// user-data: the boot is past Ignition.
 func (s *Service) onNotify(e *entry, n qemu.Notification) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -591,6 +595,7 @@ func (s *Service) onNotify(e *entry, n qemu.Notification) {
 			e.rec.ReadyAt = s.now()
 			e.rec.Booted = true
 			e.rec.LastError = attestationError(e)
+			s.consumeUserDataLocked(e)
 			if e.rec.BootedAt != nil {
 				s.opts.Metrics.ObserveBootToReady(e.rec.ReadyAt.Sub(*e.rec.BootedAt))
 			}

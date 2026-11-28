@@ -266,6 +266,17 @@ func TestHandlerUserDataGating(t *testing.T) {
 		assert.Equal(t, ignition, rec.Body.String())
 		assert.Equal(t, textPlain, rec.Header().Get("Content-Type"))
 	})
+
+	t.Run("gone once consumed", func(t *testing.T) {
+		for _, released := range []bool{true, false} {
+			inst := testInstance()
+			inst.UserData, inst.UserDataReleased, inst.UserDataConsumed = nil, released, true
+			rec := newFixture(t, inst).do(t, http.MethodGet, "/user-data", "", "")
+			assert.Equal(t, http.StatusGone, rec.Code, "released %v", released)
+			assert.Equal(t, userDataConsumedBody, rec.Body.String())
+			assert.Empty(t, rec.Header().Get("Retry-After"), "nothing to wait for")
+		}
+	})
 }
 
 func quoteJSON(t *testing.T, stage Stage, nonce string) string {

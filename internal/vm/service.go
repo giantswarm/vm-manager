@@ -322,6 +322,16 @@ func (s *Service) loadEntry(id string) (*entry, error) {
 	e.rec.Paths = s.paths(id)
 	e.userData, _ = os.ReadFile(e.rec.Paths.UserData) // #nosec G304 -- state dir file.
 	e.report, _ = os.ReadFile(e.rec.Paths.Report)     // #nosec G304 -- state dir file.
+	switch {
+	case e.rec.UserDataConsumedAt != nil:
+		// A restart between persisting the record and removing the file.
+		e.userData = nil
+		s.removeUserData(e)
+	case e.rec.Booted:
+		// Booted under a vm-manager that kept user-data for the VM's life;
+		// e is not shared yet, so s.mu is not needed.
+		s.consumeUserDataLocked(e)
+	}
 	if e.rec.State == StateCreating || e.rec.State == StateDeleting {
 		e.rec.LastError = fmt.Sprintf("vm-manager restarted while the VM was %s; delete it", e.rec.State)
 		e.rec.State = StateFailed

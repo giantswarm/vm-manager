@@ -131,7 +131,7 @@ It allocates a disk on the storage provider, a vTPM, a network lease and a vsock
       "type": "array"
     },
     "user_data": {
-      "description": "CAPI bootstrap data as Ignition JSON, served at /user-data by the IMDS only after attestation; omit to boot the bare OS",
+      "description": "CAPI bootstrap data as Ignition JSON, served at /user-data after attestation, deleted once the first boot is past Ignition; omit for the bare OS",
       "type": "string"
     },
     "wait_for": {

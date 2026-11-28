@@ -246,7 +246,7 @@ networks.json               network specs and leases
 networks/<name>/qemu.sock   the network's unix socket QEMU attaches to
 vms/<id>/vm.json            the VM record
 vms/<id>/console.log        serial console
-vms/<id>/user-data          Ignition JSON served as /user-data
+vms/<id>/user-data          Ignition JSON served as /user-data, removed once the first boot consumed it
 vms/<id>/ssh_key            vm-manager's per-VM key for exec_vm, ssh_host_key the pinned guest key
 vms/<id>/ovmf_vars.fd       per-VM OVMF variable store
 vms/<id>/tpm/               swtpm state (the vTPM's identity; delete_vm removes it)
