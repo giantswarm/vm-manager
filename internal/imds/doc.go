@@ -10,9 +10,12 @@
 // its own codes (below) because its client is Ignition, not systemd-imdsd.
 // No token flow is configured, so
 // there is no IMDS_TOKEN_URL and no header the guest has to send. The client
-// address on the in-stack listener is the only identity: a request from an
-// address the Resolver does not map to a VM is answered 403 for every key,
-// and X-Forwarded-For is never consulted.
+// address on the in-stack listener is the only identity, within the one
+// network that listener serves: every network gets its own Handler with a
+// Resolver that knows that network's leases only, because networks are
+// separate L2 segments that may share a CIDR. A request from an address the
+// Resolver does not map to a VM is answered 403 for every key, and
+// X-Forwarded-For is never consulted.
 //
 //	Key                            Method  Guest side
 //	/hostname                      GET     systemd-imds --import -> firstboot.hostname

@@ -31,7 +31,7 @@ the mode-4110 files mkosi leaves, which the user namespace's root can read. A pl
 
 ## End-to-end tests
 
-`make e2e` runs seven tests sequentially on the host's KVM against `images/build`
+`make e2e` runs the tests below sequentially on the host's KVM against `images/build`
 (`VM_MANAGER_E2E_IMAGE_DIR` points elsewhere); the whole suite takes about 6 min on the
 development host and `go test` gets a 45 m ceiling. A host without `/dev/kvm`,
 `/dev/vhost-vsock`, `qemu-system-x86_64`, `swtpm` 0.8+, OVMF (Arch `edk2-ovmf` or Ubuntu
@@ -45,6 +45,7 @@ below are the last full run on the development host.
 | `TestInstallBoot` | QEMU directly (`internal/runtime/qemu`, `internal/tpm`) with user networking and `systemd.imds=no` | installer boot, sysinstall onto a blank disk, partition UUIDs, installed boot to `READY=1`, ssh over vsock | `install_seconds=12`, `boot_to_ready_seconds=11-15` |
 | `TestInstallBootSystemdBoot` | as `TestInstallBoot`, the installer booted through systemd-boot from a copy of the base DDI instead of `-kernel` (the firmware's fallback) | sysinstall finds the UKI on the ESP automounted at `/boot` and installs; the rest as `TestInstallBoot` | as `TestInstallBoot` |
 | `TestNetworkIMDS` | `vm-manager serve` as a child process through `/mcp`, the image directory without its sysupdate tree | `create_network`, `create_vm` with `wait_for: ready` and no Kubernetes version; hostname, ssh key and instance id from the IMDS; `is-system-running` clean, `vm-kubernetes.service` succeeded on the missing `/kubernetes-version`; `systemd-report` upload arrived; `forward_port` serves sshd; `delete_vm`, `delete_network`, SIGTERM leave no qemu or swtpm | `api_install_seconds`, `api_boot_to_ready_seconds` in the same range |
+| `TestNetworkIMDSOverlappingCIDRs` | `vm-manager serve` through `/mcp` with `--attestation=verify` in learn mode | two networks with one CIDR, a VM with its own user-data on each at the same address: each applied its own user-data and reads its own instance id and hostname from the IMDS every time, both attest with their own keys | 60 s for two VMs |
 | `TestIgnition` | MCP | user-data as Ignition JSON: the first installed boot applies its files and unit from the initrd stages, a reboot leaves Ignition idle | first installed boot |
 | `TestPersistentEtc` | MCP | a file and an enabled unit in `/etc` survive `reboot_vm`; host key and machine ID unchanged; var unmounted cleanly (no `recovering journal`); a reboot from inside the guest comes back ready as a new QEMU process | `reboot_to_ready_seconds=11` |
 | `TestKubernetesSysext` | MCP | `vm-kubernetes.service` pulls the sysext, merges it, containerd and kubelet up, PCR 13 equals `policy.json`, the root's and the sysext's verity devices verified by the kernel, the Cilium CNI sysext's `cilium-cni` executes from `/usr/lib/cni`, cgroup2 is at `/sys/fs/cgroup` and its sysctl drop-in sets `rp_filter` 0 on `all` and on a new `lxc*` link; with IPE, a copy of `cilium-cni` in `/opt/cni/bin` is refused, a sysext file executes but is refused as a kernel module and firmware by IPE and as a kexec image (by `kexec_load_disabled`, before IPE) while the base root's modules load | `kubernetes_pull_seconds=2`, `kubernetes_unit_seconds=2.7` |
@@ -126,8 +127,8 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
 - `internal/imds` — the instance metadata service handler: the key table (single
   source of truth for the hwdb record in `images/`, `TestHwdbRecordParity`), the
   attestation endpoints, `/user-data` gating with Ignition's status codes, the
-  report sink, the sysupdate tree; `internal/vm` resolves a caller's lease IP to
-  its VM.
+  report sink, the sysupdate tree; `internal/vm` gives every network's IMDS its
+  own resolver, from a lease IP on that network to its VM.
 - `internal/metrics` — the Prometheus registry: host metrics over the VM service
   (`metrics.Source`), the guests' `systemd-report` uploads (`StoreReport`, one
   series per entry with a per-VM cap) and the per-VM summary of `get_vm_metrics`.

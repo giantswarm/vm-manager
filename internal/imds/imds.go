@@ -48,8 +48,10 @@ type Instance struct {
 	UserDataReleased bool
 }
 
-// Resolver maps the client address of a request to the VM it belongs to.
-// The VM service implements it from the addresses it handed out.
+// Resolver maps the client address of a request to the VM it belongs to on
+// the network the Handler serves. Networks may share a CIDR, so a Resolver
+// knows one network's leases only and every network gets its own Handler;
+// the VM service builds one per network from the addresses it handed out.
 type Resolver interface {
 	LookupByIP(ctx context.Context, ip netip.Addr) (Instance, bool)
 }

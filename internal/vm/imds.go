@@ -17,13 +17,22 @@ import (
 
 const imdsHeaderTimeout = 10 * time.Second
 
-// LookupByIP implements imds.Resolver: the guest behind a lease address.
-func (s *Service) LookupByIP(_ context.Context, ip netip.Addr) (imds.Instance, bool) {
+// networkResolver is the imds.Resolver of one network's IMDS: a lease
+// address is looked up among the VMs of that network only. Networks are
+// separate L2 segments and may share a CIDR, so an address alone names one
+// VM per network, not one VM.
+type networkResolver struct {
+	s       *Service
+	network string
+}
+
+// LookupByIP implements imds.Resolver: the guest holding ip on the network.
+func (r networkResolver) LookupByIP(_ context.Context, ip netip.Addr) (imds.Instance, bool) {
 	addr := ip.Unmap().String()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, e := range s.vms {
-		if e.rec.IP == addr && e.rec.State != StateDeleting {
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	for _, e := range r.s.vms {
+		if e.rec.Network == r.network && e.rec.IP == addr && e.rec.State != StateDeleting {
 			return instanceOf(e), true
 		}
 	}
@@ -208,15 +217,19 @@ func attestationError(e *entry) string {
 	return ""
 }
 
-// IMDSDeps is the imds.Handler wiring of this service: resolver, recording
-// attestor, report sink and the sysupdate tree of the image directory.
-func (s *Service) IMDSDeps() imds.Deps {
+// IMDSDeps is the imds.Handler wiring of the named network's IMDS: a
+// resolver that knows that network's leases only, the recording attestor,
+// the report sink and the sysupdate tree of the image directory. Every
+// network gets its own handler, so the VM ID a request resolves to, and
+// with it every nonce, quote and report it addresses, is that of the VM
+// holding the caller's address on the network the request arrived on.
+func (s *Service) IMDSDeps(network string) imds.Deps {
 	return imds.Deps{
-		Resolver:  s,
+		Resolver:  networkResolver{s: s, network: network},
 		Attestor:  recordingAttestor{s: s, inner: s.opts.Attestor},
 		Reports:   s,
 		Artifacts: imds.FSArtifacts{FS: os.DirFS(s.opts.Images.SysupdateDir())},
-		Log:       s.log,
+		Log:       s.log.With("network", network),
 	}
 }
 
@@ -238,7 +251,7 @@ func (s *Service) ServeIMDS(_ context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("listen imds on %s: %w", name, err)
 	}
-	srv := &http.Server{Handler: imds.Handler(s.IMDSDeps()), ReadHeaderTimeout: imdsHeaderTimeout}
+	srv := &http.Server{Handler: imds.Handler(s.IMDSDeps(name)), ReadHeaderTimeout: imdsHeaderTimeout}
 
 	s.mu.Lock()
 	if _, running := s.imds[name]; running {

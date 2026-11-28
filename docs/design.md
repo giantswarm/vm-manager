@@ -72,7 +72,8 @@ Packages (sibling layering, see [development.md](development.md) "Layout"):
   DHCP static leases keyed by the VM MAC, DNS, NAT to host, `GatewayVirtualIPs` including
   169.254.169.254). QEMU attaches with `-netdev stream,addr.type=unix`. `Listen` serves IMDS
   inside the stack, `Dial` reaches guests (ssh, kube-apiserver), port-forwards expose 6443.
-- `internal/imds`: HTTP handler for the Giant Swarm provider, VM identified by source IP.
+- `internal/imds`: HTTP handler for the Giant Swarm provider, VM identified by its source IP on
+  the network whose listener accepted the request (one handler per network).
 - `internal/storage` + `internal/varlink`: minimal JSON-over-AF_UNIX Varlink client;
   `io.systemd.StorageProvider.Acquire` on the `fs` provider creates per-VM target volumes
   (`create=new,size=`), attached as virtio-blk with `serial=target`; plain files below
@@ -462,7 +463,7 @@ require_attestation, wait_for none|installed|attested|ready), `start_vm`, `stop_
 | T0 unit | every package with fakes (fake runtime, fake storage, httptest IMDS, CAPI Ignition fixtures, go-tpm simulator) | < 30 s | every PR | `test.yml`, `ubuntu-latest`; `make test vet-e2e` also compiles the `e2e` tag, `make lint lint-e2e` lints it |
 | T1 contract | in-process MCP client over httptest against the fake runtime; REST parity via `statusFor` | < 10 s | every PR | `test.yml`, `ubuntu-latest` |
 | T2 image | mkosi build + `image-verify`: `systemd-dissect`, `ukify inspect`, `systemd-measure calculate` | minutes | every PR touching images/, vm-agent or the workflow; push to main; nightly through e2e | `image.yml`, `archlinux:latest` container (`--privileged`) on `ubuntu-26.04`, no mkosi cache (the current Arch repositories, as the release's `guest-image` job); artifact `guest-image` |
-| T3 boot e2e | Go tests tagged `e2e` with the real runtime on KVM (`e2e/`): install + reboot + READY, IMDS + firstboot, Ignition files + units applied, persistent `/etc`, sysext merged and measured, IPE enforced and locked, attestation learn / golden / tamper, 1 CP + 1 worker from CAPI-shaped Ignition (skipped for an image with IPE) | < 90 s per test except the cluster (2.5 to 3 min) and attestation (111 s for three servers); about 6 min for the suite, 45 m `go test` ceiling | every PR and push to main: fast subset (install/boot, IMDS, persistent `/etc`, sysext, IPE); nightly and manual: the full suite | `e2e.yml`, hosted `ubuntu-26.04` with nested KVM and `vhost_vsock`, qemu/swtpm/ovmf from apt, the `guest-image` artifact built in the run or reused from main; developers run `make e2e` on their KVM host |
+| T3 boot e2e | Go tests tagged `e2e` with the real runtime on KVM (`e2e/`): install + reboot + READY, IMDS + firstboot, Ignition files + units applied, persistent `/etc`, sysext merged and measured, IPE enforced and locked, attestation learn / golden / tamper, 1 CP + 1 worker from CAPI-shaped Ignition (skipped for an image with IPE) | < 90 s per test except the cluster (2.5 to 3 min) and attestation (111 s for three servers); about 6 min for the suite, 45 m `go test` ceiling | every PR and push to main: fast subset (install/boot, IMDS including networks with overlapping CIDRs, persistent `/etc`, sysext, IPE); nightly and manual: the full suite | `e2e.yml`, hosted `ubuntu-26.04` with nested KVM and `vhost_vsock`, qemu/swtpm/ovmf from apt, the `guest-image` artifact built in the run or reused from main; developers run `make e2e` on their KVM host |
 
 Boot-time budgets were set at installer phase to reboot < 60 s and installed boot to READY
 < 10 s; measured on the development host: install 12 s, installed boot to `READY=1` 11 to

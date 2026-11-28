@@ -94,7 +94,7 @@ func TestQuoteDetailsRecordedAndForgotten(t *testing.T) {
 	require.NoError(t, err)
 	h.install(v.ID)
 
-	a := h.svc.IMDSDeps().Attestor
+	a := h.svc.IMDSDeps(testNetwork).Attestor
 	nonce, err := a.Nonce(h.ctx, v.ID)
 	require.NoError(t, err)
 	att.results[v.ID+"/initrd"] = attest.Result{Verified: true, AKFingerprint: "ak-fp", PCRs: map[int]string{11: "ff", 0: "00"}, Learned: []int{0}}
@@ -123,7 +123,7 @@ func TestQuoteDetailsRecordedAndForgotten(t *testing.T) {
 	// A stage the attestor has no details for keeps the plain verdict.
 	nonce, err = a.Nonce(h.ctx, v.ID)
 	require.NoError(t, err)
-	_, err = h.svc.IMDSDeps().Attestor.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageReady, Nonce: nonce})
+	_, err = h.svc.IMDSDeps(testNetwork).Attestor.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageReady, Nonce: nonce})
 	require.NoError(t, err)
 	got, _ := h.svc.Attestation(v.ID)
 	require.NotNil(t, got.Ready)
@@ -152,7 +152,7 @@ func TestLayerCertificatesServedAndRequired(t *testing.T) {
 		got, err := h.svc.Get(v.ID)
 		require.NoError(t, err)
 		assert.Equal(t, []string{b.PEM, a.PEM}, got.LayerCertificates)
-		inst, ok := h.svc.LookupByIP(h.ctx, netip.MustParseAddr(got.IP))
+		inst, ok := h.lookup(netip.MustParseAddr(got.IP))
 		require.True(t, ok)
 		assert.Equal(t, []string{b.PEM, a.PEM}, inst.LayerCertificates, "served to the guest in order")
 	}
@@ -182,7 +182,7 @@ func TestReadyQuoteRecordsLayerCertificates(t *testing.T) {
 	h.restart()
 	v := h.create("ready")
 
-	a := h.svc.IMDSDeps().Attestor
+	a := h.svc.IMDSDeps(testNetwork).Attestor
 	nonce, err := a.Nonce(h.ctx, v.ID)
 	require.NoError(t, err)
 	att.results[v.ID+"/ready"] = attest.Result{LayerCertificates: []string{"aa", "bb"}}

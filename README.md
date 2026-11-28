@@ -328,8 +328,10 @@ different networks never see each other, even with overlapping CIDRs; a VM reach
 the host reaches.
 
 The IMDS lives at `169.254.169.254:80` as a virtual IP of the gateway, inside the stack,
-exactly where a cloud guest expects it; the guest is identified by its lease IP and
-nothing else (no token flow, `X-Forwarded-For` ignored, unknown addresses get 403). The
+exactly where a cloud guest expects it; the guest is identified by its lease IP on the
+network the request arrived on and nothing else (no token flow, `X-Forwarded-For` ignored,
+unknown addresses get 403). Every network's IMDS has its own handler that knows that
+network's leases only, so networks with overlapping CIDRs never answer for each other's VMs. The
 host alias translates to the host's `127.0.0.1` and is **off by default**
 (`EnableHostAlias`): it would expose vm-manager's own API to guests that have not
 attested yet. In the other direction `exec_vm` dials into the network for ssh, and
