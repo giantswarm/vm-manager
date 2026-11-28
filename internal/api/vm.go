@@ -151,8 +151,18 @@ type DeletedResponse struct {
 // createVM creates a VM. When the service returns a record together with an
 // error (the awaited milestone failed or timed out) the VM exists and the
 // error says how to follow it.
+//
+// User-data is refused on the network the server creates at startup: every
+// caller's VMs share it, one L2 segment, so a node bootstrapped there would
+// sit next to other callers' clusters. Bootstrapped VMs go on a network
+// their caller created, one per cluster; the API has no caller identity to
+// give each caller a network of its own.
 func (s Services) createVM(ctx context.Context, req CreateVMRequest) (*vm.VM, error) {
-	v, err := s.VM.Create(ctx, req.spec(s.defaultNetwork()))
+	spec := req.spec(s.defaultNetwork())
+	if len(spec.UserData) > 0 && spec.Network == s.defaultNetwork() {
+		return nil, fmt.Errorf("%w: user_data is refused on the %s network, which every caller's VMs share: create_network a network of your own (one per cluster) and pass its name as network", apierr.ErrInvalid, spec.Network)
+	}
+	v, err := s.VM.Create(ctx, spec)
 	if err != nil && v != nil {
 		detail := ""
 		if v.LastError != "" {

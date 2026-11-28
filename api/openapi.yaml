@@ -606,9 +606,14 @@ components:
         network:
           type: string
           default: default
+          description: >-
+            Network to attach to. The default network is shared by every caller's VMs and refuses user_data
+            (400): a VM with user_data goes on a network its caller created, one per cluster.
         user_data:
           type: string
-          description: CAPI bootstrap data as Ignition JSON, served at /user-data only after attestation and deleted once the first boot is past Ignition.
+          description: >-
+            CAPI bootstrap data as Ignition JSON, served at /user-data only after attestation and deleted once the
+            first boot is past Ignition. Refused on the default network.
         ssh_authorized_keys:
           type: array
           items:
