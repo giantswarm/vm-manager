@@ -1,0 +1,263 @@
+// Package deviceplugin is the kubelet device plugin that hands /dev/kvm and
+// /dev/vhost-vsock to an unprivileged vm-manager pod (`vm-manager
+// device-plugin`, a DaemonSet of the chart on the KVM nodes). A container
+// does not get a host device by mounting it: the device cgroup refuses the
+// open unless the runtime was told to admit it, which is what the kubelet
+// does for devices a device plugin allocates.
+//
+// The plugin advertises the resource ResourceName with Count devices while
+// every device node exists on the host; each allocation gives the container
+// all the nodes, read-write (the devices are shared: a VM per allocation is
+// not the unit, a vm-manager pod is). It registers with the kubelet through
+// its registration socket and registers again whenever the kubelet removed
+// the plugin's socket, which it does when it restarts.
+package deviceplugin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
+)
+
+// Defaults.
+const (
+	// ResourceName is the extended resource a vm-manager pod requests.
+	ResourceName = "giantswarm.io/kvm"
+	// SocketName is the plugin's socket in the kubelet's device plugin
+	// directory.
+	SocketName = "vm-manager-kvm.sock"
+	// DefaultCount is how many pods of a node may hold the devices at once.
+	DefaultCount = 10
+	// DefaultCheckInterval paces the health and socket checks.
+	DefaultCheckInterval = 5 * time.Second
+)
+
+// DefaultDevices are the nodes every vm-manager needs.
+var DefaultDevices = []string{"/dev/kvm", "/dev/vhost-vsock"}
+
+// Options configure a Plugin.
+type Options struct {
+	// Dir is the kubelet's device plugin directory, which holds its
+	// registration socket and the plugin's (pluginapi.DevicePluginPath).
+	Dir string
+	// Devices are the host paths handed to each container, at the same path.
+	Devices []string
+	// HostRoot is where the host's root is seen to check the devices exist
+	// ("/" when the plugin sees the host's /dev, a mount of it otherwise).
+	HostRoot string
+	// Count is the number of devices advertised.
+	Count int
+	// CheckInterval paces health and socket checks.
+	CheckInterval time.Duration
+	Logger        *slog.Logger
+}
+
+// Plugin serves pluginapi.DevicePluginServer.
+type Plugin struct {
+	pluginapi.UnimplementedDevicePluginServer
+	opts Options
+	log  *slog.Logger
+
+	mu      sync.Mutex
+	healthy bool
+	changed chan struct{}
+}
+
+// New builds a Plugin with defaults filled in.
+func New(opts Options) *Plugin {
+	if opts.Dir == "" {
+		opts.Dir = pluginapi.DevicePluginPath
+	}
+	if len(opts.Devices) == 0 {
+		opts.Devices = DefaultDevices
+	}
+	if opts.HostRoot == "" {
+		opts.HostRoot = "/"
+	}
+	if opts.Count <= 0 {
+		opts.Count = DefaultCount
+	}
+	if opts.CheckInterval <= 0 {
+		opts.CheckInterval = DefaultCheckInterval
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	return &Plugin{opts: opts, log: opts.Logger, changed: make(chan struct{})}
+}
+
+// Run serves and registers until ctx ends, starting over whenever the
+// kubelet removed the plugin's socket.
+func (p *Plugin) Run(ctx context.Context) error {
+	p.setHealth(p.devicesPresent())
+	go p.watchHealth(ctx)
+	for {
+		err := p.serveOnce(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		p.log.Warn("device plugin restarts", "err", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(p.opts.CheckInterval):
+		}
+	}
+}
+
+// serveOnce serves the plugin socket, registers with the kubelet and
+// returns when the socket disappears (the kubelet restarted) or ctx ends.
+func (p *Plugin) serveOnce(ctx context.Context) error {
+	socket := filepath.Join(p.opts.Dir, SocketName)
+	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stale plugin socket: %w", err)
+	}
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", socket, err)
+	}
+	srv := grpc.NewServer()
+	pluginapi.RegisterDevicePluginServer(srv, p)
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	defer srv.Stop()
+
+	if err := p.register(ctx); err != nil {
+		return err
+	}
+	p.log.Info("device plugin registered with the kubelet", "resource", ResourceName, "devices", p.opts.Devices, "count", p.opts.Count, "socket", socket)
+	tick := time.NewTicker(p.opts.CheckInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-served:
+			return fmt.Errorf("plugin server ended: %w", err)
+		case <-tick.C:
+			if _, err := os.Stat(socket); err != nil {
+				return fmt.Errorf("plugin socket gone (kubelet restarted): %w", err)
+			}
+		}
+	}
+}
+
+// register announces the plugin on the kubelet's registration socket.
+func (p *Plugin) register(ctx context.Context) error {
+	conn, err := grpc.NewClient("unix://"+filepath.Join(p.opts.Dir, filepath.Base(pluginapi.KubeletSocket)), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return fmt.Errorf("kubelet registration socket: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err = pluginapi.NewRegistrationClient(conn).Register(rctx, &pluginapi.RegisterRequest{
+		Version:      pluginapi.Version,
+		Endpoint:     SocketName,
+		ResourceName: ResourceName,
+		Options:      &pluginapi.DevicePluginOptions{},
+	})
+	if err != nil {
+		return fmt.Errorf("register with the kubelet: %w", err)
+	}
+	return nil
+}
+
+// devicesPresent reports whether every device node exists on the host as a
+// character device.
+func (p *Plugin) devicesPresent() bool {
+	for _, dev := range p.opts.Devices {
+		st, err := os.Stat(filepath.Join(p.opts.HostRoot, dev))
+		if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Plugin) watchHealth(ctx context.Context) {
+	tick := time.NewTicker(p.opts.CheckInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			p.setHealth(p.devicesPresent())
+		}
+	}
+}
+
+// setHealth records the devices' health and wakes ListAndWatch on a change.
+func (p *Plugin) setHealth(healthy bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if healthy == p.healthy {
+		return
+	}
+	p.log.Info("device health changed", "healthy", healthy, "devices", p.opts.Devices)
+	p.healthy = healthy
+	close(p.changed)
+	p.changed = make(chan struct{})
+}
+
+// devices is the advertised list with the current health.
+func (p *Plugin) devices() ([]*pluginapi.Device, chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	health := pluginapi.Unhealthy
+	if p.healthy {
+		health = pluginapi.Healthy
+	}
+	out := make([]*pluginapi.Device, p.opts.Count)
+	for i := range out {
+		out[i] = &pluginapi.Device{ID: "kvm-" + strconv.Itoa(i), Health: health}
+	}
+	return out, p.changed
+}
+
+// GetDevicePluginOptions implements pluginapi.DevicePluginServer.
+func (p *Plugin) GetDevicePluginOptions(context.Context, *pluginapi.Empty) (*pluginapi.DevicePluginOptions, error) {
+	return &pluginapi.DevicePluginOptions{}, nil
+}
+
+// ListAndWatch implements pluginapi.DevicePluginServer: the list now, and
+// again whenever the health changes.
+func (p *Plugin) ListAndWatch(_ *pluginapi.Empty, stream pluginapi.DevicePlugin_ListAndWatchServer) error {
+	for {
+		devs, changed := p.devices()
+		if err := stream.Send(&pluginapi.ListAndWatchResponse{Devices: devs}); err != nil {
+			return err
+		}
+		select {
+		case <-stream.Context().Done():
+			return nil
+		case <-changed:
+		}
+	}
+}
+
+// Allocate implements pluginapi.DevicePluginServer: every container gets
+// every device node, read-write, at its host path.
+func (p *Plugin) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*pluginapi.AllocateResponse, error) {
+	resp := &pluginapi.AllocateResponse{}
+	for range req.GetContainerRequests() {
+		specs := make([]*pluginapi.DeviceSpec, 0, len(p.opts.Devices))
+		for _, dev := range p.opts.Devices {
+			specs = append(specs, &pluginapi.DeviceSpec{ContainerPath: dev, HostPath: dev, Permissions: "rw"})
+		}
+		resp.ContainerResponses = append(resp.ContainerResponses, &pluginapi.ContainerAllocateResponse{Devices: specs})
+	}
+	return resp, nil
+}

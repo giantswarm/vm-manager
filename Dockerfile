@@ -31,9 +31,10 @@ RUN apt-get update \
 ARG TARGETOS
 ARG TARGETARCH
 COPY vm-manager-${TARGETOS}-${TARGETARCH} /usr/local/bin/vm-manager
-# Root, on purpose: the pod runs privileged for the node's devices (the chart
-# says why), and as root vm-manager starts the QEMU and swtpm of each VM as a
-# user of their own, without capabilities (--vm-uid-base); the state
-# directory is the pod's own volume.
+# Root, on purpose: vm-manager starts the QEMU and swtpm of each VM as a user
+# of their own, without capabilities (--vm-uid-base); the pod is otherwise
+# unprivileged (the chart says how) and the state directory is its own
+# volume. The same image runs `vm-manager device-plugin`, the chart's
+# DaemonSet that hands the pod /dev/kvm and /dev/vhost-vsock.
 ENTRYPOINT ["/usr/local/bin/vm-manager"]
 CMD ["serve"]

@@ -162,6 +162,17 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   integration test `TestIntegrationSystemdExec` drives the host's real user
   manager; `TestOSExecUser` needs root (run the package's test binary in the
   vm-manager container image).
+- `internal/runtime/seccomp` — the filter `serve --seccomp-filter` installs on
+  vm-manager and every process it starts: Docker's default profile
+  (`github.com/moby/profiles/seccomp`, which containerd's RuntimeDefault mirrors)
+  resolved for the process' capabilities and kernel, plus `socket(AF_VSOCK)`, compiled
+  for x86-64 alone (other ABIs refused) into a binary search on the syscall number;
+  `Check` proves it with a `keyctl` that must fail with EPERM. The tests run the program
+  in x/net/bpf's interpreter against the rules and install it in a child.
+- `internal/deviceplugin` — `vm-manager device-plugin`: the kubelet device plugin
+  advertising `giantswarm.io/kvm` while `/dev/kvm` and `/dev/vhost-vsock` exist, each
+  allocation both nodes read-write; registers again when the kubelet removed its
+  socket. Tested against a fake kubelet.
 - `internal/runtime/qemu` — the VM process runtime. `Command(Spec)` is a pure
   function from a `Spec` (phase `install` or `boot`, UKI, installer DDI, target
   disk, netdevs, SMBIOS type 1, credentials as SMBIOS type 11
@@ -383,7 +394,7 @@ automation. The tiers are those of [design.md](design.md) "Testing strategy".
 | `test.yml` | `ubuntu-latest` | every PR, push to main | `make test vet-e2e` (T0/T1, plus `go vet -tags e2e ./e2e/...` so the e2e package cannot rot unnoticed) and `make lint lint-e2e` |
 | `image.yml` | `archlinux:latest` container (`--privileged`) on `ubuntu-26.04` | PRs touching `images/**`, `cmd/vm-agent/**`, `internal/agent/**` or the workflow; push to main with the same paths; manual; called by `e2e.yml` | `make -C images` (all: keys, base image, every Kubernetes sysext of `KUBERNETES_VERSIONS`, verify; T2), sizes and the expected PCR 11 values in the job summary, `images/build/` (UKI, disk image, split partitions, `sysupdate/`, `policy.json`; not `base/`) as the **`guest-image`** artifact, 7 days (30 on main) |
 | `e2e.yml` | `ubuntu-26.04` (nested KVM) | every PR, push to main: **fast** subset; nightly 02:17 UTC and manual: **full** suite | T3: `go test -tags e2e` against the artifact, consoles and logs as the **`e2e-logs-<suite>`** artifact |
-| `chart.yml` | `ubuntu-latest` | every PR, push to main | `make helm-lint helm-verify`: the chart lints and the render assertions of `hack/verify-chart.sh` hold (privileged, no hostPath, the guest-image init container and its reference, the state claim, OAuth from the identity contract, the MCPServer CR) |
+| `chart.yml` | `ubuntu-latest` | every PR, push to main | `make helm-lint helm-verify`: the chart lints and the render assertions of `hack/verify-chart.sh` hold (unprivileged with its seven capabilities, `--seccomp-filter` and the device request, the device plugin's DaemonSet the only node paths, the guest-image init container and its reference, the state claim, OAuth from the identity contract, the MCPServer CR) |
 
 The image build runs in an Arch container because the image is Arch (mkosi 27, systemd 261,
 erofs-utils, ukify, systemd-measure) and the hosted Ubuntu runner has none of that at the needed

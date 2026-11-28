@@ -35,8 +35,21 @@ const (
 )
 
 // isolationRunFlags are the docker run flags of the container besides its
-// name, volumes and image: the chart's security context.
-var isolationRunFlags = []string{"--privileged"}
+// name, volumes and image: the chart's security context. The two device
+// nodes are what the device plugin allocates (internal/deviceplugin), the
+// capabilities and Unconfined with no_new_privs the container's
+// securityContext; vm-manager filters itself (--seccomp-filter).
+var isolationRunFlags = []string{
+	"--device", "/dev/kvm", "--device", "/dev/vhost-vsock",
+	"--cap-drop", "ALL",
+	"--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "KILL",
+	"--cap-add", "SETGID", "--cap-add", "SETUID", "--cap-add", "SETPCAP",
+	"--security-opt", "seccomp=unconfined", "--security-opt", "no-new-privileges",
+}
+
+// isolationCapBnd is the bounding set of those capabilities: CHOWN 0,
+// DAC_OVERRIDE 1, FOWNER 3, KILL 5, SETGID 6, SETUID 7, SETPCAP 8.
+const isolationCapBnd = "00000000000001eb"
 
 // isolationVM is one VM of the test and its network.
 type isolationVM struct {
@@ -92,6 +105,16 @@ func TestHostIsolation(t *testing.T) {
 	assert.GreaterOrEqual(t, b.v.UID, vm.DefaultUIDBase)
 	assert.NotEqual(t, a.v.UID, b.v.UID, "every VM gets a user of its own")
 
+	// vm-manager itself: unprivileged but for its seven capabilities, under
+	// the filter it installed, which refused its keyctl probe.
+	server := statusOf(t, c.pid(ctx))
+	assert.Equal(t, "0 0 0 0", server.field("Uid"), "vm-manager runs as root, the per-VM users need it")
+	assert.Equal(t, isolationCapBnd, server.field("CapBnd"), "vm-manager's bounding set is its seven capabilities")
+	assert.Equal(t, "1", server.field("NoNewPrivs"))
+	assert.Equal(t, "2", server.field("Seccomp"), "vm-manager runs under its own filter in an Unconfined container")
+	assert.Equal(t, "1", server.field("Seccomp_filters"))
+	assert.True(t, c.logged(ctx, "seccomp filter in force"), "vm-manager logs that the filter refused its probe")
+
 	children := childrenOf(t, c.pid(ctx))
 	for _, x := range vms {
 		x.qemu = findChild(t, children, "guest="+x.v.ID)
@@ -110,7 +133,7 @@ func TestHostIsolation(t *testing.T) {
 		assert.Len(t, strings.Fields(x.qemu.field("Groups")), 1, "QEMU has its network's group")
 		assert.Equal(t, "2", x.qemu.field("Seccomp"), "QEMU runs under seccomp filters")
 		filters, _ := strconv.Atoi(x.qemu.field("Seccomp_filters"))
-		assert.GreaterOrEqual(t, filters, 2, "vm-manager's io_uring filter and QEMU's -sandbox")
+		assert.GreaterOrEqual(t, filters, 3, "vm-manager's own filter, its io_uring filter and QEMU's -sandbox")
 		assert.Contains(t, x.qemu.cmdline, "-sandbox\x00"+qemu.Sandbox+"\x00")
 	}
 	assert.NotEqual(t, a.qemu.field("Groups"), b.qemu.field("Groups"), "two networks, two groups")
@@ -213,6 +236,7 @@ func runContainer(ctx context.Context, t *testing.T, ref, imageDir string) *cont
 		"--image-dir", isolationImageDir,
 		"--stop-timeout", stopTimeout.String(),
 		flagLearnGolden,
+		"--seccomp-filter",
 	)
 	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput() // #nosec G204 -- arguments built above
 	require.NoError(t, err, "docker run: %s", out)
@@ -278,6 +302,12 @@ func (c *container) logs(ctx context.Context) string {
 	return fmt.Sprintf("--- last %d lines of container %s ---\n%s\n--- end container log ---", consoleTailLines, c.name, out)
 }
 
+// logged reports whether the container's whole log holds s.
+func (c *container) logged(ctx context.Context, s string) bool {
+	out, _ := exec.CommandContext(ctx, "docker", "logs", c.name).CombinedOutput() // #nosec G204 -- generated name
+	return strings.Contains(string(out), s)
+}
+
 // networkSocket is a network's QEMU socket in the container
 // (internal/network: <state>/networks/<name>/qemu.sock).
 func networkSocket(name string) string {
@@ -302,6 +332,24 @@ func (p procStatus) summary() string {
 	return strings.Join(parts, " ")
 }
 
+// statusOf reads /proc/<pid>/status.
+func statusOf(t *testing.T, pid int) procStatus {
+	t.Helper()
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)) // #nosec G304 -- /proc/<pid>/status
+	require.NoError(t, err)
+	return procStatus{pid: pid, status: parseStatus(string(raw))}
+}
+
+func parseStatus(raw string) map[string]string {
+	status := map[string]string{}
+	for _, line := range strings.Split(raw, "\n") {
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			status[k] = strings.Join(strings.Fields(v), " ")
+		}
+	}
+	return status
+}
+
 // findChild is the one child of the server whose command line contains
 // marker (a VM's id in QEMU's -name, its tpm dir in swtpm's arguments).
 func findChild(t *testing.T, children map[int]string, marker string) procStatus {
@@ -312,15 +360,7 @@ func findChild(t *testing.T, children map[int]string, marker string) procStatus 
 		if err != nil || !strings.Contains(string(cmdline), marker) {
 			continue
 		}
-		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)) // #nosec G304 -- /proc/<pid>/status
-		require.NoError(t, err)
-		status := map[string]string{}
-		for _, line := range strings.Split(string(raw), "\n") {
-			if k, v, ok := strings.Cut(line, ":"); ok {
-				status[k] = strings.Join(strings.Fields(v), " ")
-			}
-		}
-		found = append(found, procStatus{pid: pid, comm: comm, status: status, cmdline: string(cmdline)})
+		found = append(found, procStatus{pid: pid, comm: comm, status: statusOf(t, pid).status, cmdline: string(cmdline)})
 	}
 	require.Len(t, found, 1, "children of vm-manager with %q in their command line: %v", marker, children)
 	return found[0]

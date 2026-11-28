@@ -27,6 +27,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/network"
 	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
+	"github.com/giantswarm/vm-manager/internal/runtime/seccomp"
 	"github.com/giantswarm/vm-manager/internal/server"
 	"github.com/giantswarm/vm-manager/internal/storage"
 	"github.com/giantswarm/vm-manager/internal/tpm"
@@ -79,6 +80,7 @@ type serveOptions struct {
 	launcher       string
 	detachVMs      bool
 	vmUIDBase      uint32
+	seccompFilter  bool
 
 	metricsEnabled          bool
 	metricsGuestSeriesLimit int
@@ -126,6 +128,7 @@ environment variable named next to it; flags win over the environment.`,
 	f.IntVar(&o.notifyPort, "notify-port", envInt("VM_MANAGER_NOTIFY_PORT", 0), "vsock port guests send sd_notify messages (READY=1, STATUS=) to; 0 lets the kernel pick one (VM_MANAGER_NOTIFY_PORT)")
 	f.StringVar(&o.launcher, "launcher", envOr("VM_MANAGER_LAUNCHER", string(proc.LauncherAuto)), "How QEMU and swtpm are started: systemd runs each as a transient unit (vm-manager-<id>-qemu, -swtpm) under the system manager as root or the user's own manager otherwise, so VMs survive a vm-manager restart; process runs plain children that end with vm-manager; auto picks systemd when a manager is reachable (VM_MANAGER_LAUNCHER)")
 	f.Uint32Var(&o.vmUIDBase, "vm-uid-base", envUint32("VM_MANAGER_VM_UID_BASE", vm.DefaultUIDBase), "First of the user ids the QEMU and swtpm of each VM run as when vm-manager runs as root, one per VM; the next 2^24 ids above that range are the networks' groups. Two vm-managers on one host need different bases (VM_MANAGER_VM_UID_BASE)")
+	f.BoolVar(&o.seccompFilter, "seccomp-filter", envBool("VM_MANAGER_SECCOMP_FILTER", false), "Install the container runtime's default seccomp set plus socket(AF_VSOCK) on vm-manager and every process it starts, before anything else runs; for a pod that runs Unconfined because the runtime's default refuses the vsock sockets the guests' READY=1 and ssh need. vm-manager refuses to start when the filter is not in force (VM_MANAGER_SECCOMP_FILTER)")
 	f.BoolVar(&o.detachVMs, "detach-vms-on-exit", envBool("VM_MANAGER_DETACH_VMS_ON_EXIT", true), "Leave running VMs to the next vm-manager on shutdown instead of stopping them; effective with the systemd launcher only, which the next start reattaches to (VM_MANAGER_DETACH_VMS_ON_EXIT)")
 	f.BoolVar(&o.metricsEnabled, "metrics-enabled", envBool("VM_MANAGER_METRICS_ENABLED", true), "Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz: per-VM host metrics and the guests' systemd-report families (VM_MANAGER_METRICS_ENABLED)")
 	f.IntVar(&o.metricsGuestSeriesLimit, "metrics-guest-series-limit", envInt("VM_MANAGER_METRICS_GUEST_SERIES_LIMIT", metrics.DefaultMaxGuestSeries), "Series kept per VM from one systemd-report upload; the rest are counted in vm_guest_report_series_dropped_total (VM_MANAGER_METRICS_GUEST_SERIES_LIMIT)")
@@ -216,6 +219,32 @@ func (o *serveOptions) complete() error {
 	return nil
 }
 
+// installSeccompFilter puts the runtime's default seccomp set plus
+// socket(AF_VSOCK) on every thread of the process (internal/runtime/seccomp)
+// and proves it in force: a keyctl the set refuses must fail with EPERM.
+func installSeccompFilter(log *slog.Logger) error {
+	caps, err := seccomp.EffectiveCapabilities()
+	if err != nil {
+		return fmt.Errorf("--seccomp-filter: %w", err)
+	}
+	profile, err := seccomp.RuntimeDefault(caps)
+	if err != nil {
+		return fmt.Errorf("--seccomp-filter: %w", err)
+	}
+	prog, err := seccomp.Compile(profile.Rules, profile.Default)
+	if err != nil {
+		return fmt.Errorf("--seccomp-filter: %w", err)
+	}
+	if err := seccomp.Install(prog); err != nil {
+		return fmt.Errorf("--seccomp-filter: %w", err)
+	}
+	if err := seccomp.Check(); err != nil {
+		return fmt.Errorf("--seccomp-filter: %w", err)
+	}
+	log.Info("seccomp filter in force: the runtime's default set plus socket(AF_VSOCK); keyctl refused", "syscalls", profile.Syscalls, "rules", len(profile.Rules), "instructions", len(prog), "capabilities", caps)
+	return nil
+}
+
 // uidBase is vm.Options.UIDBase: per-VM users need root, without it QEMU
 // and swtpm run as vm-manager's own user, shared by every VM.
 func (o *serveOptions) uidBase(log *slog.Logger) uint32 {
@@ -234,6 +263,11 @@ func runServe(ctx context.Context, o *serveOptions) error {
 	}
 	bridgeLogrus(log)
 	warnDeprecatedOAuthOptions(o, log)
+	if o.seccompFilter {
+		if err := installSeccompFilter(log); err != nil {
+			return err
+		}
+	}
 
 	// OTLP export when OTEL_EXPORTER_OTLP_ENDPOINT is set (the chart's
 	// observability.otel); the W3C propagator either way.
