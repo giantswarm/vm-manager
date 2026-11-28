@@ -214,6 +214,9 @@ type process struct {
 	wait     <-chan proc.ExitStatus
 	notify   <-chan qemu.Notification
 	timedOut bool
+	// cmdlineExtra is the command line the process passed to systemd-stub
+	// (qemu.Spec.KernelCmdlineExtra); a reattached process leaves it empty.
+	cmdlineExtra string
 	// done is closed by the supervisor once the process exited and swtpm
 	// was stopped.
 	done chan struct{}

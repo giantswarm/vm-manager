@@ -82,6 +82,36 @@ func TestPolicyFor(t *testing.T) {
 	assert.ErrorContains(t, err, "lacks phase")
 }
 
+func TestPolicyForKernelCmdlineExtra(t *testing.T) {
+	h := newHarness(t)
+	hexA := strings.Repeat("a", 64)
+	h.restartWithPolicy(`{"pcr11":{"enter-initrd":"` + hexA + `","enter-initrd:leave-initrd:sysinit:ready":"` + hexA + `"}}`)
+	v := h.create("cmdline")
+	extra := func() string {
+		t.Helper()
+		p, err := h.svc.PolicyFor(h.ctx, v.ID)
+		require.NoError(t, err)
+		return p.KernelCmdlineExtra
+	}
+	h.waitState(v.ID, vm.StateInstalling)
+	assert.Empty(t, extra(), "the installer boot passes none")
+	b := h.install(v.ID)
+	assert.Equal(t, "ignition.firstboot", b.Spec().KernelCmdlineExtra)
+	assert.Equal(t, "ignition.firstboot", extra(), "what the first installed boot passed")
+	v = h.ready(v.ID, v.CID)
+	assert.True(t, v.Booted)
+	assert.Equal(t, "ignition.firstboot", extra(), "a quote after READY=1 is still one of the first boot")
+	assert.Equal(t, "ignition.firstboot", v.KernelCmdlineExtra, "get_vm shows it")
+
+	h.restart()
+	assert.Equal(t, "ignition.firstboot", extra(), "kept with the record across a restart of vm-manager")
+
+	// The harness's runtime does not reattach, so the VM is stopped now.
+	_, err := h.svc.Start(h.ctx, v.ID)
+	require.NoError(t, err)
+	assert.Empty(t, extra(), "every later boot passes none")
+}
+
 func TestQuoteDetailsRecordedAndForgotten(t *testing.T) {
 	h := newHarness(t)
 	att := &detailedAttestor{results: map[string]attest.Result{}}

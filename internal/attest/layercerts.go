@@ -5,8 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"strconv"
 	"strings"
@@ -74,24 +74,19 @@ func measuredLayerCertificates(log, quoted []byte) ([]string, error) {
 	}
 	var digests []string
 	n := 0
-	for i, raw := range bytes.Split(log, []byte{recordSeparator}) {
-		raw = bytes.TrimSpace(raw)
-		if len(raw) == 0 {
-			continue
-		}
-		var rec logRecord
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			return nil, fmt.Errorf("userspace log record %d: %v", i, err)
-		}
-		if rec.PCR == nil || *rec.PCR != PCRSystemIdentity {
-			continue
+	for rec, err := range userspaceRecords(log, PCRSystemIdentity) {
+		if err != nil {
+			return nil, err
 		}
 		n++
-		digest, cert, err := rec.bound()
-		if err != nil {
-			return nil, fmt.Errorf("userspace log record %d: %v", i, err)
+		digest, word, err := rec.bound(PCRSystemIdentity)
+		if err == nil {
+			err = checkPCR15Word(word)
 		}
-		if cert != "" {
+		if err != nil {
+			return nil, fmt.Errorf("userspace log record %d: %v", rec.index, err)
+		}
+		if cert, ok := layercert.DigestFromWord(word); ok {
 			digests = append(digests, cert)
 		}
 		h := sha256.New()
@@ -105,12 +100,46 @@ func measuredLayerCertificates(log, quoted []byte) ([]string, error) {
 	return nil, fmt.Errorf("the %d pcr 15 records of the userspace log replay to %x, the quote has %x", n, pcr, quoted)
 }
 
-// bound checks a PCR 15 record against its content and returns its sha256
-// digest and, for a layer certificate word, the certificate digest it names.
-func (r logRecord) bound() (digest []byte, cert string, err error) {
+// indexedRecord is a userspace log record and its position in the log.
+type indexedRecord struct {
+	logRecord
+	index int
+}
+
+// userspaceRecords yields the records of one PCR in the userspace log with
+// their position, in order; records of other PCRs and without "pcr" (NvPCR
+// extensions) are skipped. A record that does not parse ends the sequence
+// with its error, but only when the caller reads that far: the log may end
+// in a record systemd was still writing when the agent read it.
+func userspaceRecords(log []byte, pcr int) iter.Seq2[indexedRecord, error] {
+	return func(yield func(indexedRecord, error) bool) {
+		for i, raw := range bytes.Split(log, []byte{recordSeparator}) {
+			raw = bytes.TrimSpace(raw)
+			if len(raw) == 0 {
+				continue
+			}
+			var rec logRecord
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				yield(indexedRecord{}, fmt.Errorf("userspace log record %d: %v", i, err))
+				return
+			}
+			if rec.PCR == nil || *rec.PCR != pcr {
+				continue
+			}
+			if !yield(indexedRecord{rec, i}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// bound checks a record of pcr against its content and returns its sha256
+// digest and its word: it must be a systemd record with a string content
+// whose sha256 digest is the sha256 of that string.
+func (r logRecord) bound(pcr int) (digest []byte, word string, err error) {
 	word, ok := r.word()
 	if !ok {
-		return nil, "", errors.New("not a systemd record with a string content, which pcr 15 does not accept")
+		return nil, "", fmt.Errorf("not a systemd record with a string content, which pcr %d does not accept", pcr)
 	}
 	if digest, err = r.sha256(); err != nil {
 		return nil, "", err
@@ -118,15 +147,21 @@ func (r logRecord) bound() (digest []byte, cert string, err error) {
 	if sum := sha256.Sum256([]byte(word)); !bytes.Equal(sum[:], digest) {
 		return nil, "", fmt.Errorf("its sha256 digest is not the digest of %s", quoteWord(word))
 	}
+	return digest, word, nil
+}
+
+// checkPCR15Word requires a bound PCR 15 word to start with one of
+// pcr15Words and a layer certificate word to name a well-formed digest.
+func checkPCR15Word(word string) error {
 	if !slices.ContainsFunc(pcr15Words, func(prefix string) bool { return strings.HasPrefix(word, prefix) }) {
-		return nil, "", fmt.Errorf("%s is not a pcr 15 measurement of the image (%s)", quoteWord(word), strings.Join(pcr15Words, ", "))
+		return fmt.Errorf("%s is not a pcr 15 measurement of the image (%s)", quoteWord(word), strings.Join(pcr15Words, ", "))
 	}
 	if strings.HasPrefix(word, layercert.WordPrefix) {
-		if cert, ok = layercert.DigestFromWord(word); !ok {
-			return nil, "", fmt.Errorf("%s is not %s<lowercase hex sha256>", quoteWord(word), layercert.WordPrefix)
+		if _, ok := layercert.DigestFromWord(word); !ok {
+			return fmt.Errorf("%s is not %s<lowercase hex sha256>", quoteWord(word), layercert.WordPrefix)
 		}
 	}
-	return digest, cert, nil
+	return nil
 }
 
 // quoteWord quotes a guest-supplied word for a verdict, cut to

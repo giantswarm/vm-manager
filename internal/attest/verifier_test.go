@@ -44,6 +44,9 @@ type env struct {
 	// records is systemd's userspace measurement log, one record per
 	// element, posted with every quote.
 	records [][]byte
+	// firmware is the firmware event log, posted with every quote when
+	// it has events (logFirmware).
+	firmware []tpmquote.Event
 }
 
 func newEnv(t *testing.T, learn bool) *env {
@@ -125,8 +128,12 @@ func (e *env) request(ak *quotetest.AK, stage imds.Stage, pcrs ...int) imds.Quot
 	for i, v := range e.sim.ReadPCRs(pcrs...) {
 		bank[fmt.Sprint(i)] = hex.EncodeToString(v)
 	}
-	return imds.QuoteRequest{Stage: stage, Nonce: nonce, AKPub: ak.PubBytes, Quote: quote, Signature: sig,
+	req := imds.QuoteRequest{Stage: stage, Nonce: nonce, AKPub: ak.PubBytes, Quote: quote, Signature: sig,
 		PCRs: map[string]map[string]string{attest.Bank: bank}, UserspaceLog: bytes.Join(e.records, nil)}
+	if len(e.firmware) > 0 {
+		req.EventLog = quotetest.EncodeEventLog(e.firmware...)
+	}
+	return req
 }
 
 // measure extends PCR 15 with each word the way systemd-pcrextend does and
@@ -171,7 +178,7 @@ func TestVerifierAcceptsInitrdAndReady(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, r.Verified)
 	assert.Equal(t, tpmquote.Fingerprint(&e.ak.Public), r.AKFingerprint)
-	assert.Len(t, r.PCRs, 9)
+	assert.Len(t, r.PCRs, 10)
 	assert.Equal(t, e.policy.PCR11[attest.PhaseInitrd], r.PCRs[11])
 	assert.Empty(t, r.Learned)
 	assert.Equal(t, e.now, r.At)
@@ -184,7 +191,7 @@ func TestVerifierAcceptsInitrdAndReady(t *testing.T) {
 	r, ok = e.v.Result(vmID, imds.StageReady)
 	require.True(t, ok)
 	assert.Equal(t, []int{13}, r.Learned)
-	assert.Len(t, r.PCRs, 11)
+	assert.Len(t, r.PCRs, 12)
 	assert.Empty(t, r.LayerCertificates, "none served, none measured")
 	assert.Equal(t, e.policy.PCR11[attest.PhaseReady], r.PCRs[11], "software-predicted phase path matches the TPM")
 
@@ -315,7 +322,7 @@ func TestVerifierRejectsPolicyMismatch(t *testing.T) {
 		assert.Contains(t, res.Message, "no golden value for pcr 0,7 in the image policy")
 		assert.Contains(t, res.Message, "--attestation-learn-golden")
 		r, _ := e.v.Result(vmID, imds.StageInitrd)
-		assert.Len(t, r.PCRs, 9, "observed values are kept even on rejection")
+		assert.Len(t, r.PCRs, 10, "observed values are kept even on rejection")
 	})
 
 	t.Run("no policy", func(t *testing.T) {
@@ -454,7 +461,9 @@ func TestVerifierRejectsBadQuotes(t *testing.T) {
 
 	t.Run("coverage", func(t *testing.T) {
 		req := e.request(e.ak, imds.StageInitrd, 0, 1, 2, 3, 4, 5, 6, 7)
-		assert.Equal(t, "quote covers pcrs 0,1,2,3,4,5,6,7 but stage initrd also needs 11", e.submit(req).Message)
+		assert.Equal(t, "quote covers pcrs 0,1,2,3,4,5,6,7 but stage initrd also needs 11,12", e.submit(req).Message)
+		req = e.request(e.ak, imds.StageInitrd, 0, 1, 2, 3, 4, 5, 6, 7, 11)
+		assert.Equal(t, "quote covers pcrs 0,1,2,3,4,5,6,7,11 but stage initrd also needs 12 (pcr 12: the image's vm-agent predates kernel command line attestation, boot a guest image of this release)", e.submit(req).Message, "an agent of an earlier release")
 	})
 
 	t.Run("signature", func(t *testing.T) {
@@ -505,7 +514,7 @@ func TestVerifierAcceptsAgentQuotes(t *testing.T) {
 	r, ok := e.v.Result(vmID, imds.StageInitrd)
 	require.True(t, ok)
 	assert.Len(t, r.AKFingerprint, 64)
-	assert.Len(t, r.PCRs, 9)
+	assert.Len(t, r.PCRs, 10)
 
 	// The persistent AK is the same key on the next quote, so the pin holds.
 	e.toReady()

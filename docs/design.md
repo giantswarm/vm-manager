@@ -183,7 +183,7 @@ Phase B, installed boot (every boot from now on):
    (wanted by `initrd.target`, `After=systemd-pcrphase-initrd.service` so PCR 11 carries
    exactly `enter-initrd`, after the IMDS early network, `Before=ignition-fetch.service`
    through a drop-in on the fetch unit) runs `vm-agent attest --stage=initrd --timeout=90s`:
-   a nonce, a quote of PCRs 0-7 and 11 with the VM's AK, posted with both event logs.
+   a nonce, a quote of PCRs 0-7, 11 and 12 with the VM's AK, posted with both event logs.
    vm-manager verifies and marks the VM attested; until then `/user-data` is 503 with
    `Retry-After`, which Ignition's fetch stage retries with backoff (see the IMDS
    contract). A rejected quote fails the unit visibly (exit 2) but not the boot: with
@@ -236,8 +236,8 @@ skipping phase A when TPM-bound install credentials are not needed.
 
 ### Open points found while building waves 1 to 3
 
-Each point that is closed starts with **Implemented** and names the PR or test that
-closed it; the two without it are open and scheduled in [plan.md](plan.md).
+Each point starts with **Implemented** or **Resolved** and names the PR or test that
+closed it; open follow-ups are scheduled in [plan.md](plan.md).
 
 - **PCR 13 and sysexts.** Implemented (#27, `e2e/kubernetes_sysext_test.go`). systemd
   261 measures only stub-loaded extensions
@@ -299,12 +299,23 @@ closed it; the two without it are open and scheduled in [plan.md](plan.md).
   13 (sysext). A per-VM prediction of 1 and 5 by replaying the firmware event log the
   agent already posts (`event_log`) against what vm-manager itself passed as SMBIOS and
   what sysinstall wrote as GPT is the follow-up if they are wanted.
-- **PCR 12 is not in the policy (open).** systemd-stub measures the kernel command line
-  additions (`io.systemd.stub.kernel-cmdline-extra`, i.e. `ignition.firstboot`) and
-  credentials into PCR 12, not 11, so the policy's PCR 11 does not cover them and the
-  command line is no tamper case for it; the agent does not quote PCR 12 yet. A
-  predicted PCR 12 (the stub's measurements are documented and vm-manager knows what
-  it passed) would close this. Follow-up, not scheduled.
+- **PCR 12 and the kernel command line.** Implemented (#293,
+  `e2e/kernel_cmdline_attestation_test.go`). With Secure Boot off, systemd-stub uses a
+  command line it is passed (a Type #1 entry's `options`) instead of the UKI's own, so
+  PCR 11 does not cover what the kernel runs with; systemd-boot and systemd-stub both
+  measure such a command line into PCR 12, the stub also the
+  `io.systemd.stub.kernel-cmdline-extra` addition and the credential archives it and
+  systemd-boot load from the ESP. Both stages quote PCR 12; the verifier replays the
+  firmware event log and the userspace log's `os-separator` against it and requires the
+  command lines to be exactly what vm-manager passed (`attest.Policy.KernelCmdlineExtra`,
+  the VM record's `kernelCmdlineExtra`, set when its installed boot starts). The command
+  line's digest binds its text; a credential archive's does not, because its files are
+  TPM-sealed per install (the `extra` credentials `systemd-sysinstall` writes, the
+  pcrlock policy `systemd-sysupdate-notify-pcrlock` writes into `/loader/credentials/`),
+  so archives are accepted by description, at most one per kind. Closing that is the image's part: an
+  installed system without ESP credentials (vm-manager passes them over SMBIOS on every
+  boot) has no archive in PCR 12, and Secure Boot makes the stub ignore loader command
+  lines.
 - **VM processes and vm-manager restarts.** Resolved: QEMU and swtpm run as transient
   systemd *services* (`systemd-run --service-type=exec -p RemainAfterExit=yes`, units
   `vm-manager-<id>-qemu` and `-swtpm` in `vm-manager.slice`), started under the user

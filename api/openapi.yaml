@@ -774,6 +774,9 @@ components:
             When the boot the user-data was released to was past Ignition (its verified ready-stage quote or
             READY=1, whichever came first). The user-data was deleted then; the IMDS answers 410 for it and no
             later boot runs Ignition. Absent for a VM without user-data.
+        kernelCmdlineExtra:
+          type: string
+          description: The command line the current (or last) installed boot passed to systemd-stub (io.systemd.stub.kernel-cmdline-extra), ignition.firstboot on a boot that runs Ignition; PCR 12 of that boot must measure exactly it.
         status:
           type: string
           description: The last STATUS= the guest sent.

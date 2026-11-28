@@ -83,8 +83,9 @@ func (s *Service) StoreReport(ctx context.Context, vmID string, report json.RawM
 
 // PolicyFor implements attest.PolicyProvider: the policy of the image the
 // VM was created from, with the VM's Kubernetes version selecting the PCR
-// 13 entry and the digests of the layer certificates the IMDS serves it as
-// what PCR 15 must measure. Errors wrap attest.ErrNoPolicy when the image or its policy is
+// 13 entry, the digests of the layer certificates the IMDS serves it as
+// what PCR 15 must measure and the command line its current boot passed to
+// systemd-stub as what PCR 12 must. Errors wrap attest.ErrNoPolicy when the image or its policy is
 // missing or invalid, apierr.ErrNotFound for an unknown VM.
 func (s *Service) PolicyFor(_ context.Context, vmID string) (attest.Policy, error) {
 	v, err := s.Get(vmID)
@@ -104,6 +105,7 @@ func (s *Service) PolicyFor(_ context.Context, vmID string) (attest.Policy, erro
 	}
 	p.KubernetesVersion = v.KubernetesVersion
 	p.CNIVersion = v.CNIVersion
+	p.KernelCmdlineExtra = v.KernelCmdlineExtra
 	if p.LayerCertificates, err = layercert.Digests(v.LayerCertificates); err != nil {
 		return attest.Policy{}, fmt.Errorf("%w: vm %s: %v", attest.ErrNoPolicy, vmID, err)
 	}
