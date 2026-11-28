@@ -154,6 +154,13 @@ for t in $tools; do
         runs_in_image "$t" || fail "$t, which /usr/lib/vm-manager runs, is not an executable in the image"
 done
 ok "/usr/lib/vm-manager runs $(tr '\n' ' ' <<<"$tools")all in the image"
+# Forwarded traffic to the IMDS is refused (vm-imds-filter.service) with the
+# image's own nft.
+[[ "$(is_enabled vm-imds-filter.service)" == enabled ]] || fail "vm-imds-filter.service is not enabled"
+runs_in_image /usr/bin/nft || fail "vm-imds-filter.service runs /usr/bin/nft, which is not in the image"
+/usr/bin/grep -q 'ip daddr 169.254.169.254 .* reject' "$tmp/root/usr/lib/vm-manager/imds-filter.nft" \
+        || fail "imds-filter.nft does not refuse forwarded traffic to the IMDS"
+ok "vm-imds-filter.service enabled, /usr/bin/nft in the image, imds-filter.nft refuses forwarded traffic to 169.254.169.254"
 
 # 6. Initrd: networkd + imdsd + generator + our hwdb record.
 zstd -dc "$initrd" 2>/dev/null | cpio -t 2>/dev/null >| "$tmp/initrd.lst" || true

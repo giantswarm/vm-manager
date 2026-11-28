@@ -6,6 +6,9 @@ enable systemd-networkd-wait-online.service
 enable systemd-resolved.service
 enable systemd-timesyncd.service
 enable systemd-imdsd.socket
+# Forwarded traffic to the IMDS is refused: only the node's own processes
+# speak to it (vm-imds-filter.service).
+enable vm-imds-filter.service
 enable systemd-sysext.service
 enable vm-kubernetes.service
 enable vm-agent-attest.service
