@@ -238,6 +238,7 @@ func TestKubernetesCluster(t *testing.T) {
 
 	assertNodeHealthy(ctx, t, cpg, controlPlaneName)
 	assertNodeHealthy(ctx, t, wg, workerName)
+	assertGuestNetworkSurface(ctx, t, wg)
 	assertPodNetwork(ctx, t, map[string]*guest{controlPlaneName: cpg, workerName: wg})
 	assertWorkloads(ctx, t, cpg, wg, loads)
 	assertLayerOnlyExecutes(ctx, t, wg)

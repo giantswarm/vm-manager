@@ -113,11 +113,13 @@ is_enabled() { systemctl --root="$tmp/root" is-enabled "$1" 2>/dev/null || true;
 [[ "$(is_enabled vm-sysinstall.service)" == enabled ]] || fail "vm-sysinstall.service is not enabled"
 [[ "$(is_enabled systemd-sysinstall.service)" == masked ]] || fail "stock systemd-sysinstall.service is not masked"
 [[ "$(is_enabled systemd-sysupdate.timer)" != enabled ]] || fail "systemd-sysupdate.timer must stay off"
-for u in systemd-networkd.service systemd-resolved.service systemd-imdsd.socket sshd.service systemd-sysext.service vm-report-upload.timer; do
+for u in systemd-networkd.service systemd-resolved.service systemd-imdsd.socket sshdgenkeys.service systemd-sysext.service vm-report-upload.timer; do
         [[ "$(is_enabled "$u")" == enabled ]] || fail "$u is not enabled"
 done
 [[ "$(is_enabled systemd-homed.service)" != enabled ]] || fail "systemd-homed.service should be disabled"
-ok "vm-sysinstall.service enabled, systemd-sysinstall.service masked, sysupdate timer off"
+# sshd answers on systemd-ssh-generator's AF_VSOCK socket only.
+[[ "$(is_enabled sshd.service)" != enabled ]] || fail "sshd.service is enabled: sshd would listen on TCP 22"
+ok "vm-sysinstall.service enabled, systemd-sysinstall.service masked, sysupdate timer off, sshd.service off"
 [[ -s "$tmp/root/etc/systemd/import-pubring.pgp" ]] || fail "/etc/systemd/import-pubring.pgp missing"
 cmp -s "$tmp/root/etc/systemd/import-pubring.pgp" "$keys/import-pubring.pgp" || fail "import-pubring.pgp differs from $keys"
 ok "/etc/systemd/import-pubring.pgp matches the dev key"

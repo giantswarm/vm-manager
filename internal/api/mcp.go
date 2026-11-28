@@ -107,7 +107,7 @@ func (s Services) defaultNetwork() string {
 // instructionsFormat takes the default network's name.
 const instructionsFormat = `Provision cloud-provider-like virtual machines on this KVM host: an instance metadata service (IMDS), a vTPM with measured boot, an immutable mkosi-built OS and Kubernetes as a sysext layer, so the VMs can be handed to the CAPI based cluster-manager. Call get_host first: it reports whether the host can run VMs (ready) and, if not, which prerequisites are missing — nothing else can succeed until they are met.
 
-Lifecycle: list_images shows the bootable images and get_image the Kubernetes and CNI sysext versions one offers. A VM needs a network: call create_network, or use the network named %q that the server creates at startup (see list_networks), then create_vm. create_vm installs the image onto a fresh disk (state installing), reboots into it (booting), attests from the initrd when require_attestation is set (attesting) and is ready once the guest's service manager sent READY=1; running means the process is up but READY never arrived within the boot timeout. wait_for chooses how long create_vm blocks: none returns at once and you poll get_vm; installed, attested or ready block until that milestone (a timeout error still leaves the VM running). user_data is CAPI's bootstrap Secret as Ignition JSON; the IMDS releases it to the guest only after a verified attestation quote from the initrd (right after the installed boot starts when require_attestation is false), so a VM created without user_data boots the bare OS. get_vm reports state, IP, attestation and the last error; get_vm_console shows the serial console when something goes wrong; exec_vm runs a command as root over ssh through the virtual network; forward_port exposes a guest port such as 6443 on a loopback address of the host. stop_vm, start_vm and reboot_vm move a VM between stopped and running; delete_vm removes the VM with its disk, and delete_network succeeds only once no VM is attached.`
+Lifecycle: list_images shows the bootable images and get_image the Kubernetes and CNI sysext versions one offers. A VM needs a network: call create_network, or use the network named %q that the server creates at startup (see list_networks), then create_vm. create_vm installs the image onto a fresh disk (state installing), reboots into it (booting), attests from the initrd when require_attestation is set (attesting) and is ready once the guest's service manager sent READY=1; running means the process is up but READY never arrived within the boot timeout. wait_for chooses how long create_vm blocks: none returns at once and you poll get_vm; installed, attested or ready block until that milestone (a timeout error still leaves the VM running). user_data is CAPI's bootstrap Secret as Ignition JSON; the IMDS releases it to the guest only after a verified attestation quote from the initrd (right after the installed boot starts when require_attestation is false), so a VM created without user_data boots the bare OS. get_vm reports state, IP, attestation and the last error; get_vm_console shows the serial console when something goes wrong; exec_vm runs a command as root over ssh on the VM's vsock; forward_port exposes a guest port such as 6443 on a loopback address of the host. stop_vm, start_vm and reboot_vm move a VM between stopped and running; delete_vm removes the VM with its disk, and delete_network succeeds only once no VM is attached.`
 
 // hints are the four MCP tool annotations.
 type hints struct{ readOnly, destructive, idempotent, openWorld bool }
@@ -265,15 +265,16 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 		"Call it for failed VMs too; afterwards delete_network can succeed.",
 		hintDestructive, idArg), t.deleteVM)
 	s.AddTool(newTool(ToolExecVM,
-		"Run a command as root inside a VM over ssh through the virtual network. Anything the command does happens for real.",
+		"Run a command as root inside a VM over ssh on the VM's vsock. Anything the command does happens for real.",
 		"Authenticated with vm-manager's per-VM key; the guest's host key is pinned on first use. "+
 			"Needs a VM that is ready or running with sshd up. A non-zero exit is a result (exitCode), not an error.",
 		hintExec, idArg,
 		mcp.WithArray(argCommand, mcp.Required(), mcp.Description(`Program and arguments, e.g. ["systemctl", "is-system-running"]`), mcp.WithStringItems()),
 	), t.execVM)
 	s.AddTool(newTool(ToolForwardPort,
-		"Expose one guest TCP port (e.g. 6443 for the API server, 22 for ssh) on a loopback address of the host.",
-		"Returns that address. Each call opens a new forward, which lives until the VM is deleted; the VM needs an IP, which it has once created.",
+		"Expose one guest TCP port (e.g. 6443 for the API server) on a loopback address of the host.",
+		"Returns that address. Each call opens a new forward, which lives until the VM is deleted; the VM needs an IP, which it has once created. "+
+			"The guest's sshd listens on vsock only, not on TCP 22: use exec_vm.",
 		hintWrite, idArg,
 		mcp.WithNumber(argPort, mcp.Required(), mcp.Description("Guest TCP port, 1-65535")),
 	), t.forwardPort)

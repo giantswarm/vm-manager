@@ -9,7 +9,13 @@ enable systemd-imdsd.socket
 enable systemd-sysext.service
 enable vm-kubernetes.service
 enable vm-agent-attest.service
-enable sshd.service
+# sshd answers on AF_VSOCK only: systemd-ssh-generator binds vsock port 22 to
+# a per-connection sshd@.service, which exec_vm dials from the host by the
+# VM's CID. sshd.service would listen on TCP 22 of every address, reachable
+# from every pod and peer VM. The host keys are generated at boot, as
+# sshd.service did, so the first connection does not wait for them.
+disable sshd.service
+enable sshdgenkeys.service
 enable vm-sysinstall.service
 enable vm-report-upload.timer
 # The exitrd's view of the root file system, see run-initramfs-root.mount.

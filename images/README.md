@@ -149,11 +149,23 @@ cache, `make images verify` (everything, warm) ~30 s.
   `systemd-report upload --url=http://169.254.169.254/giantswarm/v1/report --key=- --network-timeout=5`.
 - `/usr/lib/systemd/system-preset/10-vm-manager.preset` enables `systemd-networkd`
   (DHCP on every ethernet link), `systemd-resolved`, `systemd-timesyncd`,
-  `systemd-imdsd.socket`, `systemd-sysext.service`, `sshd.service` (plus
-  `systemd-ssh-generator`'s AF_VSOCK port 22 listener), `vm-sysinstall.service`,
-  `vm-kubernetes.service`, `vm-report-upload.timer`, and disables
-  `systemd-sysupdate*.timer`, `systemd-homed`,
+  `systemd-imdsd.socket`, `systemd-sysext.service`, `sshdgenkeys.service` (the host keys,
+  at boot), `vm-sysinstall.service`, `vm-kubernetes.service`, `vm-report-upload.timer`,
+  and disables `sshd.service`, `systemd-sysupdate*.timer`, `systemd-homed`,
   `machines.target`. `systemd-pcrphase*` are the systemd defaults.
+- sshd answers on AF_VSOCK only: `systemd-ssh-generator` binds vsock port 22
+  (`sshd-vsock.socket`) to Arch's per-connection `sshd@.service`, and `exec_vm` dials it
+  on the VM's vsock CID from the host. `sshd.service`, which would listen on TCP 22 of
+  every address, reachable from every pod and peer VM, stays disabled.
+  `/etc/ssh/sshd_config.d/10-vm-manager.conf` sets `PasswordAuthentication no` and
+  `KbdInteractiveAuthentication no` (root's password is locked; vm-manager's per-VM key
+  is the way in). A person reaches a guest with `ssh -i <state-dir>/vms/<id>/ssh_key
+  root@vsock/<cid>` from the host.
+- `resolved.conf.d/10-vm-manager.conf` (root and initrd): `LLMNR=no` and `MulticastDNS=no`.
+  systemd-resolved would otherwise answer and trust multicast names from every peer VM
+  and pod on UDP and TCP 5355 and UDP 5353. DNS comes from the network's DHCP server.
+  `e2e/network_imds_test.go` and the cluster e2e check that no TCP or UDP socket listens
+  on 22, 5353 or 5355.
 - `system.conf.d/50-vm-manager-ipe.conf`, the bounding set without `CAP_MAC_ADMIN` that
   locks the IPE policy, which the initrd carries (see [IPE](#ipe)); the root has no
   `/etc/ipe`.
