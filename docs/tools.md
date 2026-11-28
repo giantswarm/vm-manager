@@ -201,7 +201,7 @@ Call it for failed VMs too; afterwards delete_network can succeed.
 ## `exec_vm`
 
 ```text
-Run a command as root inside a VM over ssh through the virtual network. Anything the command does happens for real.
+Run a command as root inside a VM over ssh on the VM's vsock. Anything the command does happens for real.
 
 Authenticated with vm-manager's per-VM key; the guest's host key is pinned on first use. Needs a VM that is ready or running with sshd up. A non-zero exit is a result (exitCode), not an error.
 ```
@@ -232,9 +232,9 @@ Authenticated with vm-manager's per-VM key; the guest's host key is pinned on fi
 ## `forward_port`
 
 ```text
-Expose one guest TCP port (e.g. 6443 for the API server, 22 for ssh) on a loopback address of the host.
+Expose one guest TCP port (e.g. 6443 for the API server) on a loopback address of the host.
 
-Returns that address. Each call opens a new forward, which lives until the VM is deleted; the VM needs an IP, which it has once created.
+Returns that address. Each call opens a new forward, which lives until the VM is deleted; the VM needs an IP, which it has once created. The guest's sshd listens on vsock only, not on TCP 22: use exec_vm.
 ```
 
 ```json

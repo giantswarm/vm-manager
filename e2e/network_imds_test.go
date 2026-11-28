@@ -160,6 +160,7 @@ func TestNetworkIMDS(t *testing.T) {
 	g := &guest{m: m, id: v.ID}
 	g.waitSSH(ctx)
 	assertGuest(ctx, t, g, v, testKey)
+	assertGuestNetworkSurface(ctx, t, g)
 	assertNoKubernetes(ctx, t, g)
 
 	// The console is the installed boot's: the firmware picked the boot
@@ -175,10 +176,7 @@ func TestNetworkIMDS(t *testing.T) {
 
 	assertReport(ctx, t, m, v.ID)
 
-	var fwd api.ForwardResponse
-	m.call(ctx, api.ToolForwardPort, map[string]any{"id": v.ID, "port": 22}, &fwd)
-	assert.Equal(t, 22, fwd.Port)
-	assertSSHBanner(t, fwd.Address)
+	assertForwardPort(ctx, t, m, g, v.ID)
 
 	var deleted api.DeletedResponse
 	m.call(ctx, api.ToolDeleteVM, map[string]any{"id": v.ID}, &deleted)
@@ -274,20 +272,6 @@ func assertReport(ctx context.Context, t *testing.T, m *mcpClient, id string) {
 		}
 		time.Sleep(pollEvery)
 	}
-}
-
-// assertSSHBanner connects to a forward_port address and expects sshd's
-// version string.
-func assertSSHBanner(t *testing.T, address string) {
-	t.Helper()
-	conn, err := net.DialTimeout("tcp", address, dialTimeout)
-	require.NoError(t, err, "forward_port address %s", address)
-	defer func() { _ = conn.Close() }()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(dialTimeout)))
-	buf := make([]byte, 64)
-	n, err := conn.Read(buf)
-	require.NoError(t, err, "reading the ssh banner through %s", address)
-	assert.True(t, strings.HasPrefix(string(buf[:n]), sshBanner), "banner through %s: %q", address, buf[:n])
 }
 
 // assertGone requires every pid to have disappeared within the grace period.

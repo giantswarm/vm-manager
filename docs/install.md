@@ -14,13 +14,13 @@ it works is in the [README](../README.md); local development loops are in
 | Need | Arch Linux | Notes |
 |---|---|---|
 | KVM | kernel module `kvm_intel` / `kvm_amd`, `/dev/kvm` | `get_host` reports `/dev/kvm` under `missing` when it is not accessible |
-| vsock | module `vhost_vsock`, `/dev/vhost-vsock` | carries `READY=1` and ssh from the guests; see the udev rule below |
+| vsock | module `vhost_vsock`, `/dev/vhost-vsock` | carries `READY=1` from the guests and `exec_vm`'s ssh to them; see the udev rule below |
 | QEMU | `qemu-system-x86` (or `qemu-full`) | `qemu-system-x86_64` on `$PATH` |
 | swtpm | `swtpm` | one vTPM process per VM |
 | OVMF | `edk2-ovmf` | searched at `/usr/share/edk2/x64/OVMF_CODE.4m.fd`, `/usr/share/OVMF/OVMF_CODE_4M.fd`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd`; other paths through `--ovmf-code` / `--ovmf-vars` |
 | systemd (optional) | `systemd` (any recent version) | transient units the VMs survive restarts in (`--launcher systemd`); without it VMs are child processes of `serve` |
 | storage provider (optional) | systemd 261 with `io.systemd.StorageProvider` | when the `fs` provider's socket answers under `/run/systemd/io.systemd.StorageProvider/`, VM disks are provider volumes; otherwise plain files below `<state-dir>/volumes/` |
-| ssh client | `openssh` | `exec_vm` and the e2e tests |
+| ssh client (optional) | `openssh` | only for a person's own session with a guest, `ssh -i <state-dir>/vms/<id>/ssh_key root@vsock/<cid>` (systemd's `ssh_config.d/20-systemd-ssh-proxy.conf` resolves `vsock/<cid>`); `exec_vm` and the e2e tests speak ssh themselves |
 | image build (optional) | `mkosi` >= 27, `erofs-utils`, `python-pefile`, `gnupg`, `go` 1.26+, `sfdisk` (util-linux), `crane` (the CNI sysext's plugins) | only on the machine that builds images, see below |
 
 Any distribution with these packages works; the paths in the table are what the code

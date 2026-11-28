@@ -513,13 +513,11 @@ func (m *Networks) Delete(_ context.Context, name string) error {
 }
 
 type Network struct {
-	mu     sync.Mutex
-	ev     *Events
-	spec   network.Spec
-	prefix netip.Prefix
-	leases map[string]netip.Addr
-	// Dialer replaces Dial when set (the ssh test plugs a server in).
-	Dialer   func(ctx context.Context, addr string) (net.Conn, error)
+	mu       sync.Mutex
+	ev       *Events
+	spec     network.Spec
+	prefix   netip.Prefix
+	leases   map[string]netip.Addr
 	IMDSAddr string
 	// Sent and Received are the counters Stats reports; tests set them.
 	Sent, Received atomic.Uint64
@@ -583,13 +581,6 @@ func (n *Network) Detach(vmID string) error {
 	return nil
 }
 
-func (n *Network) Dial(ctx context.Context, addr string) (net.Conn, error) {
-	if n.Dialer == nil {
-		return nil, errors.New("fake network: no dialer")
-	}
-	return n.Dialer(ctx, addr)
-}
-
 func (n *Network) ListenIMDS() (net.Listener, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -612,6 +603,32 @@ func (n *Network) Forward(_ context.Context, hostAddr, _ string, _ int) (vm.Port
 func macFor(ip netip.Addr) string {
 	b := ip.As4()
 	return fmt.Sprintf("02:00:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3])
+}
+
+// Vsock is the host's AF_VSOCK: Dialer answers DialVsock (the ssh test
+// plugs a server in), and every dial is recorded.
+type Vsock struct {
+	mu     sync.Mutex
+	Dialer func(ctx context.Context, cid, port uint32) (net.Conn, error)
+	dialed []string
+}
+
+func (v *Vsock) DialVsock(ctx context.Context, cid, port uint32) (net.Conn, error) {
+	v.mu.Lock()
+	v.dialed = append(v.dialed, fmt.Sprintf("vsock/%d:%d", cid, port))
+	dial := v.Dialer
+	v.mu.Unlock()
+	if dial == nil {
+		return nil, errors.New("fake vsock: no dialer")
+	}
+	return dial(ctx, cid, port)
+}
+
+// Dialed lists the dials as vsock/<cid>:<port>, oldest first.
+func (v *Vsock) Dialed() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return slices.Clone(v.dialed)
 }
 
 // Notifier delivers notifications the test injects.
@@ -697,6 +714,7 @@ type Deps struct {
 	Storage  *Storage
 	Networks *Networks
 	Notifier *Notifier
+	Vsock    *Vsock
 }
 
 // NewDeps builds the fakes; storageDir is where Storage keeps its volumes
@@ -711,6 +729,7 @@ func NewDeps(storageDir string, now time.Time) *Deps {
 		Storage:  &Storage{ev: ev, dir: storageDir},
 		Networks: &Networks{ev: ev},
 		Notifier: &Notifier{},
+		Vsock:    &Vsock{},
 	}
 }
 

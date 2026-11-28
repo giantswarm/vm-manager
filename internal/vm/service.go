@@ -83,6 +83,8 @@ type Options struct {
 	Runtime  Runtime
 	Networks NetworkManager
 	Notify   Notifier
+	// Vsock reaches the guests' sshd for Exec; nil uses HostVsock.
+	Vsock VsockDialer
 	// Attestor judges guest quotes; nil uses imds.NoopAttestor, which accepts
 	// every quote and is for bring-up only.
 	Attestor imds.Attestor
@@ -126,6 +128,9 @@ func (o *Options) defaults() error {
 	}
 	if o.Attestor == nil {
 		o.Attestor = &imds.NoopAttestor{}
+	}
+	if o.Vsock == nil {
+		o.Vsock = HostVsock{}
 	}
 	if o.OVMFCode == "" || o.OVMFVarsTemplate == "" {
 		code, vars := FindOVMF()

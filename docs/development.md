@@ -44,7 +44,7 @@ below are the last full run on the development host.
 |---|---|---|---|
 | `TestInstallBoot` | QEMU directly (`internal/runtime/qemu`, `internal/tpm`) with user networking and `systemd.imds=no` | installer boot, sysinstall onto a blank disk, partition UUIDs, installed boot to `READY=1`, ssh over vsock | `install_seconds=12`, `boot_to_ready_seconds=11-15` |
 | `TestInstallBootSystemdBoot` | as `TestInstallBoot`, the installer booted through systemd-boot from a copy of the base DDI instead of `-kernel` (the firmware's fallback) | sysinstall finds the UKI on the ESP automounted at `/boot` and installs; the rest as `TestInstallBoot` | as `TestInstallBoot` |
-| `TestNetworkIMDS` | `vm-manager serve` as a child process through `/mcp`, the image directory without its sysupdate tree | `create_network`, `create_vm` with `wait_for: ready` and no Kubernetes version; hostname, ssh key and instance id from the IMDS; `is-system-running` clean, `vm-kubernetes.service` succeeded on the missing `/kubernetes-version`; `systemd-report` upload arrived; `forward_port` serves sshd; `delete_vm`, `delete_network`, SIGTERM leave no qemu or swtpm | `api_install_seconds`, `api_boot_to_ready_seconds` in the same range |
+| `TestNetworkIMDS` | `vm-manager serve` as a child process through `/mcp`, the image directory without its sysupdate tree | `create_network`, `create_vm` with `wait_for: ready` and no Kubernetes version; hostname, ssh key and instance id from the IMDS; `is-system-running` clean, `vm-kubernetes.service` succeeded on the missing `/kubernetes-version`; no TCP or UDP listener on 22, 5353 or 5355, sshd only on its vsock socket and refusing passwords, resolved without LLMNR and mDNS; `systemd-report` upload arrived; `forward_port` serves a listener the test starts and reaches no sshd on 22; `delete_vm`, `delete_network`, SIGTERM leave no qemu or swtpm | `api_install_seconds`, `api_boot_to_ready_seconds` in the same range |
 | `TestNetworkIMDSOverlappingCIDRs` | `vm-manager serve` through `/mcp` with `--attestation=verify` in learn mode | two networks with one CIDR, a VM with its own user-data on each at the same address: each applied its own user-data and reads its own instance id and hostname from the IMDS every time, both attest with their own keys | 60 s for two VMs |
 | `TestNetworkIMDSUserDataGone` | MCP with `--attestation=verify` in learn mode | attested user-data applied by Ignition, then consumed: `userDataConsumedAt` recorded, no file below the VM's state directory holds it, `/user-data` answers 410 from the guest; after `reboot_vm` the boot attests again, Ignition stays idle, what it wrote is there and `/user-data` is still 410 | 46 s |
 | `TestIgnition` | MCP | user-data as Ignition JSON: the first installed boot applies its files and unit from the initrd stages, a reboot leaves Ignition idle | first installed boot |
@@ -188,7 +188,7 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   lifecycle state machine (`doc.go` has the states, transitions, milestones and
   the state directory), persistence below `--state-dir`, the orchestration of
   storage, swtpm, the network, the two QEMU phases and one IMDS server per
-  network, `WaitFor`, `Exec` over ssh with a per-VM key and a pinned host key,
+  network, `WaitFor`, `Exec` over ssh on the guest's vsock CID with a per-VM key and a pinned host key,
   `Forward`, the attestation hooks and `PolicyFor`. `vmtest/` holds the
   in-memory fakes of its dependencies, shared by the vm tests and the API
   contract tests.
@@ -297,11 +297,14 @@ With `mcp-debug` or any MCP client, point it at `http://127.0.0.1:18080/mcp`.
   into `lastError`; the `ignition-*` and `vm-agent-attest.service` units log to
   `journal+console`, so a fetch loop or a `golden mismatch: pcr 0 expected ..., got ...`
   is visible there without ssh.
-- **Inside the guest.** `exec_vm` runs as root over ssh through the virtual network:
+- **Inside the guest.** `exec_vm` runs as root over ssh on the VM's vsock:
   `["journalctl","-b","-u","vm-kubernetes.service"]`, `["systemctl","--failed"]`,
   `["systemd-analyze","pcrs","11","13"]`, `["cat","/run/log/systemd/tpm2-measure.log"]`,
-  `["systemd-imds","/kubernetes-version"]`. `forward_port` with `22` gives a plain ssh
-  session (`ssh -i <state-dir>/vms/<id>/ssh_key -p <port> root@127.0.0.1`).
+  `["systemd-imds","/kubernetes-version"]`. A plain ssh session goes the same way, from
+  the host or the vm-manager pod: `ssh -i <state-dir>/vms/<id>/ssh_key root@vsock/<cid>`
+  with the `cid` of `get_vm` (systemd's `ssh_config.d/20-systemd-ssh-proxy.conf` runs
+  `systemd-ssh-proxy` for `vsock/*`). The guest has no sshd on TCP 22, so `forward_port`
+  cannot reach one.
 - **Attestation.** `get_vm_attestation` shows both stages with the PCRs the agent quoted
   and the verifier's reason; compare against `policy.json` (`pcr11` per phase path,
   `sysexts` with the sha256 per Kubernetes and CNI sysext, `golden.sha256`). A server in learn mode logs a warning

@@ -2,7 +2,10 @@ package vm
 
 import (
 	"context"
+	"net"
 	"time"
+
+	"github.com/mdlayher/vsock"
 
 	"github.com/giantswarm/vm-manager/internal/images"
 	"github.com/giantswarm/vm-manager/internal/network"
@@ -24,7 +27,17 @@ var (
 	_ TPMInstance     = (*tpm.Instance)(nil)
 	_ Instance        = (*qemu.Instance)(nil)
 	_ PortForward     = (*network.PortForward)(nil)
+	_ VsockDialer     = HostVsock{}
 )
+
+// HostVsock dials guests over the host's AF_VSOCK, which /dev/vhost-vsock
+// connects to every guest's virtio-vsock device.
+type HostVsock struct{}
+
+// DialVsock connects to port of the guest with context id cid.
+func (HostVsock) DialVsock(ctx context.Context, cid, port uint32) (net.Conn, error) {
+	return vsock.DialContext(ctx, cid, port, nil)
+}
 
 // QEMURuntime adapts qemu.Runtime.
 func QEMURuntime(r *qemu.Runtime) Runtime { return qemuRuntime{r} }

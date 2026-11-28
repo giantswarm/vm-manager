@@ -60,6 +60,7 @@ type harness struct {
 	store    *vmtest.Storage
 	nets     *vmtest.Networks
 	notify   *vmtest.Notifier
+	vsock    *vmtest.Vsock
 	stateDir string
 	imageDir string
 	imgs     *vmtest.Images
@@ -150,7 +151,7 @@ func newHarnessWith(t *testing.T, prepare func(imageDir string, img *images.Imag
 	t.Helper()
 	h := &harness{t: t, ctx: context.Background(), stateDir: t.TempDir(), imageDir: t.TempDir(), metrics: &metricsRecorder{}}
 	d := vmtest.NewDeps(t.TempDir(), time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC))
-	h.ev, h.clock, h.rt, h.tpm, h.store, h.nets, h.notify = d.Events, d.Clock, d.Runtime, d.TPM, d.Storage, d.Networks, d.Notifier
+	h.ev, h.clock, h.rt, h.tpm, h.store, h.nets, h.notify, h.vsock = d.Events, d.Clock, d.Runtime, d.TPM, d.Storage, d.Networks, d.Notifier, d.Vsock
 	for _, f := range []string{"giantswarm-vm-base_0.1.0.efi", "giantswarm-vm-base_0.1.0.raw", "OVMF_CODE.fd", "OVMF_VARS.fd"} {
 		require.NoError(t, os.WriteFile(filepath.Join(h.imageDir, f), []byte(f), 0o600))
 	}
@@ -186,6 +187,7 @@ func (h *harness) start() {
 		Runtime:          h.rt,
 		Networks:         h.nets,
 		Notify:           h.notify,
+		Vsock:            h.vsock,
 		Attestor:         h.attestor,
 		DetachOnClose:    h.detach,
 		OVMFCode:         filepath.Join(h.imageDir, "OVMF_CODE.fd"),
@@ -1094,7 +1096,7 @@ func TestConsoleAndForward(t *testing.T) {
 
 // sshServer serves one exec per connection over a loopback pair, accepting
 // the authorized key only.
-func sshServer(t *testing.T, authorized string, hostKey ssh.Signer, run func(cmd string) (string, uint32)) func(context.Context, string) (net.Conn, error) {
+func sshServer(t *testing.T, authorized string, hostKey ssh.Signer, run func(cmd string) (string, uint32)) func(context.Context, uint32, uint32) (net.Conn, error) {
 	t.Helper()
 	allowed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(authorized))
 	require.NoError(t, err)
@@ -1137,7 +1139,7 @@ func sshServer(t *testing.T, authorized string, hostKey ssh.Signer, run func(cmd
 		}
 		_ = sconn.Wait()
 	}
-	return func(_ context.Context, _ string) (net.Conn, error) {
+	return func(_ context.Context, _, _ uint32) (net.Conn, error) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return nil, err
@@ -1172,13 +1174,15 @@ func TestExecOverSSH(t *testing.T) {
 
 	hostKey := newSigner(t)
 	var got string
-	h.lan().Dialer = sshServer(t, v.SSHPublicKey, hostKey, func(cmd string) (string, uint32) {
+	h.vsock.Dialer = sshServer(t, v.SSHPublicKey, hostKey, func(cmd string) (string, uint32) {
 		got = cmd
 		return "hello\n", 3
 	})
 	res, err := h.svc.Exec(h.ctx, v.ID, []string{"echo", "it's here", "$HOME"})
 	require.NoError(t, err)
 	assert.Equal(t, `'echo' 'it'\''s here' '$HOME'`, got)
+	// The guest's sshd on its vsock CID, port 22; the network carries no ssh.
+	assert.Equal(t, []string{fmt.Sprintf("vsock/%d:22", v.CID)}, h.vsock.Dialed())
 	assert.Equal(t, vm.ExecResult{Stdout: "hello\n", Stderr: "warn\n", ExitCode: 3}, res)
 	pinned, err := os.ReadFile(filepath.Join(v.Paths.Dir, vm.HostKeyFile))
 	require.NoError(t, err)
@@ -1188,12 +1192,12 @@ func TestExecOverSSH(t *testing.T) {
 	res, err = h.svc.Exec(h.ctx, v.ID, []string{"true"})
 	require.NoError(t, err)
 	assert.Equal(t, 3, res.ExitCode)
-	h.lan().Dialer = sshServer(t, v.SSHPublicKey, newSigner(t), func(string) (string, uint32) { return "", 0 })
+	h.vsock.Dialer = sshServer(t, v.SSHPublicKey, newSigner(t), func(string) (string, uint32) { return "", 0 })
 	_, err = h.svc.Exec(h.ctx, v.ID, []string{"true"})
 	require.ErrorContains(t, err, "host key of vm")
 
 	// A key that is not vm-manager's is rejected by the guest.
-	h.lan().Dialer = sshServer(t, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGb1vUmB8Uf9DR6vHCEwe8aSU2LLyOc0vHwwmN9Gpz1Y other", hostKey, nil)
+	h.vsock.Dialer = sshServer(t, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGb1vUmB8Uf9DR6vHCEwe8aSU2LLyOc0vHwwmN9Gpz1Y other", hostKey, nil)
 	_, err = h.svc.Exec(h.ctx, v.ID, []string{"true"})
 	require.ErrorContains(t, err, "ssh ")
 

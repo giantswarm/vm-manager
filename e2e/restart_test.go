@@ -126,9 +126,7 @@ func TestRestart(t *testing.T) {
 		return strings.HasPrefix(console.Console, before.Console[:min(len(before.Console), 4096)]) &&
 			strings.Contains(console.Console, restartMarker+"-after")
 	}, 30*time.Second, pollEvery, "the console continues in the same file")
-	var fwd api.ForwardResponse
-	m2.call(ctx, api.ToolForwardPort, map[string]any{"id": v.ID, "port": 22}, &fwd)
-	assertSSHBanner(t, fwd.Address)
+	assertForwardPort(ctx, t, m2, g2, v.ID)
 
 	// Stop through the reattached instance: units gone, no processes left.
 	var stopped vm.VM

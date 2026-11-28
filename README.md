@@ -87,7 +87,7 @@ Design decisions and their reasons are in [docs/design.md](docs/design.md), the 
 | Power a VM down (ACPI, then SIGTERM/SIGKILL after `--stop-timeout`) | `POST /api/v1/vms/{id}/stop` | `stop_vm` | yes |
 | Stop, then start | `POST /api/v1/vms/{id}/reboot` | `reboot_vm` | yes |
 | Stop if running, remove disk, vTPM state, lease, forwards and record | `DELETE /api/v1/vms/{id}` | `delete_vm` | yes, destructive |
-| Run a command as root in the guest over ssh (`command` array; non-zero exit is a result) | `POST /api/v1/vms/{id}/exec` | `exec_vm` | yes, destructive |
+| Run a command as root in the guest over ssh on its vsock (`command` array; non-zero exit is a result) | `POST /api/v1/vms/{id}/exec` | `exec_vm` | yes, destructive |
 | Expose a guest TCP port on a host loopback address (`port`) | `POST /api/v1/vms/{id}/forward` | `forward_port` | yes |
 | Prometheus exposition, health | `GET /metrics`, `GET /healthz`, `GET /readyz` | — | no |
 
@@ -339,9 +339,10 @@ unknown addresses get 403). Every network's IMDS has its own handler that knows 
 network's leases only, so networks with overlapping CIDRs never answer for each other's VMs. The
 host alias translates to the host's `127.0.0.1` and is **off by default**
 (`EnableHostAlias`): it would expose vm-manager's own API to guests that have not
-attested yet. In the other direction `exec_vm` dials into the network for ssh, and
-`forward_port` binds a `127.0.0.1:<port>` on the host and proxies it to the guest's port
-(6443 for `kubectl`, 22 for ssh); a forward lives until the VM is deleted. Expect hundreds
+attested yet. In the other direction `forward_port` binds a `127.0.0.1:<port>` on the host
+and proxies it to the guest's port (6443 for `kubectl`); a forward lives until the VM is
+deleted. `exec_vm` does not use the network: the guest's sshd listens on AF_VSOCK only, and
+vm-manager dials it on the VM's vsock CID, which no other VM or pod can answer for. Expect hundreds
 of Mbit/s, IPv4 only, no UDP or ICMP from the host into the network; a kernel tap/bridge
 backend behind the same interface is a listed follow-up.
 
@@ -359,8 +360,8 @@ network `vm_manager_network_bytes_total{network,direction}` and
 `vm_manager_network_leases`; `vm_manager_vms{state}` and `vm_manager_build_info`.
 
 Guest side, every entry of the guest's last `systemd-report upload` becomes a series:
-`io.systemd.Manager.UnitActiveState` for `sshd.service` is
-`vm_guest_io_systemd_manager_unit_active_state_info{vm,object="sshd.service",value="active"} 1`,
+`io.systemd.Manager.UnitActiveState` for `systemd-networkd.service` is
+`vm_guest_io_systemd_manager_unit_active_state_info{vm,object="systemd-networkd.service",value="active"} 1`,
 `io.systemd.Manager.NRestarts` is `vm_guest_io_systemd_manager_nrestarts_total{vm,object}`,
 the entry's `fields` are labels. Each upload replaces the previous one; at most
 `--metrics-guest-series-limit` series (default 1000) are kept per VM, the rest are counted

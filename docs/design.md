@@ -71,7 +71,8 @@ Packages (sibling layering, see [development.md](development.md) "Layout"):
 - `internal/network`: one gvisor-tap-vsock `VirtualNetwork` per network (subnet, gateway,
   DHCP static leases keyed by the VM MAC, DNS, NAT to host, `GatewayVirtualIPs` including
   169.254.169.254). QEMU attaches with `-netdev stream,addr.type=unix`. `Listen` serves IMDS
-  inside the stack, `Dial` reaches guests (ssh, kube-apiserver), port-forwards expose 6443.
+  inside the stack, port-forwards expose 6443. ssh to a guest never crosses the network:
+  `exec_vm` dials the guest's sshd on its vsock CID, the only place it listens.
 - `internal/imds`: HTTP handler for the Giant Swarm provider, VM identified by its source IP on
   the network whose listener accepted the request (one handler per network).
 - `internal/storage` + `internal/varlink`: minimal JSON-over-AF_UNIX Varlink client;
@@ -480,7 +481,7 @@ The e2e tests print these as `install_seconds=`, `boot_to_ready_seconds=`,
 ## Host prerequisites
 
 For `vm-manager serve`: qemu-system-x86_64, an OVMF build (edk2-ovmf), swtpm, systemd
-(`systemd-ssh-proxy` for `exec_vm`), `/dev/kvm` and `/dev/vhost-vsock` accessible by the
+(`systemd-ssh-proxy` only for a person's own `ssh root@vsock/<cid>`), `/dev/kvm` and `/dev/vhost-vsock` accessible by the
 service user, optionally systemd 261's `io.systemd.StorageProvider` (plain files
 otherwise). For the image build: mkosi >= 27, erofs-utils, pefile, gnupg, util-linux
 (sfdisk), Go 1.26+. For the cluster e2e additionally kubectl and internet access from
