@@ -7,6 +7,7 @@ toolchain go1.27.4
 require (
 	github.com/containerd/go-dmverity v0.1.0
 	github.com/containers/gvisor-tap-vsock v0.9.1
+	github.com/elastic/go-seccomp-bpf v1.6.0
 	github.com/giantswarm/mcp-oauth v1.24.0
 	github.com/giantswarm/mcp-toolkit v0.12.0
 	github.com/go-jose/go-jose/v4 v4.1.9
@@ -19,8 +20,10 @@ require (
 	github.com/mark3labs/mcp-go v1.6.0
 	github.com/mark3labs/mcp-go/otel v0.54.0
 	github.com/mdlayher/vsock v1.4.0
+	github.com/moby/profiles/seccomp v0.3.0
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
+	github.com/opencontainers/runtime-spec v1.2.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/sirupsen/logrus v1.10.2
@@ -34,7 +37,9 @@ require (
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
+	google.golang.org/grpc v1.84.0
 	gvisor.dev/gvisor v0.0.0-20261005183124-7d7fec1ac6f4
+	k8s.io/kubelet v0.37.3
 	oras.land/oras-go/v2 v2.7.0
 )
 
@@ -95,7 +100,6 @@ require (
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260928230214-8a89bd6388cc // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc // indirect
-	google.golang.org/grpc v1.84.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gotest.tools/v3 v3.5.2 // indirect
 )

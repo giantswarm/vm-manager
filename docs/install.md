@@ -298,14 +298,23 @@ in the giantswarm catalog, and the guest image the pod boots as the OCI artifact
 What the chart renders, and why:
 
 - A **Deployment** (one replica, `Recreate`) running `serve --launcher process
-  --state-dir /var/lib/vm-manager --image-dir /var/lib/vm-manager/images`, **privileged**
-  with `runAsUser: 0`. The container runtime gives a privileged container the node's
-  devices with the device cgroup open, `/dev/kvm` and `/dev/vhost-vsock` among them, so
-  nothing is mounted from the node — the chart has no hostPath; nothing else of the
-  privilege is used (the networks are userspace: no bridges, no tap devices, no
-  `CAP_NET_ADMIN`). A node without the devices starts the pod all the same; the host
-  report names them under `missing`. A device plugin handing the two devices to an
-  unprivileged pod is the refinement.
+  --seccomp-filter --state-dir /var/lib/vm-manager --image-dir /var/lib/vm-manager/images`,
+  **unprivileged**: root with seven capabilities (CHOWN, DAC_OVERRIDE, FOWNER, KILL,
+  SETUID, SETGID, SETPCAP: starting each VM's processes as their own user and handing
+  them their files), `allowPrivilegeEscalation: false`, seccomp `Unconfined` with
+  vm-manager's own filter on itself and every process it starts — the container runtime's
+  default set plus `AF_VSOCK`, which that set refuses and the guests' READY=1 and ssh need;
+  vm-manager refuses to start when the filter is not in force. The pod requests one
+  `giantswarm.io/kvm`. Nothing is mounted from the node (the networks are userspace: no
+  bridges, no tap devices, no `CAP_NET_ADMIN`).
+- A **DaemonSet** `vm-manager device-plugin` on the same nodes (`nodeSelector`,
+  `affinity`, `tolerations`): a kubelet device plugin that advertises
+  `giantswarm.io/kvm` while the node has `/dev/kvm` and `/dev/vhost-vsock`, and hands both
+  to the pod that requests it, admitted by the device cgroup. The chart's only node paths:
+  the kubelet's `/var/lib/kubelet/device-plugins` and the two device nodes (seen for its
+  health check, never opened), as root without any capability. `devicePlugin.enabled:
+  false` drops it and the device request (a pod without the devices then reports them
+  under `missing`).
 - vm-manager runs as root in the pod, so QEMU and swtpm of each VM run as a user of
   their own (`--vm-uid-base`, default 0x70000000: one uid per VM, then one group per
   network), with no capability and QEMU under its `-sandbox`. A guest that takes over its
@@ -358,6 +367,29 @@ once against a VM the pod booted in learn mode (`vm.learnGolden: true` for that 
 run from a machine that has the image directory — the recipe of [First VM](#first-vm)
 with the pod's API behind a port-forward or the platform's muster — or
 `hack/guest-image-golden.sh <vm-manager image> <image dir>` on a KVM host before the push.
+
+### Pod Security and policy exceptions
+
+Against the Pod Security Standards (Kyverno's `restrict-*`, `require-*` and `disallow-*`
+policies on Giant Swarm clusters, which enforce the restricted one) the chart's pods need
+these exceptions, and nothing more; the chart ships none (on the Agent Platform the meta chart's connectivity chart
+carries its components' exceptions):
+
+| Workload | Rule (policy) | Why |
+|---|---|---|
+| Deployment `vm-manager` | `run-as-non-root` (`require-run-as-nonroot`), `run-as-non-root-user` (`require-run-as-non-root-user`) | root, to start each VM's QEMU and swtpm as a user of their own |
+| Deployment `vm-manager` | `adding-capabilities-strict` (`disallow-capabilities-strict`) | the seven capabilities above, all within the baseline standard |
+| Deployment `vm-manager` | `check-seccomp` (`restrict-seccomp`), `check-seccomp-strict` (`restrict-seccomp-strict`) | `Unconfined`, which the baseline standard refuses too: vm-manager installs the default set plus `AF_VSOCK` itself |
+| DaemonSet `vm-manager-device-plugin` | `host-path` (`disallow-host-path`), `restricted-volumes` (`restrict-volume-types`) | the kubelet's device plugin directory and the two device nodes |
+| DaemonSet `vm-manager-device-plugin` | `run-as-non-root` (`require-run-as-nonroot`), `run-as-non-root-user` (`require-run-as-non-root-user`) | its socket in the kubelet's root-owned directory |
+
+Match them by the pods' `app.kubernetes.io/name` (`vm-manager`,
+`vm-manager-device-plugin`) and `app.kubernetes.io/instance` labels, with the autogen
+copies for Deployments, DaemonSets and ReplicaSets. Neither pod is privileged, escalates
+privileges or uses the host's namespaces: Kyverno's audit reports these rules and no
+other Pod Security one for the two. Apart from the standards, Giant Swarm's
+`require-emptydir-requests-and-limits` reports the Deployment's `/tmp` emptyDir, which has
+no `ephemeral-storage` request or limit.
 
 ## Known limitations
 

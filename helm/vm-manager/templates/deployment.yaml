@@ -104,6 +104,10 @@ spec:
             records and disks survive on a persistent state claim).
             */}}
             - --launcher=process
+            {{- if .Values.seccompFilter }}
+            {{- /* The container runs Unconfined (securityContext): vm-manager puts the runtime's default set plus AF_VSOCK on itself and its children. */}}
+            - --seccomp-filter=true
+            {{- end }}
             - --state-dir={{ include "vm-manager.stateDir" . }}
             - --image-dir={{ include "vm-manager.imageDir" . }}
             - --mcp-path={{ .Values.mcp.path }}
@@ -212,7 +216,12 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 3
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- $resources := deepCopy (.Values.resources | default dict) }}
+            {{- if .Values.devicePlugin.enabled }}
+            {{- /* /dev/kvm and /dev/vhost-vsock, admitted by the device cgroup: the device plugin's allocation. */}}
+            {{- $_ := set $resources "limits" (merge (dict (include "vm-manager.deviceResource" .) "1") ($resources.limits | default dict)) }}
+            {{- end }}
+            {{- toYaml $resources | nindent 12 }}
           {{- $idpCA := "" }}
           {{- if and .Values.oauth.enabled (eq .Values.oauth.provider "dex") }}{{ $idpCA = include "vm-manager.oauthDexCASecretName" . }}{{ end }}
           volumeMounts:

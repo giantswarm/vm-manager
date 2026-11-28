@@ -39,6 +39,39 @@
         "clusterID": {
             "type": "string"
         },
+        "devicePlugin": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "description": "How many pods of a node may hold the devices at once."
+                },
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Run `vm-manager device-plugin` as a DaemonSet on the nodes the Deployment may run on (nodeSelector, affinity, tolerations): a kubelet device plugin advertising the extended resource giantswarm.io/kvm while the node has /dev/kvm and /dev/vhost-vsock, which the Deployment requests. It mounts the kubelet's device plugin directory and the two device nodes (for its health check) from the node and runs as root without any capability. Off, the Deployment requests no device and needs another way to them (a privileged securityContext)."
+                },
+                "resources": {
+                    "type": "object",
+                    "description": "Resources of the device plugin.",
+                    "additionalProperties": false,
+                    "properties": {
+                        "requests": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "cpu": {
+                                    "type": "string"
+                                },
+                                "memory": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "externalDNSIP": {
             "type": "string"
         },
@@ -450,7 +483,7 @@
         },
         "podSecurityContext": {
             "type": "object",
-            "description": "Pod security context. Root: /dev/kvm is root:kvm on every node and the process forks QEMU and swtpm as its own children.",
+            "description": "Pod security context.",
             "additionalProperties": true
         },
         "provider": {
@@ -479,11 +512,36 @@
                 }
             }
         },
+        "seccompFilter": {
+            "type": "boolean",
+            "description": "Install the container runtime's default seccomp set plus socket(AF_VSOCK) on vm-manager and every process it starts (`--seccomp-filter`); it refuses to start when the filter is not in force. For the Unconfined container of securityContext; QEMU stacks its own -sandbox on top."
+        },
         "securityContext": {
             "type": "object",
-            "description": "Container security context. Privileged, on purpose: the container runtime gives a privileged container the node's devices, /dev/kvm (hardware virtualization) and /dev/vhost-vsock (the guests' READY=1 and ssh) among them, with the device cgroup open — nothing is mounted from the node. A device plugin handing out the two devices to an unprivileged pod is the refinement. No capability is used beyond that (no bridges, no tap devices, no CAP_NET_ADMIN: the networks are userspace). A node without the devices starts the pod all the same; GET /api/v1/host names them under `missing`.",
+            "description": "Container security context: unprivileged. /dev/kvm and /dev/vhost-vsock come from the device plugin (devicePlugin), nothing is mounted from the node. Root with seven capabilities and nothing else: vm-manager starts the QEMU and swtpm of each VM as a user of their own (SETUID, SETGID, SETPCAP to empty their capability sets), hands them their files (CHOWN, FOWNER), reads and removes what those users own (DAC_OVERRIDE) and stops their processes (KILL). Unconfined, because the runtime's default seccomp profile refuses AF_VSOCK, which the guests' READY=1 and ssh need: vm-manager installs that default set plus AF_VSOCK on itself instead (seccompFilter). No bridges, no tap devices, no CAP_NET_ADMIN: the networks are userspace.",
             "additionalProperties": true,
             "properties": {
+                "allowPrivilegeEscalation": {
+                    "type": "boolean"
+                },
+                "capabilities": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "add": {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
+                        },
+                        "drop": {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                },
                 "privileged": {
                     "type": "boolean"
                 },
@@ -492,6 +550,15 @@
                 },
                 "runAsUser": {
                     "type": "integer"
+                },
+                "seccompProfile": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "type": {
+                            "type": "string"
+                        }
+                    }
                 }
             }
         },
