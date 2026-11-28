@@ -254,17 +254,21 @@ func TestFakeVM(t *testing.T) {
 	att2, err := n.Attach(ctx, "vm-2")
 	require.NoError(t, err)
 
-	// IMDS: an in-stack listener on 169.254.169.254:80 sees the guest's IP.
+	// IMDS: an in-stack listener on 169.254.169.254:80 names the VM whose
+	// port each connection came through.
 	var (
-		mu     sync.Mutex
-		remote []string
+		mu      sync.Mutex
+		remote  []string
+		callers []string
 	)
 	imds, err := n.ListenIMDS()
 	require.NoError(t, err)
-	imdsSrv := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	imdsSrv := &http.Server{ReadHeaderTimeout: time.Second, ConnContext: ConnContext, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		vmID, _ := CallerVM(r.Context())
 		mu.Lock()
 		remote = append(remote, host)
+		callers = append(callers, vmID)
 		mu.Unlock()
 		_, _ = io.WriteString(w, "vm-hostname")
 	})}
@@ -281,7 +285,8 @@ func TestFakeVM(t *testing.T) {
 		assert.Equal(t, "vm-hostname", body)
 		mu.Lock()
 		defer mu.Unlock()
-		assert.Equal(t, []string{att1.IP.String(), att2.IP.String()}, remote, "the metadata service identifies VMs by source IP")
+		assert.Equal(t, []string{att1.IP.String(), att2.IP.String()}, remote)
+		assert.Equal(t, []string{"vm-1", "vm-2"}, callers, "each connection names the VM of its port")
 	})
 
 	t.Run("nat to host loopback", func(t *testing.T) {

@@ -52,10 +52,12 @@ type Instance struct {
 	UserDataConsumed bool
 }
 
-// Resolver maps the client address of a request to the VM it belongs to on
-// the network the Handler serves. Networks may share a CIDR, so a Resolver
-// knows one network's leases only and every network gets its own Handler;
-// the VM service builds one per network from the addresses it handed out.
+// Resolver maps the caller of a request to its VM on the network the Handler
+// serves. ctx is the request's context, which carries what the server's
+// ConnContext learnt about the connection: the VM service resolves the VM
+// the network named for it and checks it against ip, the client address.
+// Networks may share a CIDR, so a Resolver knows one network's VMs only and
+// every network gets its own Handler.
 type Resolver interface {
 	LookupByIP(ctx context.Context, ip netip.Addr) (Instance, bool)
 }

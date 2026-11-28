@@ -13,30 +13,36 @@ import (
 	"github.com/giantswarm/vm-manager/internal/attest"
 	"github.com/giantswarm/vm-manager/internal/imds"
 	"github.com/giantswarm/vm-manager/internal/layercert"
+	"github.com/giantswarm/vm-manager/internal/network"
 )
 
 const imdsHeaderTimeout = 10 * time.Second
 
-// networkResolver is the imds.Resolver of one network's IMDS: a lease
-// address is looked up among the VMs of that network only. Networks are
-// separate L2 segments and may share a CIDR, so an address alone names one
-// VM per network, not one VM.
+// networkResolver is the imds.Resolver of one network's IMDS. The caller is
+// the VM the network's listener named for the connection (network.CallerVM),
+// the VM whose switch port the connection came through; it must be a VM of
+// this network holding the client address. Networks are separate L2
+// segments and may share a CIDR, so neither the address alone nor a VM of
+// another network ever resolves.
 type networkResolver struct {
 	s       *Service
 	network string
 }
 
-// LookupByIP implements imds.Resolver: the guest holding ip on the network.
-func (r networkResolver) LookupByIP(_ context.Context, ip netip.Addr) (imds.Instance, bool) {
-	addr := ip.Unmap().String()
+// LookupByIP implements imds.Resolver: the guest behind the request's
+// connection, cross-checked against ip.
+func (r networkResolver) LookupByIP(ctx context.Context, ip netip.Addr) (imds.Instance, bool) {
+	vmID, ok := network.CallerVM(ctx)
+	if !ok {
+		return imds.Instance{}, false
+	}
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
-	for _, e := range r.s.vms {
-		if e.rec.Network == r.network && e.rec.IP == addr && e.rec.State != StateDeleting {
-			return instanceOf(e), true
-		}
+	e, ok := r.s.vms[vmID]
+	if !ok || e.rec.Network != r.network || e.rec.IP != ip.Unmap().String() || e.rec.State == StateDeleting {
+		return imds.Instance{}, false
 	}
-	return imds.Instance{}, false
+	return instanceOf(e), true
 }
 
 func instanceOf(e *entry) imds.Instance {
@@ -253,13 +259,13 @@ func attestationError(e *entry) string {
 // network gets its own handler, so the VM ID a request resolves to, and
 // with it every nonce, quote and report it addresses, is that of the VM
 // holding the caller's address on the network the request arrived on.
-func (s *Service) IMDSDeps(network string) imds.Deps {
+func (s *Service) IMDSDeps(networkName string) imds.Deps {
 	return imds.Deps{
-		Resolver:  networkResolver{s: s, network: network},
+		Resolver:  networkResolver{s: s, network: networkName},
 		Attestor:  recordingAttestor{s: s, inner: s.opts.Attestor},
 		Reports:   s,
 		Artifacts: imds.FSArtifacts{FS: os.DirFS(s.opts.Images.SysupdateDir())},
-		Log:       s.log.With("network", network),
+		Log:       s.log.With("network", networkName),
 	}
 }
 
@@ -281,7 +287,7 @@ func (s *Service) ServeIMDS(_ context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("listen imds on %s: %w", name, err)
 	}
-	srv := &http.Server{Handler: imds.Handler(s.IMDSDeps(name)), ReadHeaderTimeout: imdsHeaderTimeout}
+	srv := &http.Server{Handler: imds.Handler(s.IMDSDeps(name)), ConnContext: network.ConnContext, ReadHeaderTimeout: imdsHeaderTimeout}
 
 	s.mu.Lock()
 	if _, running := s.imds[name]; running {

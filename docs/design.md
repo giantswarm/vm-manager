@@ -76,15 +76,18 @@ Packages (sibling layering, see [development.md](development.md) "Layout"):
   themselves (`-run-with user=` would be killed by `elevateprivileges=deny`), with no
   capability in any set and `no_new_privs`. The VM's user owns only what its processes
   write (disk, variable store, console, `tpm/`, `run/`); vm-manager's own files of the VM
-  stay root's, and the network socket is open to the network's group alone
-  (`internal/vm/isolation.go`).
+  stay root's; the network's group may only search the network's directory, and each VM's
+  port there opens to that VM's own uid alone (`internal/vm/isolation.go`).
 - `internal/network`: one gvisor-tap-vsock `VirtualNetwork` per network (subnet, gateway,
   DHCP static leases keyed by the VM MAC, DNS, NAT to host, `GatewayVirtualIPs` including
-  169.254.169.254). QEMU attaches with `-netdev stream,addr.type=unix`. `Listen` serves IMDS
-  inside the stack, port-forwards expose 6443. ssh to a guest never crosses the network:
-  `exec_vm` dials the guest's sshd on its vsock CID, the only place it listens.
-- `internal/imds`: HTTP handler for the Giant Swarm provider, VM identified by its source IP on
-  the network whose listener accepted the request (one handler per network).
+  169.254.169.254). Each VM's QEMU attaches to its own port, a unix socket per VM, with
+  `-netdev stream,addr.type=unix`; port security drops every frame whose source MAC, IPv4
+  source or ARP sender is not the VM's lease. `ListenIMDS` serves IMDS inside the stack and
+  names the VM behind each connection, port-forwards expose 6443. ssh to a guest never
+  crosses the network: `exec_vm` dials the guest's sshd on its vsock CID, the only place it
+  listens.
+- `internal/imds`: HTTP handler for the Giant Swarm provider, VM identified by the port its
+  connection came through on the network whose listener accepted it (one handler per network).
 - `internal/storage` + `internal/varlink`: minimal JSON-over-AF_UNIX Varlink client;
   `io.systemd.StorageProvider.Acquire` on the `fs` provider creates per-VM target volumes
   (`create=new,size=`), attached as virtio-blk with `serial=target`; plain files below
@@ -440,7 +443,9 @@ vm-manager:
 4. Control plane endpoint: v1 uses the first control plane VM's IP (kubeadm's default
    advertise address; no `controlPlaneEndpoint`) and a host port-forward for 6443, with
    `apiServer.certSANs: [127.0.0.1, localhost]` so the admin kubeconfig works through
-   `forward_port`; multi control plane later uses kube-vip on a reserved IP of the network.
+   `forward_port`; multi control plane later uses kube-vip on a reserved IP of the network,
+   which port security drops until the network admits that address on the control plane
+   VMs' ports.
 5. `READY=1` is sent when the boot transaction is complete, and the kubeadm unit is part
    of it: a VM with user-data reaches `ready` only after `kubeadm init|join` succeeded,
    which makes `get_vm` state `ready` the bootstrap signal. The server's `--boot-timeout`

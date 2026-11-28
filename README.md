@@ -335,13 +335,22 @@ way on a laptop and a CI runner. For a network `a.b.c.0/24`: `.1` is the gateway
 the pool (MAC and IP derived from each other, so a lease is static for the VM's life and
 survives restarts through `networks.json`), `.254` the host alias, `.255` broadcast. VMs on
 different networks never see each other, even with overlapping CIDRs; a VM reaches whatever
-the host reaches.
+the host reaches. Every VM has its own port on its network's switch, a socket only its QEMU
+connects to, and every frame it sends must carry its lease: its MAC as the source, its
+address as the IPv4 source and the ARP sender (0.0.0.0 only for DHCP and address probes).
+The rest, IPv6 included, is dropped, a frame with another MAC or address than the lease's
+counted in `vm_manager_network_frames_dropped_total`, so a VM
+cannot take a peer's address or MAC, or poison another VM's or the gateway's ARP. A CNI
+therefore encapsulates pod traffic between nodes (Cilium's default VXLAN, which
+cilium-app keeps) or masquerades it: pod addresses routed natively on the network, and
+virtual addresses announced over ARP (kube-vip, MetalLB L2), are dropped.
 
 The IMDS lives at `169.254.169.254:80` as a virtual IP of the gateway, inside the stack,
-exactly where a cloud guest expects it; the guest is identified by its lease IP on the
-network the request arrived on and nothing else (no token flow, `X-Forwarded-For` ignored,
-unknown addresses get 403). Every network's IMDS has its own handler that knows that
-network's leases only, so networks with overlapping CIDRs never answer for each other's VMs. The
+exactly where a cloud guest expects it; the guest is identified by the port its connection
+came through on the network the request arrived on and nothing else (no token flow,
+`X-Forwarded-For` ignored, anything else gets 403). Every network's IMDS has its own handler
+that knows that network's VMs only, so networks with overlapping CIDRs never answer for
+each other's VMs. The
 host alias translates to the host's `127.0.0.1` and is **off by default**
 (`EnableHostAlias`): it would expose vm-manager's own API to guests that have not
 attested yet. In the other direction `forward_port` binds a `127.0.0.1:<port>` on the host
@@ -361,8 +370,9 @@ Host side, per VM: `vm_manager_vm_state{vm,name,state}` (1/0), `vm_manager_vm_at
 `vm_manager_vm_install_seconds`, `vm_manager_vm_boot_to_ready_seconds` (plus
 `_duration_seconds` histograms), `vm_manager_vm_cpu_seconds_total` and
 `vm_manager_vm_memory_rss_bytes` of the QEMU process, `vm_manager_vm_disk_bytes`; per
-network `vm_manager_network_bytes_total{network,direction}` and
-`vm_manager_network_leases`; `vm_manager_vms{state}` and `vm_manager_build_info`.
+network `vm_manager_network_bytes_total{network,direction}`,
+`vm_manager_network_frames_dropped_total{network}` (frames a VM sent with another MAC or
+address than its lease's, which port security drops) and `vm_manager_network_leases`; `vm_manager_vms{state}` and `vm_manager_build_info`.
 
 Guest side, every entry of the guest's last `systemd-report upload` becomes a series:
 `io.systemd.Manager.UnitActiveState` for `systemd-networkd.service` is
@@ -449,7 +459,7 @@ needs no cgroup delegation; without a reachable service manager (`--launcher
 process`, or no `$XDG_RUNTIME_DIR/systemd` for an unprivileged run) the VMs
 are plain child processes and end with vm-manager, which logs a warning.
 
-The state directory holds `networks.json`, `networks/<name>/qemu.sock`, one `vms/<id>/`
+The state directory holds `networks.json`, `networks/<name>/<n>.sock` (a VM's port, `n` the host number of its address), one `vms/<id>/`
 per VM (`vm.json`, `console.log`, `user-data`, `ssh_key` and the pinned `ssh_host_key`,
 `ovmf_vars.fd`, `tpm/`, `swtpm.log`, `run/qmp.sock`, `report.json`), `volumes/` when no systemd storage
 provider is present, and by default `images/`. Startup order: storage detection (the

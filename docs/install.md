@@ -130,7 +130,10 @@ systemd units (`vm-manager-<id>-qemu.service`, `vm-manager-<id>-swtpm.service`, 
 Stopping or restarting `vm-manager.service` leaves them running (`--detach-vms-on-exit`,
 default on); the next start reattaches through `vms/<id>/vm.json` in the state dir, exit
 status included, and the VMs stay `ready`. Package upgrades therefore need no maintenance
-window.
+window. The exception is the upgrade to per-VM network ports: a VM started before it
+reconnects to its network's former shared socket, `networks/<name>/qemu.sock`, which no
+longer exists, and has no network until `reboot_vm` (or `stop_vm` and `start_vm`) starts its
+QEMU on its own port.
 
 That user manager exists only while the user has a session or lingering is enabled, hence
 the `loginctl enable-linger vm-manager` above (it survives reboots; `loginctl show-user
@@ -243,7 +246,7 @@ State directory layout, all below `/var/lib/vm-manager`:
 
 ```text
 networks.json               network specs and leases
-networks/<name>/qemu.sock   the network's unix socket QEMU attaches to
+networks/<name>/<n>.sock    a VM's port: the unix socket its QEMU attaches to, n the host number of its address
 vms/<id>/vm.json            the VM record
 vms/<id>/console.log        serial console
 vms/<id>/user-data          Ignition JSON served as /user-data, removed once the first boot consumed it

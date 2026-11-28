@@ -57,7 +57,7 @@ func testSource() *fakeSource {
 				Attestation: AttestationPending, PID: 99999, DiskBytes: 10 << 30, CreatedAt: created,
 			},
 		},
-		nets: []NetworkSnapshot{{Name: "lan", BytesSent: 100, BytesReceived: 200, Leases: 2}},
+		nets: []NetworkSnapshot{{Name: "lan", BytesSent: 100, BytesReceived: 200, FramesDropped: 3, Leases: 2}},
 	}
 }
 
@@ -69,6 +69,9 @@ func TestHostExposition(t *testing.T) {
 # TYPE vm_manager_network_bytes_total counter
 vm_manager_network_bytes_total{direction="received",network="lan"} 200
 vm_manager_network_bytes_total{direction="sent",network="lan"} 100
+# HELP vm_manager_network_frames_dropped_total Frames VMs sent with another MAC or address than their lease's, dropped by port security before the virtual switch.
+# TYPE vm_manager_network_frames_dropped_total counter
+vm_manager_network_frames_dropped_total{network="lan"} 3
 # HELP vm_manager_network_leases VMs holding a lease on the virtual network.
 # TYPE vm_manager_network_leases gauge
 vm_manager_network_leases{network="lan"} 2
@@ -120,7 +123,7 @@ vm_manager_vms{state="ready"} 1
 vm_manager_vms{state="stopped"} 0
 `
 	require.NoError(t, testutil.GatherAndCompare(r.Gatherer(), strings.NewReader(expected),
-		"vm_manager_network_bytes_total", "vm_manager_network_leases", "vm_manager_vm_attestation",
+		"vm_manager_network_bytes_total", "vm_manager_network_frames_dropped_total", "vm_manager_network_leases", "vm_manager_vm_attestation",
 		"vm_manager_vm_boot_to_ready_seconds", "vm_manager_vm_cpu_seconds_total", "vm_manager_vm_created_timestamp_seconds",
 		"vm_manager_vm_disk_bytes", "vm_manager_vm_info", "vm_manager_vm_install_seconds", "vm_manager_vm_memory_rss_bytes",
 		"vm_manager_vm_state", "vm_manager_vms"))
@@ -191,7 +194,7 @@ func TestVMSummary(t *testing.T) {
 	assert.Equal(t, int64(20<<30), m.Host.DiskBytes)
 	assert.Equal(t, float64(40), *m.Host.InstallSeconds)
 	assert.Equal(t, 6.5, *m.Host.BootToReadySeconds)
-	assert.Equal(t, NetworkMetrics{Name: "lan", BytesSent: 100, BytesReceived: 200, Leases: 2}, m.Host.Network)
+	assert.Equal(t, NetworkMetrics{Name: "lan", BytesSent: 100, BytesReceived: 200, FramesDropped: 3, Leases: 2}, m.Host.Network)
 	assert.Nil(t, m.Guest, "no upload yet")
 
 	m, ok = r.VM("vm2")

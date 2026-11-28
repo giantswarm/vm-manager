@@ -32,9 +32,13 @@ import (
 //	<state>/vms/<id>/                  root:<uid> 0710
 //	<state>/vms/<id>/ovmf_vars.fd, console.log, the volume   <uid> 0600
 //	<state>/vms/<id>/tpm/, run/        <uid> 0700 (swtpm's state, the QMP socket)
-//	<state>/networks/<name>/           root:<network gid> 0710, its socket 0660
+//	<state>/networks/<name>/           root:<network gid> 0710
+//	<state>/networks/<name>/<n>.sock   root:<uid> 0660 (the VM's port on the network)
 //
-// QEMU's processes carry the network's group, swtpm's none. Everything
+// QEMU's processes carry the network's group, swtpm's none: the group lets
+// a VM's QEMU search its network's directory, and its own uid opens its own
+// port only, so no VM connects to another VM's port, on its network or any
+// other. Everything
 // vm-manager writes as root (vm.json, user-data, ssh keys, swtpm.log,
 // qemu.log) stays root's and lies in directories the VM's user cannot write.
 const (
@@ -71,9 +75,9 @@ func (s *Service) freeUID() (uint32, error) {
 }
 
 // networkGID is the group whose members, the QEMUs of the network's VMs,
-// may connect to the network's socket. It is derived from the name, so it
-// survives restarts without being recorded, and a QEMU that a restarted
-// vm-manager reattached reconnects to the recreated socket.
+// may search the network's directory for their ports. It is derived from
+// the name, so it survives restarts without being recorded, and a QEMU that
+// a restarted vm-manager reattached reconnects to its recreated port.
 func (s *Service) networkGID(name string) uint32 {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(name))
@@ -128,7 +132,7 @@ func (s *Service) isolate(e *entry, phase qemu.Phase, img images.Image, netSocke
 	if err := own(dir, 0, int(rec.UID), 0o710); err != nil {
 		return fmt.Errorf("vm dir: %w", err)
 	}
-	if err := s.shareNetwork(netSocket, rec.Network); err != nil {
+	if err := s.shareNetwork(netSocket, rec.Network, rec.UID); err != nil {
 		return err
 	}
 	reached := []string{dir, rec.Paths.Volume}
@@ -146,11 +150,13 @@ func (s *Service) isolate(e *entry, phase qemu.Phase, img images.Image, netSocke
 	return nil
 }
 
-// shareNetwork opens the network's socket to the network's group: its
-// directory root:<gid> 0710, the socket 0660. The network recreates the
-// socket whenever it starts, so every start and every reattach of a VM on
-// it applies this again.
-func (s *Service) shareNetwork(socket, network string) error {
+// shareNetwork opens a VM's port on its network to that VM's QEMU alone:
+// the network's directory root:<network gid> 0710, which the QEMUs of the
+// network's VMs may search, and the port's socket root:<uid> 0660, which
+// only the VM's own uid opens. The network recreates a port whenever it
+// starts or the VM attaches anew, so every start and every reattach of the
+// VM applies this again.
+func (s *Service) shareNetwork(socket, network string, uid uint32) error {
 	if !s.isolated() || socket == "" {
 		return nil
 	}
@@ -158,8 +164,8 @@ func (s *Service) shareNetwork(socket, network string) error {
 	if err := own(filepath.Dir(socket), 0, gid, 0o710); err != nil {
 		return fmt.Errorf("network %q socket directory: %w", network, err)
 	}
-	if err := own(socket, 0, gid, 0o660); err != nil {
-		return fmt.Errorf("network %q socket: %w", network, err)
+	if err := own(socket, 0, int(uid), 0o660); err != nil {
+		return fmt.Errorf("network %q port: %w", network, err)
 	}
 	return s.searchable(filepath.Dir(filepath.Dir(socket)))
 }

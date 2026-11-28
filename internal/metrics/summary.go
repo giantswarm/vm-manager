@@ -34,6 +34,9 @@ type NetworkMetrics struct {
 	Name          string `json:"name"`
 	BytesSent     uint64 `json:"bytes_sent"`
 	BytesReceived uint64 `json:"bytes_received"`
+	// FramesDropped are the frames VMs on the network sent with another MAC
+	// or address than their lease's, which port security dropped.
+	FramesDropped uint64 `json:"frames_dropped"`
 	Leases        int    `json:"leases"`
 }
 

@@ -4,9 +4,11 @@ package e2e
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,14 +61,14 @@ type isolationVM struct {
 }
 
 // TestHostIsolation runs vm-manager as root in its own container image, as
-// the chart does, with two VMs on two networks, and proves from /proc that
+// the chart does, with three VMs, two of them on one network, and proves from /proc that
 // each VM's QEMU and swtpm run as a user of the VM's own: unprivileged, with
 // no capability in any set, no_new_privs, and QEMU under its -sandbox and
 // vm-manager's io_uring filter. Both VMs reach READY=1, which needs a vTPM
 // that answers (the io_uring filter keeps QEMU's TPM emulator path working)
-// and the network. As one VM's user, inside the container, the other VM's
-// files, processes and network socket are out of reach, and so are
-// vm-manager's own files of the VM.
+// and the network. As one VM's user, inside the container, the other VMs'
+// files, processes and network ports are out of reach, on another network
+// and on its own, and so are vm-manager's own files of the VM.
 func TestHostIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), isolationTimeout)
 	defer cancel()
@@ -84,10 +86,15 @@ func TestHostIsolation(t *testing.T) {
 	vms := []*isolationVM{
 		{name: "iso-a", network: "iso-a", cidr: "192.168.150.0/24"},
 		{name: "iso-b", network: "iso-b", cidr: "192.168.151.0/24"},
+		{name: "iso-c", network: "iso-a", cidr: "192.168.150.0/24"},
 	}
+	networks := map[string]bool{}
 	for _, x := range vms {
-		var n vm.NetworkInfo
-		m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": x.network, "cidr": x.cidr}, &n)
+		if !networks[x.network] {
+			var n vm.NetworkInfo
+			m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": x.network, "cidr": x.cidr}, &n)
+			networks[x.network] = true
+		}
 		started := time.Now()
 		m.call(ctx, api.ToolCreateVM, map[string]any{
 			"name":                x.name,
@@ -100,10 +107,11 @@ func TestHostIsolation(t *testing.T) {
 		t.Logf("vm %s (%s) ready after %.1fs, uid %d", x.name, x.v.ID, time.Since(started).Seconds(), x.v.UID)
 	}
 
-	a, b := vms[0], vms[1]
+	a, b, neighbour := vms[0], vms[1], vms[2]
 	assert.GreaterOrEqual(t, a.v.UID, vm.DefaultUIDBase, "a VM gets a user of the per-VM range")
 	assert.GreaterOrEqual(t, b.v.UID, vm.DefaultUIDBase)
 	assert.NotEqual(t, a.v.UID, b.v.UID, "every VM gets a user of its own")
+	assert.NotEqual(t, a.v.UID, neighbour.v.UID, "every VM gets a user of its own, on one network too")
 
 	// vm-manager itself: unprivileged but for its seven capabilities, under
 	// the filter it installed, which refused its keyctl probe.
@@ -137,6 +145,7 @@ func TestHostIsolation(t *testing.T) {
 		assert.Contains(t, x.qemu.cmdline, "-sandbox\x00"+qemu.Sandbox+"\x00")
 	}
 	assert.NotEqual(t, a.qemu.field("Groups"), b.qemu.field("Groups"), "two networks, two groups")
+	assert.Equal(t, a.qemu.field("Groups"), neighbour.qemu.field("Groups"), "one network, one group: it opens the network's directory, not a port")
 
 	// Inside the container, as VM a's QEMU: its own files are there, b's
 	// are not, nor vm-manager's record and keys of a itself.
@@ -144,25 +153,28 @@ func TestHostIsolation(t *testing.T) {
 	aDir, bDir := filepath.Join(isolationStateDir, "vms", a.v.ID), filepath.Join(isolationStateDir, "vms", b.v.ID)
 	require.NoError(t, asA("test -r "+aDir+"/ovmf_vars.fd && test -w "+aDir+"/console.log && test -d "+aDir+"/tpm"), "VM a's user reaches its own files")
 	require.NoError(t, asA("test -w "+a.v.Paths.Volume), "VM a's user reaches its disk")
-	require.NoError(t, asA("test -w "+networkSocket(a.network)), "VM a's QEMU reaches its network's socket")
+	require.NoError(t, asA("test -w "+portSocket(t, a)), "VM a's QEMU reaches its own port")
 	for what, script := range map[string]string{
-		"b's variable store":     "cat " + bDir + "/ovmf_vars.fd",
-		"b's vTPM state":         "ls " + bDir + "/tpm",
-		"b's disk":               "head -c1 " + b.v.Paths.Volume,
-		"b's network socket":     "test -w " + networkSocket(b.network),
-		"b's QEMU process":       "kill -0 " + strconv.Itoa(b.v.Processes.QEMU.PID),
-		"b's swtpm process":      "kill -0 " + strconv.Itoa(b.v.Processes.TPM.PID),
-		"a's record":             "cat " + aDir + "/vm.json",
-		"a's ssh key":            "cat " + aDir + "/ssh_key",
-		"the VMs directory list": "ls " + filepath.Join(isolationStateDir, "vms"),
+		"b's variable store":                   "cat " + bDir + "/ovmf_vars.fd",
+		"b's vTPM state":                       "ls " + bDir + "/tpm",
+		"b's disk":                             "head -c1 " + b.v.Paths.Volume,
+		"b's port, on another network":         "test -w " + portSocket(t, b),
+		"the neighbour's port, on a's network": "test -w " + portSocket(t, neighbour),
+		"b's QEMU process":                     "kill -0 " + strconv.Itoa(b.v.Processes.QEMU.PID),
+		"b's swtpm process":                    "kill -0 " + strconv.Itoa(b.v.Processes.TPM.PID),
+		"a's record":                           "cat " + aDir + "/vm.json",
+		"a's ssh key":                          "cat " + aDir + "/ssh_key",
+		"the VMs directory list":               "ls " + filepath.Join(isolationStateDir, "vms"),
 	} {
 		assert.Error(t, asA(script), "VM a's user must not reach %s (%s)", what, script)
 	}
 
+	var deleted api.DeletedResponse
 	for _, x := range vms {
-		var deleted api.DeletedResponse
 		m.call(ctx, api.ToolDeleteVM, map[string]any{"id": x.v.ID}, &deleted)
-		m.call(ctx, api.ToolDeleteNetwork, map[string]any{"name": x.network}, &deleted)
+	}
+	for name := range networks {
+		m.call(ctx, api.ToolDeleteNetwork, map[string]any{"name": name}, &deleted)
 	}
 	c.stop(ctx)
 }
@@ -308,10 +320,16 @@ func (c *container) logged(ctx context.Context, s string) bool {
 	return strings.Contains(string(out), s)
 }
 
-// networkSocket is a network's QEMU socket in the container
-// (internal/network: <state>/networks/<name>/qemu.sock).
-func networkSocket(name string) string {
-	return filepath.Join(isolationStateDir, "networks", name, "qemu.sock")
+// portSocket is a VM's port on its network in the container
+// (internal/network: <state>/networks/<name>/<n>.sock, n the host number of
+// the VM's address).
+func portSocket(t *testing.T, x *isolationVM) string {
+	t.Helper()
+	prefix := netip.MustParsePrefix(x.cidr).Masked()
+	ip := netip.MustParseAddr(x.v.IP)
+	require.True(t, prefix.Contains(ip), "%s on %s", ip, prefix)
+	n := binary.BigEndian.Uint32(ip.AsSlice()) - binary.BigEndian.Uint32(prefix.Addr().AsSlice())
+	return filepath.Join(isolationStateDir, "networks", x.network, strconv.FormatUint(uint64(n), 10)+".sock")
 }
 
 // procStatus is one process' /proc/<pid>/status and command line.

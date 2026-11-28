@@ -9,13 +9,15 @@
 // what systemd-imdsd maps to KeyNotFound, 405 a wrong method; /user-data has
 // its own codes (below) because its client is Ignition, not systemd-imdsd.
 // No token flow is configured, so
-// there is no IMDS_TOKEN_URL and no header the guest has to send. The client
-// address on the in-stack listener is the only identity, within the one
-// network that listener serves: every network gets its own Handler with a
-// Resolver that knows that network's leases only, because networks are
-// separate L2 segments that may share a CIDR. A request from an address the
-// Resolver does not map to a VM is answered 403 for every key, and
-// X-Forwarded-For is never consulted.
+// there is no IMDS_TOKEN_URL and no header the guest has to send. The
+// caller is identified by its connection, within the one network the
+// in-stack listener serves: the network names the VM whose switch port the
+// connection came through (internal/network, port security binds a port to
+// its lease), the server puts it into the request context, and every
+// network gets its own Handler with a Resolver that knows that network's
+// VMs only, because networks are separate L2 segments that may share a
+// CIDR. A request the Resolver does not map to a VM is answered 403 for
+// every key, and X-Forwarded-For is never consulted.
 //
 //	Key                            Method  Guest side
 //	/hostname                      GET     systemd-imds --import -> firstboot.hostname
