@@ -140,7 +140,7 @@ does the following in order:
    `/root` and `/opt` as bind mounts from var, before `initrd-root-fs.target`. The root
    stays the read-only erofs.
 5. **Attestation, initrd stage.** `vm-agent attest --stage=initrd` posts a quote of PCRs
-   0-7 and 11 (phase path `enter-initrd`) with both event logs. A verified quote releases
+   0-7, 11 (phase path `enter-initrd`) and 12 with both event logs. A verified quote releases
    `/user-data`; until then it answers 503.
 6. **Ignition** (first installed boot only: vm-manager adds `ignition.firstboot` through the
    stub's `kernel-cmdline-extra` SMBIOS string) fetches `/user-data` and applies CAPI's
@@ -158,7 +158,7 @@ does the following in order:
    waits for containerd. A VM without a Kubernetes version skips it.
 9. **User-data's units.** CAPI's kubeadm unit, ordered `After=vm-kubernetes.service`, runs
    `kubeadm init|join`.
-10. **Attestation, ready stage.** `vm-agent attest --stage=ready` quotes PCRs 0-7, 11, 13 and 15
+10. **Attestation, ready stage.** `vm-agent attest --stage=ready` quotes PCRs 0-7, 11, 12, 13 and 15
     once the phase path is `enter-initrd:leave-initrd:sysinit:ready`; recorded for
     `get_vm_attestation`. A verified ready quote tells vm-manager that the boot is past
     Ignition: it drops the user-data from memory and from the state directory
@@ -241,6 +241,7 @@ PCR digest matches the PCR values sent, and then the values:
 |---|---|---|
 | 11 | `policy.json` `pcr11[<phase path>]` | the exact UKI (kernel, initrd, command line) and its boot phase |
 | 0, 2, 3, 4, 6, 7 | `policy.json` `golden.sha256` | firmware code, option ROMs, boot loader and UKI, Secure Boot policy |
+| 12 | replay of `event_log` (systemd-boot's and systemd-stub's events) and then `userspace_log` (the initrd's `os-separator`), every event bound to what it claims: a command line's digest is that of its UTF-16 text, a credential archive is accepted by its description at most once per kind (systemd-boot's entry credentials, systemd-stub's per-UKI and global credentials), add-ons, UKI profiles and configuration extensions are rejected; the command lines must be exactly the one vm-manager passed through `io.systemd.stub.kernel-cmdline-extra` (`ignition.firstboot` on the first installed boot) or none | the kernel command line: a loader entry's `options` or any other command line that replaced or extended the UKI's own fails the boot's attestation |
 | 13 (ready stage) | computed from `policy.json` `sysexts` for the VM's Kubernetes and CNI versions, golden 13 for a VM without one | the exact Kubernetes and CNI sysexts, or none |
 | 15 (ready stage; required when `policy.json` has `"pcr15": "layer-certificates"`, which every image of this repository sets) | replay of `userspace_log`, every record bound to its word (sha256 of a `machine-id:`, `file-system:` or `layer-certificate:` word, anything else rejected); its `layer-certificate:<sha256>` words against the VM's `layer_certificates`, in order | the installation layer certificates the initrd enrolled, exactly those served |
 | 1, 5 | recorded, not compared | SMBIOS tables with per-VM credentials, the boot entry, the GPT with per-install UUIDs |
@@ -260,11 +261,15 @@ the boot started and the verdict is on record only.
 Caveats. PCR 1 and 5 cannot be pinned across VMs, because EDK2 measures the SMBIOS tables
 (which carry vm-manager's per-VM credential strings) and the boot entry with the ESP's
 partition GUID into PCR 1, and PCR 5 holds the installed disk's GPT; both stay in every
-quote for forensics. PCR 12, where systemd-stub measures the extra command line
-(`ignition.firstboot`) and the credentials, is not quoted or predicted yet, so the policy's
-PCR 11 does not cover the command-line addition. The integrity story therefore rests on
-PCRs 0, 4, 7, 11 and 13, and on the verity signature and `SHA256SUMS.gpg` for the content
-itself.
+quote for forensics. In PCR 12, the credential archives the installed system loads from
+the ESP (the credentials `systemd-sysinstall` sealed next to the entry, the policy
+`systemd-pcrlock` keeps in `/loader/credentials/`) are TPM-sealed per install, so
+vm-manager cannot predict them; the verifier accepts them by their event description,
+which is not bound to their digest. A boot whose initrd an attacker controls could
+therefore relabel its command-line events as credential archives in the log it posts;
+the event log of an honest initrd cannot hide a command line. The integrity story rests on
+PCRs 0, 4, 7, 11, 12 and 13, and on the verity signature and `SHA256SUMS.gpg` for the
+content itself.
 
 Released golden values. The release pipeline records the golden values of every
 release before it pushes and signs the guest image artifact: the `guest-image` job of

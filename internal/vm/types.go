@@ -206,6 +206,13 @@ type VM struct {
 	// directory at that moment; the IMDS answers 410 for it from then on and
 	// no later boot runs Ignition. Unset for a VM without user-data.
 	UserDataConsumedAt *time.Time `json:"userDataConsumedAt,omitempty"`
+	// KernelCmdlineExtra is the command line the current (or last)
+	// installed boot passed to systemd-stub through the SMBIOS string
+	// io.systemd.stub.kernel-cmdline-extra: ignition.firstboot on a boot
+	// that runs Ignition (the first installed boot, until the user-data is
+	// consumed), empty otherwise. PCR 12 of that boot measures it
+	// (attest.Policy.KernelCmdlineExtra).
+	KernelCmdlineExtra string `json:"kernelCmdlineExtra,omitempty"`
 	// Status is the last STATUS= the guest sent over the notify socket.
 	Status string `json:"status,omitempty"`
 	// SSHPublicKey is vm-manager's per-VM key, the first root authorized key.

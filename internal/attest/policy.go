@@ -133,6 +133,13 @@ type Policy struct {
 	// CNIVersion selects the Sysexts entry of the VM's CNI sysext; the
 	// PolicyProvider sets it, empty when the VM has none.
 	CNIVersion string `json:"-"`
+	// KernelCmdlineExtra is the command line vm-manager passed to
+	// systemd-stub in the boot being quoted (the SMBIOS string
+	// io.systemd.stub.kernel-cmdline-extra): "ignition.firstboot" on the
+	// first installed boot, empty otherwise. PCR 12 must measure exactly
+	// this command line and no other. The PolicyProvider sets it;
+	// policy.json does not carry it.
+	KernelCmdlineExtra string `json:"-"`
 }
 
 // Firmware identifies a build of the firmware code image VMs boot with, as
@@ -315,11 +322,11 @@ func (p Policy) MeasuresLayerCertificates() bool {
 	return p.PCR15 == PCR15LayerCertificates
 }
 
-// RequiredPCRs are the indexes every quote of a stage must cover: 0-7 and
-// 11, plus 13 at the ready stage. The ready quote of an image that measures
-// layer certificates must also cover PCR 15 (Policy.RequiredPCRs).
+// RequiredPCRs are the indexes every quote of a stage must cover: 0-7, 11
+// and 12, plus 13 at the ready stage. The ready quote of an image that
+// measures layer certificates must also cover PCR 15 (Policy.RequiredPCRs).
 func RequiredPCRs(stage imds.Stage) []int {
-	pcrs := append(append([]int(nil), firmwarePCRs...), PCRUKI)
+	pcrs := append(append([]int(nil), firmwarePCRs...), PCRUKI, PCRKernelConfig)
 	if stage == imds.StageReady {
 		pcrs = append(pcrs, PCRSysext)
 	}

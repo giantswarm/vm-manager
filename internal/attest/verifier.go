@@ -15,8 +15,8 @@
 //     signing key (tpmquote.Parse);
 //  4. the signature verifies with ak_pub, the qualifying data is the nonce,
 //     the sha256 bank sent reproduces the quoted PCR digest and covers the
-//     PCRs the stage needs (0-7, 11; plus 13 at ready, and 15 at ready when
-//     the image's policy says it measures layer certificates,
+//     PCRs the stage needs (0-7, 11, 12; plus 13 at ready, and 15 at ready
+//     when the image's policy says it measures layer certificates,
 //     Policy.RequiredPCRs);
 //  5. the AK equals the one pinned for this VM (trust on first use: the
 //     first verified initrd quote enrolls it; a ready quote without an
@@ -34,7 +34,17 @@
 //     firmware build the values were recorded under next to the one this
 //     server boots (Policy.GoldenFirmware, Options.Firmware), which tells a
 //     firmware change apart from a boot that differs on the same firmware;
-//  8. at the ready stage, an image whose policy does not measure layer
+//  8. the PCR 12 events of the firmware event log (QuoteRequest.EventLog)
+//     and then the PCR 12 records of the userspace log replay to the quoted
+//     PCR 12, every one of them bound to what it claims (a command line
+//     whose sha256 digest is that of its UTF-16 text, at most one credential
+//     archive of each kind, the os-separator word; a tagged event such as an
+//     add-on or UKI profile, or anything else, rejects the logs), and the
+//     command lines measured are exactly the one vm-manager passed to
+//     systemd-stub in this boot (Policy.KernelCmdlineExtra) or none: a
+//     loader entry's options, or any other command line that replaced or
+//     extended the UKI's own, is rejected and quoted in the message;
+//  9. at the ready stage, an image whose policy does not measure layer
 //     certificates (Policy.PCR15) cannot be served any; when the quote
 //     covers PCR 15 (always for an image that measures them, step 4; an
 //     older image may leave it out, which the message records), the PCR 15
@@ -209,8 +219,11 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 	res.PCRs = hexPCRs(values)
 	if missing := missingPCRs(q.PCRs, policy.RequiredPCRs(req.Stage)); len(missing) > 0 {
 		reason := ""
-		if slices.Contains(missing, PCRSystemIdentity) {
+		switch {
+		case slices.Contains(missing, PCRSystemIdentity):
 			reason = fmt.Sprintf(" (pcr 15: the image's policy has pcr15 %q)", policy.PCR15)
+		case slices.Equal(missing, []int{PCRKernelConfig}):
+			reason = " (pcr 12: the image's vm-agent predates kernel command line attestation, boot a guest image of this release)"
 		}
 		return reject("quote covers pcrs %s but stage %s also needs %s%s", indexList(q.PCRs), req.Stage, indexList(missing), reason)
 	}
@@ -260,6 +273,13 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 	if len(unknown) > 0 {
 		return reject("no golden value for pcr %s in the image policy: record one with `vm-manager image golden` or run with --attestation-learn-golden", strings.Join(unknown, ","))
 	}
+	kc, err := replayKernelConfig(req.EventLog, req.UserspaceLog, values[PCRKernelConfig])
+	if err != nil {
+		return reject("pcr 12: %v", err)
+	}
+	if err := kc.check(policy.KernelCmdlineExtra); err != nil {
+		return reject("%v", err)
+	}
 	_, quoted15 := values[PCRSystemIdentity]
 	if n := len(policy.LayerCertificates); req.Stage == imds.StageReady && n > 0 && !policy.MeasuresLayerCertificates() {
 		return reject("the vm is served %d layer certificates, but its image does not measure them (its policy.json lacks pcr15 %q) and cannot have enrolled them", n, PCR15LayerCertificates)
@@ -277,6 +297,7 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 
 	res.Verified = true
 	res.Message = fmt.Sprintf("verified: ak %s, pcr 11 phase %s", short(q.AKFingerprint), phase)
+	res.Message += ", " + kc.summary()
 	if sysext != "" {
 		res.Message += ", pcr 13 " + sysext
 	}

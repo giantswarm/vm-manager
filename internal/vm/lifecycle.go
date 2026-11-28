@@ -409,12 +409,13 @@ func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, 
 		return nil, fmt.Errorf("start swtpm: %w", err)
 	}
 	p := &process{phase: phase, tpm: t, done: make(chan struct{})}
+	var spec qemu.Spec
 	if phase == qemu.PhaseBoot {
 		p.notify = s.opts.Notify.Subscribe(rec.CID)
 	}
 	var inst Instance
 	for attempt := 0; ; attempt++ {
-		spec := s.qemuSpec(rec, phase, img, att.SocketPath, att.MAC, t.SocketPath())
+		spec = s.qemuSpec(rec, phase, img, att.SocketPath, att.MAC, t.SocketPath())
 		inst, err = s.opts.Runtime.Start(ctx, spec)
 		if err == nil {
 			break
@@ -445,6 +446,7 @@ func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, 
 	}
 	p.inst = inst
 	p.wait = inst.Wait()
+	p.cmdlineExtra = spec.KernelCmdlineExtra
 	return p, nil
 }
 
@@ -753,6 +755,7 @@ func (s *Service) startBoot(ctx context.Context, e *entry) error {
 	e.rec.Processes = p.handles()
 	e.rec.State = StateBooting
 	e.rec.Phase = qemu.PhaseBoot
+	e.rec.KernelCmdlineExtra = p.cmdlineExtra
 	e.rec.BootedAt = s.now()
 	e.rec.ReadyAt = nil
 	e.rec.Status = ""

@@ -246,10 +246,10 @@ func TestEKPublicPrefersPersistedKey(t *testing.T) {
 func TestSelectionAndBank(t *testing.T) {
 	initrd, err := Selection(imds.StageInitrd)
 	require.NoError(t, err)
-	assert.Equal(t, []uint{0, 1, 2, 3, 4, 5, 6, 7, 11}, initrd)
+	assert.Equal(t, []uint{0, 1, 2, 3, 4, 5, 6, 7, 11, 12}, initrd)
 	ready, err := Selection(imds.StageReady)
 	require.NoError(t, err)
-	assert.Equal(t, []uint{0, 1, 2, 3, 4, 5, 6, 7, 11, 13, 15}, ready)
+	assert.Equal(t, []uint{0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 15}, ready)
 	_, err = Selection("boot")
 	assert.Error(t, err)
 
