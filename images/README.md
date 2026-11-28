@@ -187,6 +187,20 @@ cache, `make images verify` (everything, warm) ~30 s.
   in systemd.network(5)): the first cluster e2e saw every pod veth removed from `cni0`,
   the bridge down and no pod able to reach the API server. CNI bridges, vxlan and ipip
   devices have their own `Type=` and never matched `80-vm-manager.network`.
+- `vm-imds-filter.service` (enabled, before `network-pre.target`) loads
+  `/usr/lib/vm-manager/imds-filter.nft` with `nft` (the `nftables` package): the table
+  `inet vm-manager-imds` refuses forwarded traffic to 169.254.169.254, TCP with a reset and
+  the rest with an ICMP error, so a client fails at once. The IMDS tells its callers apart
+  by source address, and a pod's traffic to non-cluster addresses leaves the node
+  masqueraded as the node's address: without the table every pod could read the node's
+  user-data, take its attestation nonces and post its reports. The node's own processes
+  are not forwarded and reach the IMDS as before; `hostNetwork` pods are the node's
+  processes and do too. The table sits on netfilter's forward hook, so a CNI datapath that
+  routes pod traffic past netfilter (Cilium's eBPF host routing, which needs eBPF
+  masquerading) is not covered by it; a cluster-wide network policy that denies
+  169.254.169.254/32 to pods is the defense in depth either way. The cluster e2e requests
+  `/user-data`, `/attest/nonce` and `/report` from a pod's network namespace and is refused
+  for each, while the node reaches the IMDS.
 
 ## Ignition
 

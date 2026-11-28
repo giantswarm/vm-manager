@@ -243,6 +243,7 @@ func TestKubernetesCluster(t *testing.T) {
 	assertGuestNetworkSurface(ctx, t, wg)
 	assertPodNetwork(ctx, t, map[string]*guest{controlPlaneName: cpg, workerName: wg})
 	assertWorkloads(ctx, t, cpg, wg, loads)
+	assertIMDSRefusesPods(ctx, t, wg)
 	assertLayerOnlyExecutes(ctx, t, wg)
 	assertExecRoutes(ctx, t, cpg, wg, execRoutes)
 	assertReport(ctx, t, m, cp.ID)

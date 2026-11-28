@@ -1,0 +1,17 @@
+# Only the node's own processes reach the instance metadata service. The IMDS
+# tells its callers apart by source address, and a pod's traffic to
+# non-cluster addresses leaves the node masqueraded as the node's address
+# (Cilium's MASQUERADE rule, after this hook): without this table every pod
+# could read the node's user-data, take its attestation nonces and post its
+# reports. Traffic the node routes for its pods and containers passes the
+# forward hook; the node's own requests do not. TCP is reset and the rest
+# rejected, so a pod's client fails at once instead of waiting for a timeout.
+# vm-imds-filter.service loads this file before the network is configured.
+destroy table inet vm-manager-imds
+table inet vm-manager-imds {
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		ip daddr 169.254.169.254 meta l4proto tcp counter reject with tcp reset
+		ip daddr 169.254.169.254 counter reject with icmpx admin-prohibited
+	}
+}
