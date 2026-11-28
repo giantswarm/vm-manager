@@ -114,6 +114,7 @@ func TestKubernetesSysext(t *testing.T) {
 
 	g := &guest{m: m, id: v.ID}
 	g.waitSSH(ctx)
+	assertKernelLockdown(ctx, t, g)
 	assertKubernetesPulled(ctx, t, g, sx)
 	assertKubernetesRunning(ctx, t, g, version)
 	assertContainerdSignedLayers(ctx, t, g)

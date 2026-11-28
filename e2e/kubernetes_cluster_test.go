@@ -238,6 +238,7 @@ func TestKubernetesCluster(t *testing.T) {
 	assertNodesFromHost(ctx, t, kubectl, kubeconfig, fwd.Address)
 
 	assertNodeHealthy(ctx, t, cpg, controlPlaneName)
+	assertKernelLockdown(ctx, t, cpg)
 	assertNodeHealthy(ctx, t, wg, workerName)
 	assertGuestNetworkSurface(ctx, t, wg)
 	assertPodNetwork(ctx, t, map[string]*guest{controlPlaneName: cpg, workerName: wg})

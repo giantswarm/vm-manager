@@ -175,7 +175,9 @@ cache, `make images verify` (everything, warm) ~30 s.
 - Kernel command line: `KernelCommandLine=` of [mkosi.conf](mkosi.conf), where a comment
   explains each flag (the IMDS import, Ignition, `lsm=` with IPE, the verity and module
   signature switches, `kexec_load_disabled`, `proc_mem.force_override=never`, Yama's
-  `ptrace_scope=3`), plus `roothash=<hash>` added by mkosi.
+  `ptrace_scope=3`, `lockdown=integrity`), plus `roothash=<hash>` added by mkosi.
+- `sysctl.d/60-vm-manager.conf`: `kernel.kptr_restrict = 1`, see
+  [Container confinement](#container-confinement).
 - `systemd-modules-load.service.d/` and `systemd-sysctl.service.d/vm-manager.conf`:
   `After=systemd-sysext.service`, so `modules-load.d/` and `sysctl.d/` entries of a
   merged extension are applied (upstream has no such ordering).
@@ -895,6 +897,44 @@ the `/proc/<pid>/mem` and `ptrace` routes are closed by the kernel for root as w
 `e2e/exec_routes_test.go` runs `e2e/execroutes`, which tries each route on harmless targets,
 from a signed container layer on a cluster worker: in a pod without a `securityContext` and
 as a transient host service. Every route is refused with the error named in the table.
+
+## Container confinement
+
+What confines a container on a node, and what applies to privileged containers too:
+
+| Layer | What it does | Set by | Privileged containers |
+|---|---|---|---|
+| Namespaces | PID, mount, network, IPC and UTS per pod; a user namespace for pods with `hostUsers: false` | containerd, runc | as the pod asks |
+| Capabilities | containerd's default set: no `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE` or `CAP_NET_ADMIN`. `CAP_MAC_ADMIN` for no process at all, the bound that locks [IPE](#ipe) | containerd; PID 1's bounding set | all but `CAP_MAC_ADMIN` |
+| seccomp | RuntimeDefault for every container without a profile of its own; `seccompProfile: Unconfined` opts out | the kubelet's `seccompDefault: true` (`kubelet.conf.d/10-vm-manager.conf`, [Kubernetes sysext](#kubernetes-sysext)) | none |
+| Masked and read-only paths | `/proc/kcore`, `/proc/keys`, `/sys/firmware` and others masked; `/proc/sys`, `/proc/sysrq-trigger` and `/sys` read-only | containerd's CRI defaults, runc | none |
+| Executable code | only files of signed dm-verity devices execute, no anonymous executable memory, and none of the [routes around IPE's memory checks](#routes-around-ipes-memory-checks) | IPE; `MemoryDenyWriteExecute=` and `LockPersonality=`, inherited from `containerd.service`; `proc_mem.force_override=never`, Yama's `ptrace_scope=3` | the same |
+| The running kernel | `lockdown=integrity`: no `/dev/mem`, `/dev/kmem` or `/dev/port`, no MSR writes, `ioperm`/`iopl`, debugfs writes, `bpf_probe_write_user`, unsafe module parameters, ACPI table overrides or hibernation, root included; BPF, kprobes and perf stay, which Cilium and node monitoring use. Only signed modules load, kexec is off ([Layer certificates](#layer-certificates)) | UKI command line | the same |
+| Kernel addresses | `kernel.kptr_restrict = 1`: `%pK` addresses (`/proc/net/unix`, `/proc/modules`, kallsyms) read as zeros without `CAP_SYSLOG`, so no pod learns the kernel's layout to defeat KASLR; root keeps them | `sysctl.d/60-vm-manager.conf` | addresses for those with `CAP_SYSLOG` |
+| Mandatory access control | none, see below | | |
+
+Nodes run no AppArmor and no SELinux: Arch builds both in, and `lsm=` leaves them out.
+
+- AppArmor needs a loaded policy, and loading a profile needs `CAP_MAC_ADMIN`, which no
+  process holds once PID 1 locked IPE. containerd loads its default profile
+  (`cri-containerd.apparmor.d`) itself with `apparmor_parser` and applies it to every
+  container that asks for no other: with AppArmor on and the profile unloadable, no pod
+  would start. The profiles would have to be compiled into the image and loaded by PID 1
+  before it drops the capability, a second policy pipeline next to IPE's.
+- What containerd's default profile adds over the layers above is narrow: it denies
+  `mount` (no `CAP_SYS_ADMIN` without privilege), writes below `/proc/sys` and `/sys` and
+  to `/proc/sysrq-trigger` (read-only already), `/proc/kcore` (masked) and `ptrace` across
+  profiles (Yama refuses every attach).
+- Kubernetes does not require it: the Pod Security Standards admit pods that set no
+  AppArmor profile at every level.
+
+A pod that asks for an AppArmor profile, `appArmorProfile` of type `RuntimeDefault` or
+`Localhost` in its own or a container's `securityContext` or the deprecated
+`container.apparmor.security.beta.kubernetes.io/` annotation, is rejected by the kubelet
+with `AppArmor is not enabled on the host`; no profile and `Unconfined` are admitted.
+`e2e/kubernetes_sysext_test.go` and the cluster e2e check lockdown and `kptr_restrict` on
+the nodes: root cannot open `/dev/port`, and `/proc/net/unix` shows zeros to a process
+without `CAP_SYSLOG`.
 
 ## Layer certificates
 
