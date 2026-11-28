@@ -748,7 +748,7 @@ func TestAttestationRejected(t *testing.T) {
 	}
 	quote := func(h *harness, id string, stage imds.Stage) *vm.VM {
 		h.t.Helper()
-		a := h.svc.IMDSDeps().Attestor
+		a := h.svc.IMDSDeps(testNetwork).Attestor
 		nonce, err := a.Nonce(h.ctx, id)
 		require.NoError(h.t, err)
 		_, err = a.SubmitQuote(h.ctx, id, imds.QuoteRequest{Stage: stage, Nonce: nonce})
@@ -850,7 +850,7 @@ func TestAttestationGating(t *testing.T) {
 	h.install(v.ID)
 
 	ip := netip.MustParseAddr(v.IP)
-	inst, ok := h.svc.LookupByIP(h.ctx, ip)
+	inst, ok := h.lookup(ip)
 	require.True(t, ok)
 	assert.Equal(t, v.ID, inst.ID)
 	assert.Equal(t, "attested", inst.Hostname)
@@ -862,7 +862,7 @@ func TestAttestationGating(t *testing.T) {
 	assert.Equal(t, map[string]string{"role": "control-plane"}, inst.Metadata)
 	assert.JSONEq(t, `{"ignition":{"version":"3.4.0"}}`, string(inst.UserData))
 	assert.False(t, inst.UserDataReleased, "gated until the initrd quote verifies")
-	_, ok = h.svc.LookupByIP(h.ctx, netip.MustParseAddr("127.0.0.99"))
+	_, ok = h.lookup(netip.MustParseAddr("127.0.0.99"))
 	assert.False(t, ok)
 
 	// Through the real handler on the network's IMDS listener, from the
@@ -892,7 +892,7 @@ func TestAttestationGating(t *testing.T) {
 	code, _ = get("/user-data")
 	assert.Equal(t, http.StatusServiceUnavailable, code, "gated user-data is retryable for Ignition")
 
-	att := h.svc.IMDSDeps().Attestor
+	att := h.svc.IMDSDeps(testNetwork).Attestor
 	nonce, err := att.Nonce(h.ctx, v.ID)
 	require.NoError(t, err)
 	v = h.waitState(v.ID, vm.StateAttesting)
@@ -990,7 +990,7 @@ func TestPersistenceRoundTripAndLoad(t *testing.T) {
 	assert.True(t, after.Booted)
 	rep, _ := h.svc.Report(v.ID)
 	assert.JSONEq(t, `{"a":1}`, string(rep))
-	inst, ok := h.svc.LookupByIP(h.ctx, netip.MustParseAddr(v.IP))
+	inst, ok := h.lookup(netip.MustParseAddr(v.IP))
 	require.True(t, ok)
 	assert.JSONEq(t, `{"ignition":{"version":"3.4.0"}}`, string(inst.UserData), "user-data reloaded")
 
