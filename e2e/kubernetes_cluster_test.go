@@ -199,6 +199,7 @@ func TestKubernetesCluster(t *testing.T) {
 	reg := startLayerRegistry(t, dir)
 	mirrored := reg.mirrorSigned(ctx, t, clusterImages(t, version, cilium), giantSwarmKey)
 	loads := reg.buildWorkloads(ctx, t, mirrored[sandboxImage], giantSwarmKey, installationKey, untrustedKey)
+	execRoutes := reg.pushExecRoutes(ctx, t, giantSwarmKey)
 
 	c := &cluster{t: t, m: m, key: testKey, version: version, layerCertificates: []string{installationCert.PEM}, files: []map[string]any{reg.hostsTOML()}}
 	t.Cleanup(c.teardown)
@@ -242,6 +243,7 @@ func TestKubernetesCluster(t *testing.T) {
 	assertPodNetwork(ctx, t, map[string]*guest{controlPlaneName: cpg, workerName: wg})
 	assertWorkloads(ctx, t, cpg, wg, loads)
 	assertLayerOnlyExecutes(ctx, t, wg)
+	assertExecRoutes(ctx, t, cpg, wg, execRoutes)
 	assertReport(ctx, t, m, cp.ID)
 
 	c.teardown()

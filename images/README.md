@@ -169,9 +169,13 @@ cache, `make images verify` (everything, warm) ~30 s.
 - `system.conf.d/50-vm-manager-ipe.conf`, the bounding set without `CAP_MAC_ADMIN` that
   locks the IPE policy, which the initrd carries (see [IPE](#ipe)); the root has no
   `/etc/ipe`.
-- Kernel command line: `console=ttyS0,115200 systemd.imds.import=yes systemd.firstboot=off
-  lsm=landlock,lockdown,yama,integrity,ipe,bpf systemd.verity_root_options=root-hash-signature=auto`
-  plus `roothash=<hash>` added by mkosi.
+- `system/service.d/10-vm-manager-exec-memory.conf`: `MemoryDenyWriteExecute=yes` and
+  `LockPersonality=yes` for every service and what it starts, containers included (see
+  [Routes around IPE's memory checks](#routes-around-ipes-memory-checks)).
+- Kernel command line: `KernelCommandLine=` of [mkosi.conf](mkosi.conf), where a comment
+  explains each flag (the IMDS import, Ignition, `lsm=` with IPE, the verity and module
+  signature switches, `kexec_load_disabled`, `proc_mem.force_override=never`, Yama's
+  `ptrace_scope=3`), plus `roothash=<hash>` added by mkosi.
 - `systemd-modules-load.service.d/` and `systemd-sysctl.service.d/vm-manager.conf`:
   `After=systemd-sysext.service`, so `modules-load.d/` and `sysctl.d/` entries of a
   merged extension are applied (upstream has no such ordering).
@@ -443,10 +447,15 @@ runc,crictl,conntrack,socat,ethtool,iptables,...}`, the reference CNI plugins in
   `/var/opt` (see [Persistent state](#persistent-state)), so the copy a CNI DaemonSet
   still makes into `/opt/cni/bin` succeeds (and is ignored) instead of failing on a
   read-only sysext overlay.
-- `kubelet.service.d/20-vm-manager.conf`: `KUBELET_ARGS=--container-runtime-endpoint=unix:///run/containerd/containerd.sock`
-  (Arch's unit sources it from `/etc/kubernetes/kubelet.env`, which is not shippable),
+- `kubelet.service.d/20-vm-manager.conf`: `KUBELET_ARGS=--container-runtime-endpoint=unix:///run/containerd/containerd.sock
+  --config-dir=/usr/lib/vm-manager/kubelet.conf.d` (Arch's unit sources it from
+  `/etc/kubernetes/kubelet.env`, which is not shippable),
   `Wants=/After=network-online.target containerd.service`. `10-kubeadm.conf` comes from
   the kubeadm package; kubeadm fills `/var/lib/kubelet/{kubeadm-flags.env,config.yaml}`.
+  The kubelet merges the drop-ins of `kubelet.conf.d/` over kubeadm's `config.yaml`, so
+  they hold whatever configuration a cluster bootstraps with: `10-vm-manager.conf` sets
+  `seccompDefault: true`, and every container without a seccomp profile of its own runs
+  under containerd's RuntimeDefault.
 - `multi-user.target.d/10-kubernetes.conf`: `Upholds=containerd.service kubelet.service`.
   This is what starts them: presets and `[Install]` symlinks cannot enable units of an
   extension merged during boot (the boot transaction is computed before
@@ -843,21 +852,49 @@ What the policy means for workloads and what it does not cover:
   - LuaJIT runs only with `-joff`.
   - Go, Rust, C and C++ binaries and CPython run.
 
-  Routes to executable memory that skip IPE are
-  [giantswarm/vm-manager#267](https://github.com/giantswarm/vm-manager/issues/267).
+  The routes to executable memory that IPE's checks do not see are closed below.
 - **The kernel command line of a later boot.** With Secure Boot off, systemd-stub takes a
   command line a boot loader entry on the ESP passes over the UKI's own; root can write the
   ESP. Such a boot runs the same UKI (PCR 4 and 11 do not change) without `lsm=…ipe`; the
   command line lands in PCR 12, which attestation does not verify. Secure Boot (the stub
   then ignores such a command line) or a verified PCR 12 closes it: items 26 and 24 of
   [docs/plan.md](../docs/plan.md).
-- **Root's other tools.** `ptrace` and `/proc/<pid>/mem` can still change a running,
-  allowed process.
 
 Local work: `make -C images smoke-boot` enrolls the certificate into the NVRAM template it
 hands systemd-vmspawn (`vm-manager image enroll <vars> --cert <crt>`, what vm-manager does before every QEMU start)
 and asserts the policy active and enforcing; the e2e harness enrolls it the same way. Without
 the certificate the image does not boot (see Fail closed above).
+
+### Routes around IPE's memory checks
+
+IPE checks `mmap` and `mprotect` calls that add execute permission to memory that has none.
+Five routes reach executable memory without that check, open to any program that can make
+the system calls (an interpreter with an FFI, such as Python's `ctypes`, is enough):
+
+| Route | Why IPE does not see it | Closed by | For whom |
+|---|---|---|---|
+| A write through `/proc/<pid>/mem` | The kernel forces the write through page protections (Arch builds `PROC_MEM_ALWAYS_FORCE`), so a process patches its own text, or another's it may trace | `proc_mem.force_override=never` on the UKI command line: such writes honour page protections and fail with `EIO` | every process, root included |
+| `ptrace` | `PTRACE_POKETEXT` and `PTRACE_POKEDATA` write a tracee's text through the same forced access; Yama's default scope 1 lets every process trace its descendants and root every process | `kernel.yama.ptrace_scope=3` on the UKI command line: no process attaches (`EPERM`), and set before init it cannot be lowered for the rest of the boot | every process, root included |
+| `mprotect` adding write permission to an executable mapping | IPE skips a mapping that is already executable | `MemoryDenyWriteExecute=` (`PR_SET_MDWE`): no mapping is writable and executable at once (`EACCES`) | every service and container, see below |
+| `mprotect` adding execute permission to a mapping of an allowed file | IPE allows execute for a file of a signed dm-verity device, whatever the process wrote into its private copy of the pages meanwhile | `MemoryDenyWriteExecute=`: no mapping gains execute permission after it was created (`EACCES`) | every service and container |
+| The `READ_IMPLIES_EXEC` personality | `brk()` memory is then executable, and no LSM is asked | `LockPersonality=` (`EPERM`); in containers also RuntimeDefault seccomp, which the kubelet applies to every container without a profile of its own (`seccompDefault: true`, `kubelet.conf.d/10-vm-manager.conf` of the Kubernetes sysext) | every service and container |
+
+`MemoryDenyWriteExecute=yes` and `LockPersonality=yes` are a drop-in for every service
+(`/usr/lib/systemd/system/service.d/10-vm-manager-exec-memory.conf`), transient ones and
+`sshd@.service`, which runs `exec_vm`, included. Both are inherited by every process a
+service starts and cannot be dropped by it: `containerd.service` passes them on to every
+container, privileged ones and pods with `seccompProfile: Unconfined` included. Ptrace scope 3
+also takes `strace`, `gdb` and other debuggers from the nodes, container debug sessions
+included: the image ships none, and one a signed container image brings cannot attach.
+
+What root keeps: a unit that sets `MemoryDenyWriteExecute=no` or `LockPersonality=no` (a
+drop-in, `systemd-run -p MemoryDenyWriteExecute=no`) starts a process without them, so for
+root the two `mprotect` routes and the personality stay a matter of service configuration;
+the `/proc/<pid>/mem` and `ptrace` routes are closed by the kernel for root as well.
+
+`e2e/exec_routes_test.go` runs `e2e/execroutes`, which tries each route on harmless targets,
+from a signed container layer on a cluster worker: in a pod without a `securityContext` and
+as a transient host service. Every route is refused with the error named in the table.
 
 ## Layer certificates
 

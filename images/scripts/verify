@@ -267,6 +267,18 @@ zstd -dc "$initrd" 2>/dev/null | (cd "$tmp/initrd" && cpio -id --quiet usr/lib/v
 /usr/bin/grep -q '^for pinned in ipe systemd/system.conf systemd/system.conf.d; do' "$tmp/initrd/usr/lib/vm-manager/persistent-etc" || fail "persistent-etc does not pin /etc/ipe and the manager configuration"
 ok "ipe: $cmdline_lsm, policy giantswarm-vm $version in the initrd for root $roothash, signed by the published $name.crt, CAP_MAC_ADMIN dropped (manager and usermode helpers), exitrd and initrd ready"
 
+# 6d'. Routes to executable memory around IPE (README.md, Routes around IPE's
+# memory checks): the kernel's two on the UKI cmdline, the services' drop-in
+# in the root (extracted with /usr/lib/systemd/system in 5.).
+for flag in proc_mem.force_override=never sysctl.kernel.yama.ptrace_scope=3; do
+        /usr/bin/grep -qw -- "$flag" "$tmp/ukify.txt" || fail "UKI cmdline lacks $flag"
+done
+for setting in MemoryDenyWriteExecute=yes LockPersonality=yes; do
+        /usr/bin/grep -qx "$setting" "$tmp/root/usr/lib/systemd/system/service.d/10-vm-manager-exec-memory.conf" 2>/dev/null \
+                || fail "the services' drop-in lacks $setting"
+done
+ok "exec memory: proc_mem.force_override=never, ptrace_scope=3, MemoryDenyWriteExecute= and LockPersonality= for every service"
+
 # 6e. Layer keyring (README.md, Layer certificates): the UKI cmdline requires
 # signed dm-verity devices, leaves the .dm-verity keyring unsealed for the
 # initrd, enforces module signatures and disables kexec; the initrd carries
