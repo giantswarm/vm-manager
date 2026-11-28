@@ -992,7 +992,9 @@ func TestPersistenceRoundTripAndLoad(t *testing.T) {
 	assert.JSONEq(t, `{"a":1}`, string(rep))
 	inst, ok := h.lookup(netip.MustParseAddr(v.IP))
 	require.True(t, ok)
-	assert.JSONEq(t, `{"ignition":{"version":"3.4.0"}}`, string(inst.UserData), "user-data reloaded")
+	assert.True(t, inst.UserDataConsumed, "consumed by the boot that reached READY=1")
+	assert.Empty(t, inst.UserData, "not reloaded once consumed")
+	assert.Equal(t, before.UserDataConsumedAt, after.UserDataConsumedAt)
 
 	// Start reopens the volume and boots phase B without ignition.firstboot.
 	h.ev.Reset()

@@ -45,6 +45,13 @@
 // Ignition takes as "no config" and finishes its stages with nothing to do.
 // 404 and 403 would both fail Ignition's fetch stage, see userData.
 //
+// User-data is served to the boot that applies it and then never again:
+// once that boot is past Ignition (its verified ready-stage quote or its
+// READY=1, whichever comes first), the VM service drops the user-data and
+// /user-data answers 410 Gone for the rest of the VM's life. Later boots
+// do not run Ignition, so nothing in the guest asks for it again, and
+// whatever runs on the node afterwards, pods included, finds nothing.
+//
 // # Version selection for sysupdate
 //
 // The sysupdate directories are served unfiltered: their SHA256SUMS is signed

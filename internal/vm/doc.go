@@ -74,13 +74,17 @@
 // run's console shows the guest's TPM calls failing, a firmware vTPM stall
 // that loses the measurements the quote is checked against. Attestation is
 // reset on every installed boot, so user-data is gated again after Start. Without RequireAttestation
-// user-data is released as soon as phase B starts.
+// user-data is released as soon as phase B starts. The boot it was released
+// to consumes it once past Ignition, at its verified ready-stage quote or
+// READY=1, whichever comes first: UserDataConsumedAt is persisted, the copy
+// in memory and the file are dropped, /user-data answers 410, and no later
+// boot gets ignition.firstboot.
 //
 // # State directory
 //
 //	<state>/networks.json          []network.State: specs and leases, restored before VMs
 //	<state>/vms/<id>/vm.json       the VM record, written atomically on every transition
-//	<state>/vms/<id>/user-data     Ignition JSON, served as /user-data
+//	<state>/vms/<id>/user-data     Ignition JSON, served as /user-data until consumed
 //	<state>/vms/<id>/ssh_key       vm-manager's per-VM ed25519 key (Exec)
 //	<state>/vms/<id>/ssh_host_key  the guest's host key, pinned on first Exec
 //	<state>/vms/<id>/ovmf_vars.fd  per-VM copy of the OVMF variable store

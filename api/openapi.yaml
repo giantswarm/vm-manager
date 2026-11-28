@@ -608,7 +608,7 @@ components:
           default: default
         user_data:
           type: string
-          description: CAPI bootstrap data as Ignition JSON, served at /user-data only after attestation.
+          description: CAPI bootstrap data as Ignition JSON, served at /user-data only after attestation and deleted once the first boot is past Ignition.
         ssh_authorized_keys:
           type: array
           items:
@@ -767,6 +767,13 @@ components:
         booted:
           type: boolean
           description: Whether an installed boot ever reached READY=1.
+        userDataConsumedAt:
+          type: string
+          format: date-time
+          description: >-
+            When the boot the user-data was released to was past Ignition (its verified ready-stage quote or
+            READY=1, whichever came first). The user-data was deleted then; the IMDS answers 410 for it and no
+            later boot runs Ignition. Absent for a VM without user-data.
         status:
           type: string
           description: The last STATUS= the guest sent.

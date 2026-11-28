@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -166,4 +168,113 @@ func TestIMDSScopedToNetwork(t *testing.T) {
 	inst, ok := h.lookup(netip.MustParseAddr(green.IP))
 	require.True(t, ok)
 	assert.Equal(t, green.ID, inst.ID)
+}
+
+// TestUserDataConsumed follows user-data through a VM's first boot: served
+// once released, dropped from memory and disk as soon as the boot is past
+// Ignition (its verified ready quote or READY=1), 410 from then on, across
+// restarts and reboots, and no later boot runs Ignition.
+func TestUserDataConsumed(t *testing.T) {
+	const userData = `{"ignition":{"version":"3.4.0"}}`
+
+	t.Run("verified ready quote of the boot it was released to", func(t *testing.T) {
+		h := newHarness(t)
+		s := h.spec("quoted")
+		s.RequireAttestation = true
+		v, err := h.svc.Create(h.ctx, s)
+		require.NoError(t, err)
+		h.install(v.ID)
+		c := h.imdsClient(testNetwork, v.IP)
+		assert.FileExists(t, v.Paths.UserData)
+
+		code, res := c.quote(imds.StageReady, c.nonce())
+		require.Equal(t, http.StatusOK, code)
+		require.True(t, res.Verified)
+		code, _ = c.get("/user-data")
+		assert.Equal(t, http.StatusServiceUnavailable, code, "a ready quote before the release consumes nothing")
+		assert.FileExists(t, v.Paths.UserData)
+
+		// A restart stops the VM; the next boot runs Ignition again, with
+		// the user-data reloaded from disk.
+		h.restart()
+		inst, ok := h.lookup(netip.MustParseAddr(v.IP))
+		require.True(t, ok)
+		assert.JSONEq(t, userData, string(inst.UserData), "reloaded while not consumed")
+		_, err = h.svc.Start(h.ctx, v.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "ignition.firstboot", h.waitInstances(3).Spec().KernelCmdlineExtra)
+		c = h.imdsClient(testNetwork, v.IP)
+
+		code, _ = c.quote(imds.StageInitrd, c.nonce())
+		require.Equal(t, http.StatusOK, code)
+		code, body := c.get("/user-data")
+		require.Equal(t, http.StatusOK, code)
+		assert.JSONEq(t, userData, body)
+
+		code, res = c.quote(imds.StageReady, c.nonce())
+		require.Equal(t, http.StatusOK, code)
+		require.True(t, res.Verified)
+		got, err := h.svc.Get(v.ID)
+		require.NoError(t, err)
+		require.NotNil(t, got.UserDataConsumedAt)
+		assert.Nil(t, got.ReadyAt, "consumed before READY=1")
+		assert.False(t, got.Booted)
+		assertConsumed(t, h, got, c)
+
+		// The boot ends before READY=1; the next one does not run Ignition,
+		// which would find nothing, and nothing comes back from disk.
+		_, err = h.svc.Stop(h.ctx, v.ID)
+		require.NoError(t, err)
+		h.restart()
+		_, err = h.svc.Start(h.ctx, v.ID)
+		require.NoError(t, err)
+		assert.Empty(t, h.waitInstances(4).Spec().KernelCmdlineExtra, "no ignition.firstboot once consumed")
+		got, err = h.svc.Get(v.ID)
+		require.NoError(t, err)
+		assertConsumed(t, h, got, h.imdsClient(testNetwork, v.IP))
+	})
+
+	t.Run("READY=1 without attestation", func(t *testing.T) {
+		h := newHarness(t)
+		v := h.create("plain")
+		h.install(v.ID)
+		c := h.imdsClient(testNetwork, v.IP)
+		code, _ := c.get("/user-data")
+		require.Equal(t, http.StatusOK, code, "released as the installed boot starts")
+		v = h.ready(v.ID, v.CID)
+		require.NotNil(t, v.UserDataConsumedAt)
+		assertConsumed(t, h, v, c)
+	})
+
+	t.Run("booted under an earlier vm-manager", func(t *testing.T) {
+		h := newHarness(t)
+		v := h.create("older")
+		h.install(v.ID)
+		v = h.ready(v.ID, v.CID)
+		require.NoError(t, h.svc.Close(h.ctx))
+		// What an earlier vm-manager left: a booted VM with its user-data.
+		v.UserDataConsumedAt = nil
+		require.NoError(t, vm.WriteJSON(filepath.Join(v.Paths.Dir, vm.RecordFile), v))
+		require.NoError(t, os.WriteFile(v.Paths.UserData, []byte(userData), 0o600))
+		h.nets = vmtest.NewNetworks(h.ev)
+		h.start()
+		got, err := h.svc.Get(v.ID)
+		require.NoError(t, err)
+		require.NotNil(t, got.UserDataConsumedAt, "consumed on Load")
+		assertConsumed(t, h, got, h.imdsClient(testNetwork, v.IP))
+	})
+}
+
+// assertConsumed checks a VM whose user-data was consumed: nothing in
+// memory, nothing on disk, 410 from the IMDS.
+func assertConsumed(t *testing.T, h *harness, v *vm.VM, c *imdsClient) {
+	t.Helper()
+	inst, ok := h.lookup(netip.MustParseAddr(v.IP))
+	require.True(t, ok)
+	assert.True(t, inst.UserDataConsumed)
+	assert.Empty(t, inst.UserData, "no copy in memory")
+	assert.NoFileExists(t, v.Paths.UserData, "no copy on disk")
+	code, body := c.get("/user-data")
+	assert.Equal(t, http.StatusGone, code)
+	assert.Contains(t, body, "consumed")
 }

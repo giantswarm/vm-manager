@@ -46,6 +46,10 @@ type Instance struct {
 	// UserDataReleased is set by the VM service once an initrd-stage quote
 	// verified (see ReleasesUserData).
 	UserDataReleased bool
+	// UserDataConsumed is set by the VM service once the boot that applied
+	// the user-data is past Ignition; UserData is empty from then on and
+	// /user-data answers 410.
+	UserDataConsumed bool
 }
 
 // Resolver maps the client address of a request to the VM it belongs to on

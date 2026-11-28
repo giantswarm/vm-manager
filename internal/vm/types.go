@@ -200,6 +200,12 @@ type VM struct {
 	// Booted is set once an installed boot reached READY=1; only the first
 	// installed boot gets ignition.firstboot.
 	Booted bool `json:"booted"`
+	// UserDataConsumedAt is when the boot the user-data was released to was
+	// past Ignition, told by its verified ready-stage quote or its READY=1,
+	// whichever came first. The user-data was dropped from memory and from the state
+	// directory at that moment; the IMDS answers 410 for it from then on and
+	// no later boot runs Ignition. Unset for a VM without user-data.
+	UserDataConsumedAt *time.Time `json:"userDataConsumedAt,omitempty"`
 	// Status is the last STATUS= the guest sent over the notify socket.
 	Status string `json:"status,omitempty"`
 	// SSHPublicKey is vm-manager's per-VM key, the first root authorized key.

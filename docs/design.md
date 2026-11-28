@@ -333,7 +333,12 @@ backoff doubling to 5 s until `--fetch-timeout` (2 min by default), whereas 403 
 end the fetch stage at once (`internal/resource/url.go` `fetchFromHTTP` maps 404 to
 `ErrNotFound`, anything else to `ErrFailed`); 204 when the VM has no user-data, because an
 empty body parses as `ErrEmpty` (`config/util/config.go`), which the engine takes as "no
-config" and continues, while a 404 would drop the boot into `emergency.target`. The Go key
+config" and continues, while a 404 would drop the boot into `emergency.target`; 410 once
+the boot it was released to is past Ignition (its verified ready-stage quote or its
+`READY=1`, whichever comes first), when vm-manager drops it from memory and the state
+directory for good. No later boot runs Ignition (`ignition.firstboot` is passed only
+until then), so the 410 reaches only what has no business reading user-data, such as a
+pod on the node. The Go key
 table is the single source of truth and generates the hwdb record at image build time.
 
 | Key | hwdb property | Content |
@@ -341,7 +346,7 @@ table is the single source of truth and generates the hwdb record at image build
 | `/hostname` | `IMDS_KEY_HOSTNAME` | VM name |
 | `/region`, `/zone` | `IMDS_KEY_REGION/ZONE` | host name, network name |
 | `/public-keys/0` | `IMDS_KEY_SSH_KEY` | first authorized key |
-| `/user-data` | none (Ignition's `ignition.config.url`) | CAPI bootstrap data as Ignition JSON; 503 + `Retry-After` while gated by attestation, 204 when the VM has none |
+| `/user-data` | none (Ignition's `ignition.config.url`) | CAPI bootstrap data as Ignition JSON; 503 + `Retry-After` while gated by attestation, 204 when the VM has none, 410 once the first boot consumed it |
 | `/instance-id`, `/kubernetes-version`, `/cni-version`, `/metadata/<k>` | extra | plain values |
 | `/layer-certificates` | extra | the installation's layer certificates of `create_vm` as concatenated PEM in the caller's order; 404 when none |
 | `/attest/nonce`, `/attest/quote` | agent only | attestation protocol below |

@@ -54,6 +54,7 @@ func instanceOf(e *entry) imds.Instance {
 		Metadata:          rec.Metadata,
 		UserData:          e.userData,
 		UserDataReleased:  rec.Attestation.UserDataReleased,
+		UserDataConsumed:  rec.UserDataConsumedAt != nil,
 	}
 }
 
@@ -171,8 +172,9 @@ func (s *Service) onNonce(vmID string) {
 	s.broadcastLocked()
 }
 
-// recordQuote stores the verdict, releases user-data when it applies and
-// keeps LastError on the first rejected quote of the boot (a retry that
+// recordQuote stores the verdict, releases user-data when it applies,
+// consumes it on a verified ready-stage quote of a boot it was released to
+// (that boot is past Ignition) and keeps LastError on the first rejected quote of the boot (a retry that
 // verifies clears the rejection it replaces).
 func (s *Service) recordQuote(vmID string, stage imds.Stage, q *Quote) {
 	s.mu.Lock()
@@ -194,9 +196,35 @@ func (s *Service) recordQuote(vmID string, stage imds.Stage, q *Quote) {
 	if imds.ReleasesUserData(stage, q.Verified) {
 		e.rec.Attestation.UserDataReleased = true
 	}
+	if stage == imds.StageReady && q.Verified && e.rec.Attestation.UserDataReleased {
+		s.consumeUserDataLocked(e)
+	}
 	s.save(e)
 	s.broadcastLocked()
 	s.log.Info("attestation quote", "id", vmID, "stage", stage, "verified", q.Verified, "ak", q.AKFingerprint, "userDataReleased", e.rec.Attestation.UserDataReleased)
+}
+
+// consumeUserDataLocked drops the user-data of a VM whose boot is past
+// Ignition: the record names the moment and is persisted first, then the
+// copy in memory and the file go, so a restart in between finds the record
+// consumed and removes the file on Load (loadEntry). A VM without user-data
+// or one that consumed it already is left alone. The caller holds s.mu.
+func (s *Service) consumeUserDataLocked(e *entry) {
+	if e.rec.UserDataConsumedAt != nil || len(e.userData) == 0 {
+		return
+	}
+	e.rec.UserDataConsumedAt = s.now()
+	e.userData = nil
+	s.save(e)
+	s.removeUserData(e)
+	s.log.Info("user-data consumed", "id", e.rec.ID)
+}
+
+// removeUserData removes the user-data file of a VM that consumed it.
+func (s *Service) removeUserData(e *entry) {
+	if err := os.Remove(e.rec.Paths.UserData); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.log.Error("removing consumed user-data", "id", e.rec.ID, "err", err)
+	}
 }
 
 // attestationError is LastError for the current boot's first rejected
