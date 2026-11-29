@@ -22,9 +22,13 @@ import (
 )
 
 // lookup resolves a lease address the way the IMDS of the harness network
-// does.
+// does for a connection from the VM holding it.
 func (h *harness) lookup(ip netip.Addr) (imds.Instance, bool) {
-	return h.svc.IMDSDeps(testNetwork).Resolver.LookupByIP(h.ctx, ip)
+	ctx := h.ctx
+	if vmID, ok := h.lan().Holder(ip); ok {
+		ctx = network.ConnContext(ctx, &network.IMDSConn{VMID: vmID})
+	}
+	return h.svc.IMDSDeps(testNetwork).Resolver.LookupByIP(ctx, ip)
 }
 
 // imdsClient talks to one network's IMDS listener from a lease address, as

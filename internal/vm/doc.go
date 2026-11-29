@@ -64,8 +64,9 @@
 //
 // # Attestation
 //
-// The service gives every network's IMDS handler its own imds.Resolver (lease
-// IP on that network -> instance snapshot; networks may share a CIDR),
+// The service gives every network's IMDS handler its own imds.Resolver (the
+// VM the network named for the connection, on that network and at the
+// client address -> instance snapshot; networks may share a CIDR),
 // imds.ReportSink (last systemd-report upload, report.json) and wraps the
 // configured imds.Attestor so that a verified initrd quote sets
 // Attestation.UserDataReleased (imds.ReleasesUserData); the ready-stage quote

@@ -890,7 +890,7 @@ components:
             network:
               type: object
               description: The VM's network; the counters are per network, shared by every VM on it.
-              required: [name, bytes_sent, bytes_received, leases]
+              required: [name, bytes_sent, bytes_received, frames_dropped, leases]
               properties:
                 name:
                   type: string
@@ -898,6 +898,9 @@ components:
                   type: integer
                 bytes_received:
                   type: integer
+                frames_dropped:
+                  type: integer
+                  description: Frames VMs on the network sent with another MAC or address than their lease's, dropped by port security.
                 leases:
                   type: integer
         guest:

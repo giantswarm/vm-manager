@@ -383,7 +383,7 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	assert.Equal(t, v.MachineID, a.Credentials[qemu.CredentialMachineID])
 	assert.Equal(t, "node1", a.Credentials[qemu.CredentialHostname])
 	assert.Equal(t, v.SSHPublicKey+"\nssh-ed25519 AAAAuser user@laptop\n", a.Credentials[qemu.CredentialSSHAuthorizedKeysRoot])
-	assert.Equal(t, []qemu.Netdev{{ID: "net0", Backend: "stream,addr.type=unix,addr.path=/run/lan/qemu.sock,reconnect-ms=1000", MAC: v.MAC}}, a.Netdevs)
+	assert.Equal(t, []qemu.Netdev{{ID: "net0", Backend: "stream,addr.type=unix,addr.path=/run/lan/" + v.ID + ".sock,reconnect-ms=1000", MAC: v.MAC}}, a.Netdevs)
 	assert.Equal(t, filepath.Join(v.Paths.TPMState, "swtpm.sock"), a.TPMSocket)
 	assert.Equal(t, v.Paths.OVMFVars, a.OVMFVars)
 	assert.Equal(t, v.CID, a.VsockCID)

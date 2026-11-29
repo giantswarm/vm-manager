@@ -44,8 +44,6 @@ func TestManagerLifecycle(t *testing.T) {
 	assert.Equal(t, "10.42.0.1", dev.GatewayIP().String())
 	assert.Equal(t, "10.42.0.254", dev.HostIP().String())
 	assert.Equal(t, "10.42.0.0/24", dev.Prefix().String())
-	assert.Equal(t, filepath.Join(m.Dir("dev"), SocketName), dev.SocketPath())
-	assert.FileExists(t, dev.SocketPath())
 
 	_, err = m.Create(ctx, Spec{Name: "dev", CIDR: "10.43.0.0/24"})
 	require.ErrorIs(t, err, apierr.ErrConflict)
@@ -60,12 +58,14 @@ func TestManagerLifecycle(t *testing.T) {
 
 	att, err := dev.Attach(ctx, "vm-1")
 	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(m.Dir("dev"), "2.sock"), att.SocketPath, "every VM has its own port, named after its host number")
+	assert.FileExists(t, att.SocketPath)
 	require.ErrorIs(t, m.Delete(ctx, "dev"), apierr.ErrConflict, "attached VMs block deletion")
 	require.NoError(t, dev.Detach(att.VMID))
+	assert.NoFileExists(t, att.SocketPath, "Detach closes the port")
 
 	require.NoError(t, m.Delete(ctx, "dev"))
 	require.ErrorIs(t, m.Delete(ctx, "dev"), apierr.ErrNotFound)
-	assert.NoFileExists(t, dev.SocketPath())
 	assert.NoDirExists(t, m.Dir("dev"))
 	assert.Equal(t, []*Network{prod}, m.List())
 
@@ -111,7 +111,7 @@ func TestAttach(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "10.9.9.1", a.IP.String(), "lowest free pool address, the gateway moved out of the way")
 	assert.Equal(t, macFor("tiny", a.IP).String(), a.MAC)
-	assert.Equal(t, n.SocketPath(), a.SocketPath)
+	assert.Equal(t, filepath.Join(m.Dir("tiny"), "1.sock"), a.SocketPath)
 
 	again, err := n.Attach(ctx, "vm-a")
 	require.NoError(t, err)
@@ -159,7 +159,7 @@ func TestRestore(t *testing.T) {
 	require.NoError(t, n.Detach("vm-1"))
 	states := m1.States()
 	require.NoError(t, m1.Close())
-	assert.NoFileExists(t, n.SocketPath(), "Close removes the socket")
+	assert.NoFileExists(t, second.SocketPath, "Close removes the sockets")
 
 	require.Equal(t, []State{{
 		Spec:   Spec{Name: "dev", CIDR: "10.42.0.0/24", DNSSearchDomain: "dev.local", EnableIMDS: true},
@@ -173,7 +173,8 @@ func TestRestore(t *testing.T) {
 	restored, err := m2.Get("dev")
 	require.NoError(t, err)
 	assert.Equal(t, states[0].Spec, restored.Spec())
-	assert.FileExists(t, restored.SocketPath())
+	assert.FileExists(t, second.SocketPath, "a restored lease has its port again")
+	assert.NoFileExists(t, first.SocketPath, "a released lease has none")
 
 	att, err := restored.Attach(ctx, "vm-2")
 	require.NoError(t, err)
@@ -250,7 +251,7 @@ func TestNetworkDirPermissions(t *testing.T) {
 	m := newTestManager(t)
 	n, err := m.Create(context.Background(), Spec{Name: "dev", CIDR: "10.42.0.0/24"})
 	require.NoError(t, err)
-	info, err := os.Stat(filepath.Dir(n.SocketPath()))
+	info, err := os.Stat(m.Dir(n.Name()))
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o750), info.Mode().Perm()&0o750)
 }

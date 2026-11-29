@@ -41,7 +41,7 @@ func (s *Service) Networks() []metrics.NetworkSnapshot {
 	out := make([]metrics.NetworkSnapshot, 0, len(nets))
 	for _, n := range nets {
 		st := n.Stats()
-		out = append(out, metrics.NetworkSnapshot{Name: n.Name(), BytesSent: st.BytesSent, BytesReceived: st.BytesReceived, Leases: st.Attachments})
+		out = append(out, metrics.NetworkSnapshot{Name: n.Name(), BytesSent: st.BytesSent, BytesReceived: st.BytesReceived, FramesDropped: st.FramesDropped, Leases: st.Attachments})
 	}
 	return out
 }

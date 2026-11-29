@@ -577,7 +577,7 @@ func (n *Network) Attach(_ context.Context, vmID string) (*network.Attachment, e
 		}
 		n.leases[vmID] = ip
 	}
-	return &network.Attachment{VMID: vmID, MAC: macFor(ip), IP: ip, SocketPath: "/run/" + n.spec.Name + "/qemu.sock"}, nil
+	return &network.Attachment{VMID: vmID, MAC: macFor(ip), IP: ip, SocketPath: "/run/" + n.spec.Name + "/" + vmID + ".sock"}, nil
 }
 
 func (n *Network) Detach(vmID string) error {
@@ -591,6 +591,9 @@ func (n *Network) Detach(vmID string) error {
 	return nil
 }
 
+// ListenIMDS listens on loopback and, like the real network, names the VM
+// behind each connection: the one leased the client address, the port a
+// real guest's frames would have come through.
 func (n *Network) ListenIMDS() (net.Listener, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -599,7 +602,39 @@ func (n *Network) ListenIMDS() (net.Listener, error) {
 	n.mu.Lock()
 	n.IMDSAddr = ln.Addr().String()
 	n.mu.Unlock()
-	return ln, nil
+	return imdsListener{Listener: ln, n: n}, nil
+}
+
+type imdsListener struct {
+	net.Listener
+	n *Network
+}
+
+func (l imdsListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	ap, err := netip.ParseAddrPort(c.RemoteAddr().String())
+	if err != nil {
+		return c, nil
+	}
+	if vmID, ok := l.n.Holder(ap.Addr()); ok {
+		return &network.IMDSConn{Conn: c, VMID: vmID}, nil
+	}
+	return c, nil
+}
+
+// Holder is the VM leased ip.
+func (n *Network) Holder(ip netip.Addr) (string, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for id, a := range n.leases {
+		if a == ip.Unmap() {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 func (n *Network) Forward(_ context.Context, hostAddr, _ string, _ int) (vm.PortForward, error) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,6 +33,8 @@ type isolation struct {
 	imgs     *vmtest.Images
 	svc      *vm.Service
 	owned    func() []vm.Ownership
+	// detach is Options.DetachOnClose of the next start.
+	detach bool
 }
 
 func newIsolation(t *testing.T, uidBase uint32) *isolation {
@@ -70,6 +73,7 @@ func (x *isolation) start(uidBase uint32) {
 		Logger:           quiet(),
 		Clock:            x.deps.Clock,
 		UIDBase:          uidBase,
+		DetachOnClose:    x.detach,
 	})
 	require.NoError(x.t, err)
 	require.NoError(x.t, svc.Load(x.ctx))
@@ -118,8 +122,14 @@ func TestPerVMUsers(t *testing.T) {
 
 	owned := x.owned()
 	assert.Contains(t, owned, vm.Ownership{Path: vmDir, UID: 0, GID: int(testUIDBase), Mode: 0o710}, "the VM's directory: search for its user, nothing else")
-	assert.Contains(t, owned, vm.Ownership{Path: "/run/" + testNetwork, UID: 0, GID: int(gid), Mode: 0o710})
-	assert.Contains(t, owned, vm.Ownership{Path: "/run/" + testNetwork + "/qemu.sock", UID: 0, GID: int(gid), Mode: 0o660}, "the network's socket: its VMs' QEMUs only")
+	assert.Contains(t, owned, vm.Ownership{Path: "/run/" + testNetwork, UID: 0, GID: int(gid), Mode: 0o710}, "the network's directory: search for its VMs' QEMUs")
+	assert.Contains(t, owned, vm.Ownership{Path: "/run/" + testNetwork + "/" + a.ID + ".sock", UID: 0, GID: int(testUIDBase), Mode: 0o660}, "a's port: a's QEMU only")
+	assert.Contains(t, owned, vm.Ownership{Path: "/run/" + testNetwork + "/" + b.ID + ".sock", UID: 0, GID: int(testUIDBase + 1), Mode: 0o660}, "b's port: b's QEMU only")
+	for _, o := range owned {
+		if strings.HasSuffix(o.Path, ".sock") {
+			assert.NotEqual(t, int(gid), o.GID, "no port is open to the network's group: %+v", o)
+		}
+	}
 	for _, d := range []string{x.stateDir, filepath.Join(x.stateDir, vm.VMsDir)} {
 		st, err := os.Stat(d)
 		require.NoError(t, err)
@@ -130,6 +140,29 @@ func TestPerVMUsers(t *testing.T) {
 	require.NoError(t, x.svc.Delete(x.ctx, a.ID))
 	c := x.create("c")
 	assert.Equal(t, testUIDBase, x.record(c.ID).UID)
+}
+
+// TestPerVMPortOnReattach: a vm-manager that picks a running VM back up
+// gives the VM's port, which the restored network created anew, to the VM's
+// user again, so its QEMU reconnects and nobody else can.
+func TestPerVMPortOnReattach(t *testing.T) {
+	x := newIsolation(t, testUIDBase)
+	x.detach = true
+	require.NoError(t, x.svc.Close(x.ctx))
+	x.deps.Networks = vmtest.NewNetworks(x.deps.Events)
+	x.start(testUIDBase)
+	v := x.create("a")
+	rec := x.record(v.ID)
+	require.NotNil(t, rec.Processes, "the installer runs")
+	require.NoError(t, x.svc.Close(x.ctx), "detaches")
+
+	x.deps.Runtime.SetAttachable(rec.Processes.QEMU.PID)
+	x.deps.Networks = vmtest.NewNetworks(x.deps.Events) // a new process, a new network
+	before := len(x.owned())
+	x.start(testUIDBase)
+	assert.Equal(t, vm.StateInstalling, x.record(v.ID).State, "reattached, not stopped")
+	assert.Contains(t, x.owned()[before:], vm.Ownership{Path: "/run/" + testNetwork + "/" + v.ID + ".sock", UID: 0, GID: int(rec.UID), Mode: 0o660},
+		"the reattached VM's port is its QEMU's again")
 }
 
 func TestNoPerVMUsers(t *testing.T) {

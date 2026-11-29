@@ -68,6 +68,8 @@ type NetworkSnapshot struct {
 	Name          string
 	BytesSent     uint64
 	BytesReceived uint64
+	// FramesDropped are the frames port security refused.
+	FramesDropped uint64
 	Leases        int
 }
 
@@ -84,7 +86,7 @@ type hostCollector struct {
 	log    *slog.Logger
 
 	vmState, vmAttestation, vmInfo, vmCreated, vmInstall, vmBootToReady *prometheus.Desc
-	vmCPU, vmRSS, vmDisk, vms, netBytes, netLeases                      *prometheus.Desc
+	vmCPU, vmRSS, vmDisk, vms, netBytes, netDropped, netLeases          *prometheus.Desc
 
 	mu  sync.RWMutex
 	src Source
@@ -118,6 +120,8 @@ func newHostCollector(states []string, proc procReader, log *slog.Logger) *hostC
 			"Number of VMs per lifecycle state.", []string{"state"}, nil),
 		netBytes: prometheus.NewDesc(hostPrefix+"network_bytes_total",
 			"Bytes moved through the virtual network, direction sent (to VMs) or received (from VMs).", []string{"network", "direction"}, nil),
+		netDropped: prometheus.NewDesc(hostPrefix+"network_frames_dropped_total",
+			"Frames VMs sent with another MAC or address than their lease's, dropped by port security before the virtual switch.", []string{"network"}, nil),
 		netLeases: prometheus.NewDesc(hostPrefix+"network_leases",
 			"VMs holding a lease on the virtual network.", []string{"network"}, nil),
 	}
@@ -137,7 +141,7 @@ func (h *hostCollector) source() Source {
 
 func (h *hostCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{h.vmState, h.vmAttestation, h.vmInfo, h.vmCreated, h.vmInstall,
-		h.vmBootToReady, h.vmCPU, h.vmRSS, h.vmDisk, h.vms, h.netBytes, h.netLeases} {
+		h.vmBootToReady, h.vmCPU, h.vmRSS, h.vmDisk, h.vms, h.netBytes, h.netDropped, h.netLeases} {
 		ch <- d
 	}
 }
@@ -180,6 +184,7 @@ func (h *hostCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, n := range src.Networks() {
 		ch <- prometheus.MustNewConstMetric(h.netBytes, prometheus.CounterValue, float64(n.BytesSent), n.Name, "sent")
 		ch <- prometheus.MustNewConstMetric(h.netBytes, prometheus.CounterValue, float64(n.BytesReceived), n.Name, "received")
+		ch <- prometheus.MustNewConstMetric(h.netDropped, prometheus.CounterValue, float64(n.FramesDropped), n.Name)
 		ch <- prometheus.MustNewConstMetric(h.netLeases, gauge, float64(n.Leases), n.Name)
 	}
 }
