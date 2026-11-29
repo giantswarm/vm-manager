@@ -186,11 +186,41 @@ if render --show-only templates/mcpserver.yaml 2>/dev/null | grep -q 'kind: MCPS
   fail "the MCPServer renders while muster.mcpServer.enabled is false"
 fi
 
-# The guests' egress: the chart's own policy admits every destination unless
-# guestEgress is off.
-render --set networkPolicy.enabled=true --show-only templates/networkpolicy.yaml | grep -q '^ *- {}$' || fail "guestEgress on: the policy must admit every egress destination"
-if render --set networkPolicy.enabled=true --set networkPolicy.guestEgress=false --show-only templates/networkpolicy.yaml | grep -q '^ *- {}$'; then
-  fail "guestEgress off still admits every destination"
+# The NetworkPolicy, always rendered, is also the guests' (their traffic is
+# NAT out of the pod): no value turns it off or opens every destination. The
+# guests reach public addresses only: the private ranges holding the
+# cluster's networks, link-local and Azure's WireServer are always excepted.
+policy() { render "$@" --show-only templates/networkpolicy.yaml; }
+np=$(policy)
+grep -q '^kind: NetworkPolicy$' <<<"$np" || fail "the default render has no NetworkPolicy"
+grep -q '^ *- {}$' <<<"$np" && fail "the policy admits every destination"
+for want in 'cidr: 0.0.0.0/0' '- 10.0.0.0/8' '- 172.16.0.0/12' '- 192.168.0.0/16' '- 100.64.0.0/10' '- 169.254.0.0/16' '- 168.63.129.16/32'; do
+  grep -qF -- "$want" <<<"$np" || fail "the guests' rule lacks '$want'"
+done
+[ "$(grep -c 'cidr: 0.0.0.0/0' <<<"$np")" = 1 ] || fail "a second 0.0.0.0/0 block bypasses the guests' exceptions"
+grep -q '^ *app.kubernetes.io/name: muster$' <<<"$np" || fail "the default ingress does not admit muster"
+grep -q '^ *port: 8080$' <<<"$np" || fail "the ingress rule does not name the API port"
+for removed in 'networkPolicy.enabled=false' 'networkPolicy.guestEgress=true'; do
+  if render --set "$removed" >/dev/null 2>&1; then
+    fail "the schema accepts the removed $removed"
+  fi
+done
+grep -q '^  ingress: \[\]$' <<<"$(policy --set-json 'networkPolicy.ingressPods=[]')" || fail "no named caller still admits ingress"
+grep -qF -- '- 203.0.113.0/24' <<<"$(policy --set-json 'networkPolicy.excludedCIDRs=["203.0.113.0/24"]')" || fail "excludedCIDRs is not excepted from the guests' rule"
+grep -qF 'cidr: 10.20.30.40/32' <<<"$(policy --set-json 'networkPolicy.privateCIDRs=["10.20.30.40/32"]')" || fail "privateCIDRs renders no block"
+for bad in 169.254.169.254/32 169.0.0.0/8 168.63.0.0/16 8.8.8.0/24 0.0.0.0/1 10.0.0.0/7; do
+  if policy --set-json "networkPolicy.privateCIDRs=[\"$bad\"]" >/dev/null 2>&1; then
+    fail "privateCIDRs accepts $bad: it overlaps link-local or WireServer, or is not inside one private range"
+  fi
+done
+for good in 10.20.30.40/32 172.18.0.0/16 192.168.1.0/24 100.64.0.1/32; do
+  policy --set-json "networkPolicy.privateCIDRs=[\"$good\"]" >/dev/null || fail "privateCIDRs refuses the private $good"
+done
+peer=$(policy --set-json 'networkPolicy.egressPeers=[{"namespace":"dex","matchLabels":{"app":"dex"},"ports":[5556]}]')
+grep -q 'kubernetes.io/metadata.name: dex' <<<"$peer" && grep -q '^ *app: dex$' <<<"$peer" && grep -q 'port: 5556' <<<"$peer" \
+  || fail "egressPeers renders no namespace, pod and port"
+if policy --set-json 'networkPolicy.egressPeers=[{"namespace":"dex"}]' >/dev/null 2>&1; then
+  fail "an egressPeers entry without ports renders"
 fi
 
 # The ServiceMonitor: off by default, needs both metrics.enabled and
@@ -243,12 +273,14 @@ for want in \
   'value: "k8s.pod.name=$(POD_NAME),k8s.namespace.name=$(POD_NAMESPACE),k8s.node.name=$(NODE_NAME)"'; do
   grep -qF -- "$want" <<<"$otel" || fail "observability.otel.endpoint renders no '$want'"
 done
-otlp_policy=$(render --set networkPolicy.enabled=true --set networkPolicy.guestEgress=false --set observability.otel.endpoint=http://otlp-gateway.kube-system.svc:4317 --show-only templates/networkpolicy.yaml | sed -n '/OTLP collector/,$p')
+otlp_policy=$(policy --set observability.otel.endpoint=http://otlp-gateway.kube-system.svc:4317 | grep -A9 'OTLP collector')
 grep -q 'kubernetes.io/metadata.name: kube-system' <<<"$otlp_policy" && grep -q 'port: 4317' <<<"$otlp_policy" \
   || fail "observability.otel.endpoint opens no egress to the collector's namespace on 4317"
-otlp_policy=$(render --set networkPolicy.enabled=true --set networkPolicy.guestEgress=false --set observability.otel.endpoint=https://otlp.example.com --show-only templates/networkpolicy.yaml | sed -n '/OTLP collector/,$p')
-grep -q 'cidr: 0.0.0.0/0' <<<"$otlp_policy" && grep -q 'port: 443' <<<"$otlp_policy" \
-  || fail "an external https collector opens no egress on 443"
+# An external collector is a public address, which the guests' rule admits:
+# no rule of its own, and never a second 0.0.0.0/0.
+otlp_policy=$(policy --set observability.otel.endpoint=https://otlp.example.com)
+grep -q 'OTLP collector' <<<"$otlp_policy" && fail "an external collector gets a rule of its own"
+[ "$(grep -c 'cidr: 0.0.0.0/0' <<<"$otlp_policy")" = 1 ] || fail "an external collector opens a second 0.0.0.0/0"
 
 # The schema refuses a key the chart does not know.
 if helm template vmm "$CHART" --set bogus=1 >/dev/null 2>&1; then

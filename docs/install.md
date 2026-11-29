@@ -379,9 +379,24 @@ What the chart renders, and why:
   surface, next to agent-manager and model-manager — and annotated
   `ui.giantswarm.io/display-name: VM Manager` (`muster.mcpServer.displayName`), the name the
   Dev Portal shows.
-- The guests' traffic leaves through the pod's network (userspace NAT), so a network
-  policy on the pod must admit their destinations: the chart's own policy
-  (`networkPolicy.enabled`) admits every egress destination unless `guestEgress: false`.
+- The **NetworkPolicy** is always rendered, and it is the guests' policy too: their traffic
+  leaves through the pod's network (userspace NAT), so a VM reaches what the pod may reach.
+  - Ingress: the API port for the callers in `networkPolicy.ingressPods` (pod label maps in
+    the release namespace; default muster) and `networkPolicy.ingressNamespaces`. Name the
+    namespace of a Prometheus that scrapes the ServiceMonitor there. The kubelet's probes
+    come from the node, which no policy blocks.
+  - Egress: DNS in `kube-system`, an in-cluster OTLP collector named by
+    `observability.otel.endpoint`, the in-cluster peers of `networkPolicy.egressPeers` (an
+    identity provider served from the cluster, as the agentlab's Dex is: `{namespace,
+    matchLabels, ports}`), and for the guests every public address on every port:
+    `0.0.0.0/0` except `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `100.64.0.0/10`
+    (they hold the node, pod and Service CIDRs), `169.254.0.0/16` (cloud metadata services)
+    and Azure's WireServer `168.63.129.16/32`, always. `networkPolicy.excludedCIDRs` adds a
+    cluster network in public address space to those exceptions;
+    `networkPolicy.privateCIDRs` admits a named private destination outside the cluster
+    (a VPC-peered registry), refusing link-local and WireServer.
+  - No value turns the policy off or opens every destination. The peers of `egressPeers` and
+    `privateCIDRs` are reachable for the guests as well.
 - Resources: a memory limit bounds the sum of the VMs' memory too (they are processes of
   this container); the chart sets requests only.
 

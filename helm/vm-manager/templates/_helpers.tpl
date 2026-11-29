@@ -270,3 +270,53 @@ protocol's (4317 gRPC, 4318 HTTP). Empty without an endpoint.
 {{- printf "%s:%s" $namespace $port -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+Fail the render for a networkPolicy the chart cannot render safely: an
+egressPeers entry without a namespace or ports, and a privateCIDRs entry that
+is not an IPv4 CIDR with a prefix of 1 to 32, that overlaps the link-local
+range 169.254.0.0/16 (cloud metadata services) or Azure's WireServer
+168.63.129.16, which the pod and its guests never reach, or that does not lie
+inside one private range (10/8, 172.16/12, 192.168/16, 100.64/10). The values schema
+refuses the shapes too; this guard holds the addresses.
+Usage: include "vm-manager.validateNetworkPolicy" .
+*/}}
+{{- define "vm-manager.validateNetworkPolicy" -}}
+{{- $np := .Values.networkPolicy -}}
+{{- range $np.egressPeers -}}
+{{- if or (not (kindIs "map" .)) (not .namespace) (not .ports) -}}
+{{- fail (printf "networkPolicy.egressPeers: every entry is {namespace, matchLabels (optional), ports}, with a namespace and at least one port; got %v" .) -}}
+{{- end -}}
+{{- end -}}
+{{- range $np.privateCIDRs -}}
+{{- $cidr := toString . -}}
+{{- if not (regexMatch "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/(?:3[0-2]|[12][0-9]|[1-9])$" $cidr) -}}
+{{- fail (printf "networkPolicy.privateCIDRs: %q is not an IPv4 CIDR with a prefix of 1 to 32: the pod and its guests reach each entry on every port" $cidr) -}}
+{{- end -}}
+{{- $parts := splitList "/" $cidr -}}
+{{- $octets := splitList "." (first $parts) -}}
+{{- $ip := add (mul (atoi (index $octets 0)) 16777216) (mul (atoi (index $octets 1)) 65536) (mul (atoi (index $octets 2)) 256) (atoi (index $octets 3)) -}}
+{{- $prefix := atoi (last $parts) -}}
+{{- range $name, $target := dict "the link-local range 169.254.0.0/16" (list 2851995648 16) "Azure's WireServer 168.63.129.16" (list 2822734096 32) -}}
+{{- /* Two blocks overlap when they agree on the shorter prefix's bits. */ -}}
+{{- $bits := min $prefix (index $target 1) -}}
+{{- $block := 1 -}}
+{{- range until (sub 32 $bits | int) }}{{ $block = mul $block 2 }}{{ end -}}
+{{- if eq (div $ip $block) (div (index $target 0) $block) -}}
+{{- fail (printf "networkPolicy.privateCIDRs: %s overlaps %s, which the pod and its guests never reach" $cidr $name) -}}
+{{- end -}}
+{{- end -}}
+{{- /* An entry lies inside one private range: a public address is admitted already. */ -}}
+{{- $inside := false -}}
+{{- range list (list 167772160 8) (list 2886729728 12) (list 3232235520 16) (list 1681915904 10) -}}
+{{- $block := 1 -}}
+{{- range until (sub 32 (index . 1) | int) }}{{ $block = mul $block 2 }}{{ end -}}
+{{- if and (ge $prefix (index . 1)) (eq (div $ip $block) (div (index . 0) $block)) -}}
+{{- $inside = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $inside -}}
+{{- fail (printf "networkPolicy.privateCIDRs: %s is not inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10: the list names private destinations, public ones are admitted already" $cidr) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

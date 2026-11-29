@@ -1,4 +1,8 @@
-{{- if .Values.networkPolicy.enabled }}
+{{- include "vm-manager.validateNetworkPolicy" . }}
+{{- /*
+The pod's policy, and with it the guests': the VMs' traffic is userspace NAT
+out of this pod (values.yaml networkPolicy has the contract).
+*/}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -13,10 +17,18 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  {{- $np := .Values.networkPolicy }}
+  {{- if or $np.ingressPods $np.ingressNamespaces }}
   ingress:
+    # The API's callers (networkPolicy.ingressPods, ingressNamespaces). The
+    # kubelet's probes come from the node, which no policy blocks.
     - from:
-        - podSelector: {}
-        {{- range .Values.networkPolicy.ingressNamespaces }}
+        {{- range $np.ingressPods }}
+        - podSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+        {{- end }}
+        {{- range $np.ingressNamespaces }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ . }}
@@ -24,11 +36,11 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+  {{- else }}
+  # No caller is named: nothing reaches the API but the kubelet's probes.
+  ingress: []
+  {{- end }}
   egress:
-    {{- if .Values.networkPolicy.guestEgress }}
-    # The guests' traffic: userspace NAT out of this pod, so every destination.
-    - {}
-    {{- else }}
     # DNS
     - to:
         - namespaceSelector:
@@ -39,33 +51,59 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    {{- if .Values.oauth.enabled }}
-    # The identity provider (discovery, JWKS).
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-      ports:
-        - protocol: TCP
-          port: 443
-        - protocol: TCP
-          port: 5556
-    {{- end }}
     {{- with include "vm-manager.otlpTarget" . }}
     {{- $target := splitList ":" . }}
-    # The OTLP collector (observability.otel.endpoint): its namespace for an
-    # in-cluster Service, any address otherwise.
+    {{- with first $target }}
+    # The OTLP collector's Service (observability.otel.endpoint). A collector
+    # outside the cluster is a public address, which the guests' rule admits.
     - to:
-        {{- with first $target }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ . }}
-        {{- else }}
-        - ipBlock:
-            cidr: 0.0.0.0/0
-        {{- end }}
       ports:
         - protocol: TCP
           port: {{ last $target }}
     {{- end }}
     {{- end }}
-{{- end }}
+    {{- range $np.egressPeers }}
+    # networkPolicy.egressPeers: {{ .namespace }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace }}
+          {{- with .matchLabels }}
+          podSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+          {{- end }}
+      ports:
+        {{- range .ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    # The guests (and the pod's own public destinations: the identity
+    # provider, the guest image registry): every public address on every
+    # port. The cluster's networks, link-local and Azure's WireServer are
+    # excepted, always.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 168.63.129.16/32
+              {{- range $np.excludedCIDRs }}
+              - {{ . }}
+              {{- end }}
+    {{- with $np.privateCIDRs }}
+    # Private destinations outside the cluster (networkPolicy.privateCIDRs).
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+    {{- end }}
