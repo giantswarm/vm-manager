@@ -1,0 +1,261 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The reference cluster's API server configuration (docs/reference-cluster.md):
+// files Ignition writes on the control plane, which kubeadm mounts into the
+// API server (kubeadmInitConfig's extraVolumes).
+const (
+	auditPolicyPath      = "/etc/kubernetes/audit/policy.yaml"
+	auditLogPath         = "/var/log/kubernetes/audit/audit.log"
+	encryptionConfigPath = "/etc/kubernetes/encryption/config.yaml"
+	admissionConfigPath  = "/etc/kubernetes/admission/config.yaml"
+
+	// auditPolicy records who did what to which object, never a body of a
+	// Secret, ConfigMap or token review, and the bodies of other writes.
+	auditPolicy = `apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages:
+- RequestReceived
+rules:
+- level: None
+  nonResourceURLs:
+  - /healthz*
+  - /livez*
+  - /readyz*
+- level: Metadata
+  resources:
+  - group: ""
+    resources: ["secrets", "configmaps"]
+  - group: authentication.k8s.io
+    resources: ["tokenreviews"]
+- level: Request
+  verbs: ["create", "update", "patch", "delete", "deletecollection"]
+- level: Metadata
+`
+
+	// encryptionConfig encrypts Secrets with secretbox and has no identity
+	// provider: nothing is read or written in plain text.
+	encryptionConfig = `apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+- resources:
+  - secrets
+  providers:
+  - secretbox:
+      keys:
+      - name: key1
+        secret: %s
+`
+
+	// admissionConfig enforces the restricted Pod Security Standard on
+	// every namespace but kube-system, where the CNI, kube-proxy and the
+	// control plane run privileged.
+	admissionConfig = `apiVersion: apiserver.config.k8s.io/v1
+kind: AdmissionConfiguration
+plugins:
+- name: PodSecurity
+  configuration:
+    apiVersion: pod-security.admission.config.k8s.io/v1
+    kind: PodSecurityConfiguration
+    defaults:
+      enforce: restricted
+      enforce-version: latest
+      audit: restricted
+      audit-version: latest
+      warn: restricted
+      warn-version: latest
+    exemptions:
+      namespaces:
+      - kube-system
+`
+
+	// The namespace of the restricted check, and the label that lowers
+	// the default namespace to baseline: two of the workload pods use what
+	// restricted forbids on purpose, a user named in the image's
+	// /etc/passwd (runAsNonRoot cannot verify it) and no seccomp profile
+	// (to prove the kubelet's seccompDefault).
+	restrictedNamespace = "restricted-check"
+	baselineLabel       = "pod-security.kubernetes.io/enforce=baseline"
+	referenceSecret     = "reference-cluster-check"
+	csrWithin           = 2 * time.Minute
+)
+
+// controlPlaneFiles are the API server's audit policy, encryption and
+// admission configuration, written by Ignition before kubeadm init, with a
+// fresh secretbox key.
+func controlPlaneFiles(t *testing.T) []map[string]any {
+	t.Helper()
+	key := make([]byte, 32)
+	_, err := rand.Read(key)
+	require.NoError(t, err)
+	return []map[string]any{
+		ignitionFile(auditPolicyPath, 0o600, auditPolicy),
+		ignitionFile(encryptionConfigPath, 0o600, fmt.Sprintf(encryptionConfig, base64.StdEncoding.EncodeToString(key))),
+		ignitionFile(admissionConfigPath, 0o600, admissionConfig),
+	}
+}
+
+// csrList is the part of `kubectl get csr -o json` the approval reads.
+type csrList struct {
+	Items []struct {
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+		Spec struct {
+			SignerName string `json:"signerName"`
+			Username   string `json:"username"`
+			Request    string `json:"request"`
+		} `json:"spec"`
+		Status struct {
+			Conditions []struct {
+				Type string `json:"type"`
+			} `json:"conditions"`
+		} `json:"status"`
+	} `json:"items"`
+}
+
+// approveServingCSR approves the kubelet serving certificate the node asked
+// for (serverTLSBootstrap): only a kubernetes.io/kubelet-serving request by
+// system:node:<node> whose subject alternative names are the node's name and
+// address. The approval is what a cluster's CSR approver does; kube-controller-
+// manager signs it with the cluster CA, which the API server checks kubelets
+// against (--kubelet-certificate-authority).
+func approveServingCSR(ctx context.Context, t *testing.T, cp, node *guest, name, ip string) {
+	t.Helper()
+	deadline := time.Now().Add(csrWithin)
+	for {
+		var list csrList
+		raw := cp.sh(ctx, kubectlInGuest+" get csr -o json")
+		require.NoError(t, json.Unmarshal([]byte(raw), &list))
+		for _, csr := range list.Items {
+			if csr.Spec.SignerName != "kubernetes.io/kubelet-serving" || csr.Spec.Username != "system:node:"+name || len(csr.Status.Conditions) > 0 {
+				continue
+			}
+			sans := cp.sh(ctx, "echo "+csr.Spec.Request+" | base64 -d | openssl req -noout -ext subjectAltName")
+			require.Contains(t, sans, "DNS:"+name, "CSR %s of %s names the node", csr.Metadata.Name, name)
+			require.Contains(t, sans, "IP Address:"+ip, "CSR %s of %s names the node's address", csr.Metadata.Name, name)
+			cp.sh(ctx, kubectlInGuest+" certificate approve "+csr.Metadata.Name)
+			t.Logf("approved kubelet serving CSR %s of %s: %s", csr.Metadata.Name, name, strings.Join(strings.Fields(sans), " "))
+			// The kubelet fetches the certificate and serves with it.
+			require.Eventually(t, func() bool {
+				res, err := node.run(ctx, "curl -s -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt https://"+ip+":10250/healthz")
+				return err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) == "401"
+			}, csrWithin, clusterPollEvery, "the kubelet of %s serves a certificate of the cluster CA", name)
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no pending kubelet serving CSR of %s within %s:\n%s", name, csrWithin, cp.sh(ctx, kubectlInGuest+" get csr"))
+		}
+		time.Sleep(clusterPollEvery)
+	}
+}
+
+// lowerDefaultToBaseline labels the default namespace baseline before the
+// workloads run there (see baselineLabel).
+func lowerDefaultToBaseline(ctx context.Context, t *testing.T, cp *guest) {
+	t.Helper()
+	cp.sh(ctx, kubectlInGuest+" label namespace default "+baselineLabel)
+}
+
+// assertReferenceCluster checks the reference cluster's settings on the
+// running cluster: anonymous requests refused, Pod Security restricted
+// enforced, a Secret encrypted in etcd and audited without its value, and
+// kubelets serving certificates of the cluster CA, verified by the API server.
+func assertReferenceCluster(ctx context.Context, t *testing.T, cp *guest, cpIP string) {
+	t.Helper()
+	for _, path := range []string{"/version", "/api", "/apis"} {
+		code := cp.sh(ctx, "curl -s -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt https://"+cpIP+":6443"+path)
+		assert.Equal(t, "401", code, "an anonymous GET %s", path)
+	}
+
+	cp.sh(ctx, kubectlInGuest+" create namespace "+restrictedNamespace)
+	res, err := cp.run(ctx, kubectlInGuest+" -n "+restrictedNamespace+" run plain --image="+sandboxImage+" --restart=Never 2>&1")
+	require.NoError(t, err)
+	assert.NotEqual(t, 0, res.ExitCode, "a pod without a securityContext in a namespace without a label")
+	assert.Contains(t, res.Stdout, `violates PodSecurity "restricted:latest"`, "Pod Security admission refuses it")
+	t.Logf("restricted enforced: %s", strings.TrimSpace(res.Stdout))
+
+	value := "reference-cluster-" + randomHex(8)
+	cp.sh(ctx, kubectlInGuest+" -n default create secret generic "+referenceSecret+" --from-literal=value="+value)
+	etcd := "crictl exec $(crictl ps -q --name etcd) etcdctl --endpoints https://127.0.0.1:2379 " +
+		"--cacert /etc/kubernetes/pki/etcd/ca.crt --cert /etc/kubernetes/pki/etcd/server.crt --key /etc/kubernetes/pki/etcd/server.key " +
+		"get /registry/secrets/default/" + referenceSecret + " --print-value-only"
+	stored := cp.sh(ctx, etcd+" | tr -c '[:print:]' '.'")
+	assert.True(t, strings.HasPrefix(stored, "k8s:enc:secretbox:v1:key1:"), "the Secret is stored encrypted: %.40q", stored)
+	assert.NotContains(t, stored, value, "the Secret's value in etcd")
+
+	audit := cp.sh(ctx, "grep -F '\"name\":\""+referenceSecret+"\"' "+auditLogPath+" | grep -F '\"verb\":\"create\"' | head -n1")
+	assert.Contains(t, audit, `"level":"Metadata"`, "the creation is audited at Metadata level")
+	assert.Contains(t, audit, `"resource":"secrets"`, "the audit event names the Secret")
+	assert.NotContains(t, cp.sh(ctx, "cat "+auditLogPath), value, "the Secret's value in the audit log")
+
+	logs, err := cp.run(ctx, kubectlInGuest+" -n kube-system logs --tail=1 $("+kubectlInGuest+" -n kube-system get pods -l k8s-app=kube-dns -o name | head -n1)")
+	require.NoError(t, err)
+	assert.Equal(t, 0, logs.ExitCode, "kubectl logs through a kubelet the API server verifies: %s", logs.Stderr)
+	t.Logf("reference cluster: anonymous refused, restricted enforced, Secret %s stored as %.40q, audited, kubelet certificates verified", referenceSecret, stored)
+}
+
+// defaultDenyPolicy denies all traffic to and from every endpoint outside
+// kube-system: an ingress and an egress section without a peer select no
+// traffic, so Cilium drops everything a namespace does not allow with a
+// policy of its own.
+const (
+	defaultDenyPath   = "/run/vm-manager-e2e/default-deny.yaml"
+	defaultDenyPolicy = `apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  endpointSelector:
+    matchExpressions:
+    - key: k8s:io.kubernetes.pod.namespace
+      operator: NotIn
+      values:
+      - kube-system
+  ingress:
+  - {}
+  egress:
+  - {}
+`
+	defaultDenyWithin = time.Minute
+)
+
+// assertDefaultDeny applies defaultDenyPolicy and checks it: from the
+// giant-swarm pod's network namespace CoreDNS's ready endpoint answers
+// before and not after, while the node still reaches it (kube-system is not
+// selected).
+func assertDefaultDeny(ctx context.Context, t *testing.T, cp, worker *guest) {
+	t.Helper()
+	dns := cp.sh(ctx, kubectlInGuest+" -n kube-system get pods -l k8s-app=kube-dns -o jsonpath='{.items[0].status.podIP}'")
+	require.NotEmpty(t, dns, "a CoreDNS pod address")
+	pid := worker.sh(ctx, "crictl inspect -o go-template --template '{{.info.pid}}' $(crictl ps -q --label io.kubernetes.pod.name="+podGiantSwarm+")")
+	ready := fmt.Sprintf("curl -s -o /dev/null -w '%%{http_code}' --max-time 3 http://%s:%d/ready", dns, corednsReadyPort)
+	fromPod := func() string {
+		res, err := worker.run(ctx, "nsenter --net=/proc/"+pid+"/ns/net "+ready)
+		require.NoError(t, err)
+		return strings.TrimSpace(res.Stdout)
+	}
+	require.Equal(t, "200", fromPod(), "CoreDNS answers the pod before the policy")
+
+	cp.put(ctx, defaultDenyPath, []byte(defaultDenyPolicy))
+	cp.sh(ctx, kubectlInGuest+" apply -f "+defaultDenyPath)
+	assert.Eventually(t, func() bool { return fromPod() == "000" }, defaultDenyWithin, clusterPollEvery,
+		"Cilium drops the pod's traffic to CoreDNS under default-deny")
+	assert.Equal(t, "200", worker.sh(ctx, ready), "the node, outside every namespace the policy selects, still reaches CoreDNS")
+	t.Logf("default-deny: the %s pod no longer reaches CoreDNS %s; the node does", podGiantSwarm, dns)
+}

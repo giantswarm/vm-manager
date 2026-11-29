@@ -96,7 +96,11 @@ const (
 // of Cilium's cluster pool, SANs so the host can use the admin kubeconfig
 // through forward_port, the CRI socket of the sysext's containerd, the
 // providerID as a kubelet flag and the systemd cgroup driver containerd.toml
-// is configured for.
+// is configured for. The API server and kubelet settings beyond kubeadm's
+// defaults are the reference cluster's (docs/reference-cluster.md,
+// e2e/reference_cluster_test.go): no anonymous requests, an audit log,
+// Secrets encrypted in etcd, Pod Security admission, kubelet serving
+// certificates of the cluster CA that the API server verifies.
 const kubeadmInitConfig = `apiVersion: kubeadm.k8s.io/v1beta4
 kind: InitConfiguration
 nodeRegistration:
@@ -115,10 +119,44 @@ apiServer:
   certSANs:
   - 127.0.0.1
   - localhost
+  extraArgs:
+  - name: anonymous-auth
+    value: "false"
+  - name: audit-policy-file
+    value: ` + auditPolicyPath + `
+  - name: audit-log-path
+    value: ` + auditLogPath + `
+  - name: encryption-provider-config
+    value: ` + encryptionConfigPath + `
+  - name: admission-control-config-file
+    value: ` + admissionConfigPath + `
+  - name: kubelet-certificate-authority
+    value: /etc/kubernetes/pki/ca.crt
+  extraVolumes:
+  - name: audit-policy
+    hostPath: /etc/kubernetes/audit
+    mountPath: /etc/kubernetes/audit
+    readOnly: true
+    pathType: DirectoryOrCreate
+  - name: audit-log
+    hostPath: /var/log/kubernetes/audit
+    mountPath: /var/log/kubernetes/audit
+    pathType: DirectoryOrCreate
+  - name: encryption
+    hostPath: /etc/kubernetes/encryption
+    mountPath: /etc/kubernetes/encryption
+    readOnly: true
+    pathType: DirectoryOrCreate
+  - name: admission
+    hostPath: /etc/kubernetes/admission
+    mountPath: /etc/kubernetes/admission
+    readOnly: true
+    pathType: DirectoryOrCreate
 ---
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 cgroupDriver: systemd
+serverTLSBootstrap: true
 `
 
 // kubeadmJoinConfig is a worker's kubeadm config as a KubeadmConfig renders
@@ -209,7 +247,7 @@ func TestKubernetesCluster(t *testing.T) {
 	// Control plane: kubeadm init at boot, then the CNI from inside.
 	cpStarted := time.Now()
 	initConfig := fmt.Sprintf(kubeadmInitConfig, containerdSocket, providerIDPrefix+controlPlaneName, version, podCIDR)
-	cp := c.createNode(ctx, controlPlaneName, controlPlaneMiB, c.capiIgnition("init", initConfig))
+	cp := c.createNode(ctx, controlPlaneName, controlPlaneMiB, c.capiIgnition("init", initConfig, controlPlaneFiles(t)...))
 	cpg := c.bootstrapped(ctx, cp)
 	initSeconds := kubeadmSeconds(ctx, cpg)
 	applyCilium(ctx, t, cpg, cilium)
@@ -217,6 +255,7 @@ func TestKubernetesCluster(t *testing.T) {
 	cpReady := time.Since(cpStarted)
 	cp = waitFor(ctx, t, m, cp.ID, readyAfterBootstrap, "ready after kubeadm init", func(v vm.VM) bool { return v.State == vm.StateReady })
 	t.Logf("cp_ready_seconds=%.1f kubeadm_init_seconds=%.1f boot_to_ready_seconds=%.1f", cpReady.Seconds(), initSeconds, cp.ReadyAt.Sub(*cp.BootedAt).Seconds())
+	approveServingCSR(ctx, t, cpg, cpg, controlPlaneName, cp.IP)
 
 	// Worker: a join token from the control plane, kubeadm join at boot.
 	join := parseJoinCommand(t, cpg.sh(ctx, "kubeadm token create --print-join-command --ttl 30m"))
@@ -230,6 +269,7 @@ func TestKubernetesCluster(t *testing.T) {
 	workerJoin := time.Since(workerStarted)
 	w = waitFor(ctx, t, m, w.ID, readyAfterBootstrap, "ready after kubeadm join", func(v vm.VM) bool { return v.State == vm.StateReady })
 	t.Logf("worker_join_seconds=%.1f kubeadm_join_seconds=%.1f boot_to_ready_seconds=%.1f", workerJoin.Seconds(), joinSeconds, w.ReadyAt.Sub(*w.BootedAt).Seconds())
+	approveServingCSR(ctx, t, cpg, wg, workerName, w.IP)
 
 	// The host: the admin kubeconfig through forward_port.
 	var fwd api.ForwardResponse
@@ -242,10 +282,13 @@ func TestKubernetesCluster(t *testing.T) {
 	assertNodeHealthy(ctx, t, wg, workerName)
 	assertGuestNetworkSurface(ctx, t, wg)
 	assertPodNetwork(ctx, t, map[string]*guest{controlPlaneName: cpg, workerName: wg})
+	lowerDefaultToBaseline(ctx, t, cpg)
 	assertWorkloads(ctx, t, cpg, wg, loads)
 	assertIMDSRefusesPods(ctx, t, wg)
 	assertLayerOnlyExecutes(ctx, t, wg)
 	assertExecRoutes(ctx, t, cpg, wg, execRoutes)
+	assertReferenceCluster(ctx, t, cpg, cp.IP)
+	assertDefaultDeny(ctx, t, cpg, wg)
 	assertReport(ctx, t, m, cp.ID)
 
 	c.teardown()
@@ -401,7 +444,7 @@ func (c *cluster) teardown() {
 // vm-kubernetes.service, which pulls and merges the sysext that brings
 // kubeadm, containerd and kubelet (docs/design.md, boot flow step 7); CAPI
 // users add that line through additionalConfig.
-func (c *cluster) capiIgnition(command, kubeadmConfig string) string {
+func (c *cluster) capiIgnition(command, kubeadmConfig string, files ...map[string]any) string {
 	t := c.t
 	t.Helper()
 	script := "#!/bin/bash\nset -e\n" +
@@ -421,7 +464,7 @@ func (c *cluster) capiIgnition(command, kubeadmConfig string) string {
 		"storage": map[string]any{"files": append([]map[string]any{
 			ignitionFile(kubeadmConfigPath, 0o640, kubeadmConfig),
 			ignitionFile(kubeadmScriptPath, 0o700, script),
-		}, c.files...)},
+		}, append(c.files, files...)...)},
 		"systemd": map[string]any{
 			"units": []map[string]any{{"name": kubeadmUnit, "enabled": true, "contents": unit}},
 		},
