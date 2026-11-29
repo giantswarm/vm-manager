@@ -373,7 +373,7 @@ func TestCreateVMAttachesToConfiguredDefaultNetwork(t *testing.T) {
 		if tool.Name == api.ToolCreateVM {
 			networkArg, ok := tool.InputSchema.Properties["network"].(map[string]any)
 			require.True(t, ok)
-			assert.Equal(t, `Network to attach to, default "lan"`, networkArg["description"])
+			assert.Equal(t, `Network to attach to, default "lan", which every caller shares and which refuses user_data`, networkArg["description"])
 		}
 	}
 	assert.Contains(t, descriptions[api.ToolListNetworks], "a network named lan at startup")
@@ -387,4 +387,22 @@ func TestCreateVMAttachesToConfiguredDefaultNetwork(t *testing.T) {
 	session.call(api.ToolCreateVM, map[string]any{"name": "node-1", "wait_for": "none"}, &created)
 	assert.Equal(t, testNetwork, created.Network)
 	assert.Equal(t, "10.10.0.2", created.IP)
+
+	// User-data is refused on the shared network, named or implied, and
+	// accepted on a network of the caller's own.
+	assert.Contains(t, initRes.Instructions, "a VM with user_data needs a network of your own, since the lan network, shared by every caller's VMs, refuses user_data")
+	userData := `{"ignition":{"version":"3.4.0"}}`
+	for _, args := range []map[string]any{
+		{"name": "node-2", "wait_for": "none", "user_data": userData},
+		{"name": "node-2", "wait_for": "none", "user_data": userData, "network": testNetwork},
+	} {
+		assert.Regexp(t, `^invalid_request: invalid request: user_data is refused on the lan network, which every caller's VMs share: create_network a network of your own \(one per cluster\) and pass its name as network$`,
+			session.errText(api.ToolCreateVM, args))
+	}
+	var vms []vm.VM
+	session.call(api.ToolListVMs, nil, &vms)
+	assert.Len(t, vms, 1, "nothing was created for the refused calls")
+	session.call(api.ToolCreateNetwork, map[string]any{"name": "cluster-a", "cidr": "10.11.0.0/24"}, nil)
+	session.call(api.ToolCreateVM, map[string]any{"name": "node-2", "wait_for": "none", "user_data": userData, "network": "cluster-a"}, &created)
+	assert.Equal(t, "cluster-a", created.Network)
 }

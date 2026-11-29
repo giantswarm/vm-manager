@@ -82,7 +82,7 @@ Design decisions and their reasons are in [docs/design.md](docs/design.md), the 
 | The current boot's attestation verdicts | `GET /api/v1/vms/{id}/attestation` | `get_vm_attestation` | no |
 | Create a network (`name`, `cidr`, `dns_search_domain`); IMDS always on | `POST /api/v1/networks` | `create_network` | yes |
 | Delete a network; `conflict` while a VM is attached | `DELETE /api/v1/networks/{name}` | `delete_network` | yes, destructive |
-| Create a VM (`name`, `image`, `kubernetes_version`, `cni_version`, `cpus` 2, `memory_mib` 2048, `disk_gib` 20, `network` default, `user_data`, `ssh_authorized_keys`, `hostname`, `metadata`, `require_attestation` true, `layer_certificates`, `wait_for` ready) | `POST /api/v1/vms` | `create_vm` | yes |
+| Create a VM (`name`, `image`, `kubernetes_version`, `cni_version`, `cpus` 2, `memory_mib` 2048, `disk_gib` 20, `network` default, `user_data` (not on the default network), `ssh_authorized_keys`, `hostname`, `metadata`, `require_attestation` true, `layer_certificates`, `wait_for` ready) | `POST /api/v1/vms` | `create_vm` | yes |
 | Boot a stopped or failed VM from its disk | `POST /api/v1/vms/{id}/start` | `start_vm` | yes |
 | Power a VM down (ACPI, then SIGTERM/SIGKILL after `--stop-timeout`) | `POST /api/v1/vms/{id}/stop` | `stop_vm` | yes |
 | Stop, then start | `POST /api/v1/vms/{id}/reboot` | `reboot_vm` | yes |
@@ -432,7 +432,7 @@ Every flag has an environment fallback named in `vm-manager serve --help`; flags
 | `--state-dir` | `VM_MANAGER_STATE_DIR` | `$XDG_STATE_HOME/vm-manager`, else `~/.local/state/vm-manager`, else `/var/lib/vm-manager` | VM records, consoles, vTPM state, sockets; keep it short (unix socket paths) |
 | `--image-dir` | `VM_MANAGER_IMAGE_DIR` | `<state-dir>/images` | the image directory of [Images](#images) |
 | `--network-subnet` | `VM_MANAGER_NETWORK_SUBNET` | `192.168.127.0/24` | CIDR of the default network, created at startup when missing |
-| `--default-network` | `VM_MANAGER_DEFAULT_NETWORK` | `default` | its name; `create_vm` attaches to it unless told otherwise |
+| `--default-network` | `VM_MANAGER_DEFAULT_NETWORK` | `default` | its name; `create_vm` attaches to it unless told otherwise, and refuses `user_data` on it: every caller's VMs share it, so a bootstrapped node goes on a network of its cluster's own |
 | `--install-timeout` | `VM_MANAGER_INSTALL_TIMEOUT` | `5m` | installer boot ceiling, then `failed` |
 | `--boot-timeout` | `VM_MANAGER_BOOT_TIMEOUT` | `4m` | `READY=1` ceiling, then `running`; raise it when user-data runs `kubeadm init` with image pulls |
 | `--stop-timeout` | `VM_MANAGER_STOP_TIMEOUT` | `30s` | graceful power-down before SIGKILL, also on shutdown |

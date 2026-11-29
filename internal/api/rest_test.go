@@ -140,6 +140,9 @@ func TestVMLifecycleREST(t *testing.T) {
 	expectError(t, status, body, http.StatusBadRequest, "invalid_request")
 	status, body = do(t, ts, http.MethodPost, "/vms", api.CreateVMRequest{Name: "node-1", Network: "nope", WaitFor: "none"})
 	expectError(t, status, body, http.StatusBadRequest, "invalid_request")
+	status, body = do(t, ts, http.MethodPost, "/vms", api.CreateVMRequest{Name: "node-1", UserData: `{"ignition":{"version":"3.4.0"}}`, WaitFor: "none"})
+	e = expectError(t, status, body, http.StatusBadRequest, "invalid_request")
+	assert.Contains(t, e.Error.Message, "user_data is refused on the "+api.DefaultNetwork+" network", "user-data without a network of the caller's own")
 
 	status, body = do(t, ts, http.MethodPost, "/vms", api.CreateVMRequest{Name: "node-1", Network: testNetwork, WaitFor: "none", DiskGiB: 10})
 	require.Equal(t, http.StatusCreated, status, string(body))

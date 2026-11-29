@@ -427,9 +427,15 @@ CAPI's kubeadm bootstrap provider writes cloud-config (or Ignition) into a Secre
 an infrastructure provider to hand it to a VM that runs it and registers as a node. With
 vm-manager:
 
-1. cluster-manager (or an agent) sets KubeadmConfig `format: ignition` and calls
-   `create_vm` with `user_data` set to the bootstrap Secret's Ignition JSON, plus
-   `kubernetes_version`, network and sizing. The kubeadm unit must be ordered
+1. cluster-manager (or an agent) creates a network for the cluster (`create_network`),
+   sets KubeadmConfig `format: ignition` and calls `create_vm` with `user_data` set to the
+   bootstrap Secret's Ignition JSON, plus `kubernetes_version`, that network and sizing.
+   `create_vm` refuses `user_data` on the network the server creates at startup
+   (`--default-network`): every caller's VMs share that one L2 segment, so a node
+   bootstrapped there would sit next to other clusters, reachable on its address and its
+   ARP. A network per caller instead would need a caller identity the API does not keep
+   (every authenticated caller may use every network), and a CAPI provider has the cluster
+   to create the network for anyway. The default network stays for VMs without user-data. The kubeadm unit must be ordered
    `After=vm-kubernetes.service` (one line through `additionalConfig`): that unit pulls
    the sysext with kubeadm, containerd and kubelet, applies its modules and sysctls and
    waits for containerd, so kubeadm's preflight passes on the first boot.
