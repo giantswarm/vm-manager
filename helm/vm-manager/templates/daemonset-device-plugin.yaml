@@ -41,7 +41,6 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - device-plugin
-            - --host-root=/host
             - --count={{ .Values.devicePlugin.count }}
           env:
             {{- /* Names the plugin's socket, so two of a rollout do not share one. */}}
@@ -62,29 +61,15 @@ spec:
               type: RuntimeDefault
           resources:
             {{- toYaml .Values.devicePlugin.resources | nindent 12 }}
+          {{- /* The kubelet's device plugin directory, the one host path: its registration socket and the plugin's. The devices' health comes from sysfs (/sys/class/misc), which every container sees. */}}
           volumeMounts:
             - name: device-plugins
               mountPath: /var/lib/kubelet/device-plugins
-            - name: kvm
-              mountPath: /host/dev/kvm
-              readOnly: true
-            - name: vhost-vsock
-              mountPath: /host/dev/vhost-vsock
-              readOnly: true
       volumes:
         - name: device-plugins
           hostPath:
             path: /var/lib/kubelet/device-plugins
             type: Directory
-        {{- /* Seen, not opened: the health check stats them; a node without one does not start the plugin. */}}
-        - name: kvm
-          hostPath:
-            path: /dev/kvm
-            type: CharDevice
-        - name: vhost-vsock
-          hostPath:
-            path: /dev/vhost-vsock
-            type: CharDevice
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

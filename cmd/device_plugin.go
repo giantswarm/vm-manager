@@ -32,8 +32,6 @@ plugin directory and the device nodes mounted from the host.`,
 	}
 	f := cmd.Flags()
 	f.StringVar(&opts.Dir, "dir", envOr("VM_MANAGER_DEVICE_PLUGIN_DIR", pluginapi.DevicePluginPath), "The kubelet's device plugin directory: its registration socket and the plugin's (VM_MANAGER_DEVICE_PLUGIN_DIR)")
-	f.StringSliceVar(&opts.Devices, "device", deviceplugin.DefaultDevices, "Device nodes handed to each pod, at their host path")
-	f.StringVar(&opts.HostRoot, "host-root", envOr("VM_MANAGER_DEVICE_PLUGIN_HOST_ROOT", "/"), "Where the host's device nodes are seen, to check they exist (VM_MANAGER_DEVICE_PLUGIN_HOST_ROOT)")
 	f.IntVar(&opts.Count, "count", envInt("VM_MANAGER_DEVICE_PLUGIN_COUNT", deviceplugin.DefaultCount), "How many pods of the node may hold the devices at once (VM_MANAGER_DEVICE_PLUGIN_COUNT)")
 	f.StringVar(&opts.Instance, "instance", envOr("VM_MANAGER_DEVICE_PLUGIN_INSTANCE", ""), "Names this plugin's socket, so a new plugin registers next to the old one during a rollout; the hostname (the pod's name) when empty (VM_MANAGER_DEVICE_PLUGIN_INSTANCE)")
 	return cmd
