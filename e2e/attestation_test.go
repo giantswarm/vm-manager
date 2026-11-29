@@ -97,7 +97,6 @@ func TestAttestation(t *testing.T) {
 	requireHost(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 	imageDir := privateImageDir(t, image.Dir, filepath.Join(dir, "images"))
 	require.FileExists(t, filepath.Join(imageDir, policyFile), "run `make -C images verify`")
 	userData := ignitionConfig(t)
@@ -109,7 +108,6 @@ func TestAttestation(t *testing.T) {
 			"name":                name,
 			"hostname":            name,
 			"network":             attestNetwork,
-			"ssh_authorized_keys": []string{testKey},
 			"user_data":           userData,
 			"require_attestation": true,
 			"wait_for":            string(waitFor),

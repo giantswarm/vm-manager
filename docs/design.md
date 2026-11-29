@@ -492,7 +492,7 @@ proving integrity before secrets are released (`vm-agent attest`).
 Read-only: `get_info`, `get_host`, `list_images`, `get_image`, `list_networks`, `get_network`,
 `list_vms`, `get_vm`, `get_vm_console`, `get_vm_metrics`, `get_vm_attestation`.
 Writes: `create_network`, `delete_network`, `create_vm` (name, image, kubernetes_version, cni_version,
-cpus, memory_mib, disk_gib, network, user_data, ssh_authorized_keys, hostname, metadata,
+cpus, memory_mib, disk_gib, network, user_data, hostname, metadata,
 require_attestation, wait_for none|installed|attested|ready), `start_vm`, `stop_vm`,
 `reboot_vm`, `delete_vm`, `exec_vm`, `forward_port`. REST mirrors each under `/api/v1`.
 

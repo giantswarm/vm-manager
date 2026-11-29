@@ -45,7 +45,6 @@ func TestNetworkIMDSOverlappingCIDRs(t *testing.T) {
 	requireHost(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 	// Without the sysupdate tree the VMs run without Kubernetes: the test is
 	// about the IMDS, not the sysext pull.
 	imageDir := privateImageDir(t, image.Dir, filepath.Join(dir, "images"), images.SysupdateDirName)
@@ -71,7 +70,6 @@ func TestNetworkIMDSOverlappingCIDRs(t *testing.T) {
 			"name":                n.name,
 			"hostname":            n.name,
 			"network":             n.network,
-			"ssh_authorized_keys": []string{testKey},
 			"user_data":           ownerIgnition(t, n.owner),
 			"require_attestation": true,
 			"wait_for":            string(vm.WaitReady),

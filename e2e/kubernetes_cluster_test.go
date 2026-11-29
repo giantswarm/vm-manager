@@ -215,7 +215,6 @@ func TestKubernetesCluster(t *testing.T) {
 	requireTool(t, "mkfs.erofs")
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 	giantSwarmKey := giantSwarmLayerKey(t, image)
 	installationCert := layercerttest.New(t, "vm-manager e2e installation layers")
 	installationKey := newLayerKey(t, []byte(installationCert.KeyPEM), []byte(installationCert.PEM)).kms()
@@ -242,7 +241,7 @@ func TestKubernetesCluster(t *testing.T) {
 	loads := reg.buildWorkloads(ctx, t, mirrored[sandboxImage], giantSwarmKey, installationKey, untrustedKey)
 	execRoutes := reg.pushExecRoutes(ctx, t, giantSwarmKey)
 
-	c := &cluster{t: t, m: m, key: testKey, version: version, layerCertificates: []string{installationCert.PEM}, files: reg.files()}
+	c := &cluster{t: t, m: m, version: version, layerCertificates: []string{installationCert.PEM}, files: reg.files()}
 	t.Cleanup(c.teardown)
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": clusterNetwork, "cidr": clusterCIDR}, nil)
 	c.network = clusterNetwork
@@ -310,7 +309,6 @@ func TestKubernetesCluster(t *testing.T) {
 type cluster struct {
 	t                 *testing.T
 	m                 *mcpClient
-	key               string
 	version           string
 	layerCertificates []string
 	files             []map[string]any
@@ -324,13 +322,12 @@ type cluster struct {
 func (c *cluster) createNode(ctx context.Context, name string, memoryMiB int, userData string) vm.VM {
 	c.t.Helper()
 	args := map[string]any{
-		"name":                name,
-		"hostname":            name,
-		"network":             c.network,
-		"ssh_authorized_keys": []string{c.key},
-		"kubernetes_version":  c.version,
-		"user_data":           userData,
-		"layer_certificates":  c.layerCertificates,
+		"name":               name,
+		"hostname":           name,
+		"network":            c.network,
+		"kubernetes_version": c.version,
+		"user_data":          userData,
+		"layer_certificates": c.layerCertificates,
 		// TODO: require_attestation true once the initrd attestation agent
 		// (vm-agent attest --stage=initrd) ships in the image; until then
 		// the IMDS would never release the user-data (TestIgnition, gated).

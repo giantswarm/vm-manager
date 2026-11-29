@@ -41,7 +41,6 @@ func TestNetworkIMDSPortSecurity(t *testing.T) {
 	requireHost(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 	imageDir := privateImageDir(t, image.Dir, filepath.Join(dir, "images"), images.SysupdateDirName)
 	srv := startServer(ctx, t, dir, imageDir, flagLearnGolden)
 	m := newMCPClient(ctx, t, srv.URL)
@@ -51,11 +50,10 @@ func TestNetworkIMDSPortSecurity(t *testing.T) {
 	create := func(name string) vm.VM {
 		var v vm.VM
 		m.call(ctx, api.ToolCreateVM, map[string]any{
-			"name":                name,
-			"hostname":            name,
-			"network":             portSecurityNetwork,
-			"ssh_authorized_keys": []string{testKey},
-			"wait_for":            string(vm.WaitReady),
+			"name":     name,
+			"hostname": name,
+			"network":  portSecurityNetwork,
+			"wait_for": string(vm.WaitReady),
 		}, &v)
 		require.Equal(t, vm.StateReady, v.State, "create_vm %s: lastError %q\n%s", name, v.LastError, srv.logTail())
 		return v

@@ -31,7 +31,6 @@ func TestRestart(t *testing.T) {
 	requireUserManager(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 
 	srv := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
 	m := newMCPClient(ctx, t, srv.URL)
@@ -41,7 +40,6 @@ func TestRestart(t *testing.T) {
 	m.call(ctx, api.ToolCreateVM, map[string]any{
 		"name":                restartVMName,
 		"network":             restartNetwork,
-		"ssh_authorized_keys": []string{testKey},
 		"require_attestation": false,
 		"wait_for":            string(vm.WaitReady),
 	}, &v)
@@ -69,7 +67,6 @@ func TestRestart(t *testing.T) {
 	m.call(ctx, api.ToolCreateVM, map[string]any{
 		"name":                restartVMName + "-2",
 		"network":             restartNetwork,
-		"ssh_authorized_keys": []string{testKey},
 		"require_attestation": false,
 		"wait_for":            string(vm.WaitInstalled),
 	}, &booting)

@@ -536,11 +536,10 @@ func (s *Service) qemuSpec(rec *VM, phase qemu.Phase, img images.Image, netSocke
 	return spec
 }
 
-// authorizedKeys is the guest's root authorized_keys: vm-manager's key
-// first, the caller's after it.
+// authorizedKeys is the guest's root authorized_keys: vm-manager's per-VM
+// key, which exec_vm uses, and no other.
 func authorizedKeys(rec *VM) string {
-	keys := append([]string{rec.SSHPublicKey}, rec.SSHAuthorizedKeys...)
-	return strings.Join(keys, "\n") + "\n"
+	return rec.SSHPublicKey + "\n"
 }
 
 // supervise follows one process until it exits.

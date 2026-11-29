@@ -49,7 +49,6 @@ func TestKernelCommandLineAttestation(t *testing.T) {
 	requireHost(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 
 	// PCR 12 is never golden: learn mode accepts the firmware PCRs of a
 	// local build and still judges it.
@@ -62,7 +61,6 @@ func TestKernelCommandLineAttestation(t *testing.T) {
 		"name":                cmdlineVM,
 		"hostname":            cmdlineVM,
 		"network":             cmdlineNetwork,
-		"ssh_authorized_keys": []string{testKey},
 		"user_data":           ignitionConfig(t),
 		"require_attestation": true,
 		"wait_for":            string(vm.WaitReady),

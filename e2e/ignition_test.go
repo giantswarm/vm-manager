@@ -97,7 +97,6 @@ func TestIgnition(t *testing.T) {
 	requireHost(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 
 	srv := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
 	m := newMCPClient(ctx, t, srv.URL)
@@ -111,7 +110,6 @@ func TestIgnition(t *testing.T) {
 			"name":                ignitionVMName,
 			"hostname":            ignitionVMName,
 			"network":             ignitionNetwork,
-			"ssh_authorized_keys": []string{testKey},
 			"user_data":           userData,
 			"require_attestation": false,
 			"wait_for":            string(vm.WaitReady),

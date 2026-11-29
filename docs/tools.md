@@ -123,13 +123,6 @@ It allocates a disk on the storage provider, a vTPM, a network lease and a vsock
       "description": "Release user-data only after a verified initrd quote, default true; false releases it as soon as the installed boot starts",
       "type": "boolean"
     },
-    "ssh_authorized_keys": {
-      "description": "Public keys appended to root's authorized keys, after vm-manager's own per-VM key",
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
-    },
     "user_data": {
       "description": "CAPI bootstrap data as Ignition JSON, served at /user-data after attestation, deleted once the first boot is past Ignition; omit for the bare OS",
       "type": "string"
