@@ -36,10 +36,6 @@ spec:
       serviceAccountName: {{ include "vm-manager.serviceAccountName" . }}
       {{- /* vm-manager calls no Kubernetes API. */}}
       automountServiceAccountToken: false
-      {{- with .Values.podSecurityContext }}
-      securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
       {{- /* Guests power down on SIGTERM (--stop-timeout each); give the pod room for them. */}}
       terminationGracePeriodSeconds: 90
       {{- if .Values.guestImage.enabled }}
@@ -96,8 +92,41 @@ spec:
       {{- end }}
       containers:
         - name: {{ .Chart.Name }}
+          {{- /*
+          Unprivileged, and fixed: no value adds a capability or a profile.
+          /dev/kvm and /dev/vhost-vsock come from the device plugin; nothing is
+          mounted from the node. Root with seven capabilities and nothing else:
+          vm-manager starts the QEMU and swtpm of each VM as a user of their
+          own (SETUID, SETGID, SETPCAP to empty their capability sets), hands
+          them their files (CHOWN, FOWNER), reads and removes what those users
+          own (DAC_OVERRIDE) and stops their processes (KILL). Unconfined,
+          because the runtime's default seccomp profile refuses AF_VSOCK, which
+          the guests' READY=1 and ssh need: vm-manager always installs that
+          default set plus AF_VSOCK on itself, and on every process it starts,
+          before it serves, and refuses to start when that filter is not in
+          force or vsock is refused. A read-only root: it writes its state and
+          /tmp only. No bridges, no tap devices, no CAP_NET_ADMIN: the networks
+          are userspace.
+          */}}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            privileged: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              add:
+                - CHOWN
+                - DAC_OVERRIDE
+                - FOWNER
+                - KILL
+                - SETGID
+                - SETUID
+                - SETPCAP
+              drop:
+                - ALL
+            seccompProfile:
+              type: Unconfined
           image: "{{ .Values.image.registry }}/{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
