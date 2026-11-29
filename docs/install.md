@@ -350,8 +350,11 @@ What the chart renders, and why:
   repository (`tuf-repo-cdn.sigstore.dev`, HTTPS, like the registry). An unsigned
   artifact, or one signed by anybody else or for another release, fails the init container
   with that reason: the artifact decides the UEFI db certificate, the IPE policy, the
-  sysexts and the golden values attestation compares against. `guestImage.allowUnsigned`
-  accepts a lab's own builds. A released artifact's `policy.json` carries the golden PCR
+  sysexts and the golden values attestation compares against. No value accepts an unsigned
+  artifact. A released vm-manager trusts its release's signature alone; one built from source
+  also trusts the build keys it was built with (`vm-manager image trust` lists them), which
+  is how a lab boots its own builds, signed at push (`vm-manager image push --sign-key`). A
+  released artifact's `policy.json` carries the golden PCR
   values its release pipeline recorded for the same release's container image, so the
   pod verifies its VMs' attestation quotes from the first boot. A directory that already
   holds that digest (`.guest-image.json`) is left alone, so golden values `vm-manager
@@ -384,7 +387,8 @@ What the chart renders, and why:
 Pod restarts and the golden values: the chart's default guest image is the artifact of
 its own release and brings values recorded for the container image's firmware. A guest
 image from elsewhere (a local build pushed to a lab registry, `guestImage.repository`,
-unsigned and therefore with `guestImage.allowUnsigned: true`) whose `policy.json` was recorded against another firmware needs `vm-manager image golden`
+signed with a build key the pod's vm-manager, built from source, trusts) whose `policy.json`
+was recorded against another firmware needs `vm-manager image golden`
 once against a VM the pod booted in learn mode (`vm.learnGolden: true` for that one boot),
 run from a machine that has the image directory — the recipe of [First VM](#first-vm)
 with the pod's API behind a port-forward or the platform's muster — or

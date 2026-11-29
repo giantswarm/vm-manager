@@ -117,10 +117,6 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "allowUnsigned": {
-                    "type": "boolean",
-                    "description": "Accept a guest image without a valid signature of a vm-manager release. The artifact decides what every VM trusts (the UEFI db certificate, the IPE policy, the sysexts) and what attestation accepts (the golden PCR values), so the init container refuses one the release did not sign: cosign keyless by the CircleCI project of giantswarm/vm-manager, on the tag it pulls. On for a lab's own builds only."
-                },
                 "digest": {
                     "type": "string",
                     "description": "Manifest digest (`sha256:…`) to pull instead of the tag: exact content, and a changed digest rolls the pod (a lab pushing local builds). Empty, with the tag empty too, a released chart pulls the digest its release signed and recorded in the chart (guest-image.digest), else the tag."

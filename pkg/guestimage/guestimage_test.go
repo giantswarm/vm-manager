@@ -2,6 +2,7 @@ package guestimage
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -102,10 +103,22 @@ func testRegistry(t *testing.T) (host, ca string) {
 	return strings.TrimPrefix(srv.URL, "https://"), ca
 }
 
+// signedOptions are the options of a test that pushes and pulls its own
+// builds: a build key signs the push and the pull trusts it, as a local
+// build in a lab — every pull verifies.
+func signedOptions(t *testing.T, ca string) Options {
+	t.Helper()
+	keyPEM, _, err := GenerateSigningKey()
+	require.NoError(t, err)
+	key, err := ParseSigningKey(keyPEM)
+	require.NoError(t, err)
+	return Options{RegistryCAs: []string{ca}, SigningKey: key, trust: &Trust{Release: ReleaseIdentity, Keys: []*ecdsa.PublicKey{&key.PublicKey}}}
+}
+
 func TestPushPull(t *testing.T) {
 	ctx := context.Background()
 	host, ca := testRegistry(t)
-	opts := Options{RegistryCAs: []string{ca}}
+	opts := signedOptions(t, ca)
 	ref := host + "/giantswarm/vm-manager-guest-image:0.1.0"
 
 	src := buildDir(t, "0.1.0")
@@ -183,9 +196,10 @@ func TestPushRelativeDir(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(parent, "images"), 0o750))
 	require.NoError(t, os.Rename(src, filepath.Join(parent, rel)))
 	t.Chdir(parent)
-	desc, err := Push(ctx, rel, host+"/giantswarm/vm-manager-guest-image:rel", Options{RegistryCAs: []string{ca}})
+	opts := signedOptions(t, ca)
+	desc, err := Push(ctx, rel, host+"/giantswarm/vm-manager-guest-image:rel", opts)
 	require.NoError(t, err)
-	res, err := Pull(ctx, host+"/giantswarm/vm-manager-guest-image:rel", filepath.Join("pulled", "images"), Options{RegistryCAs: []string{ca}})
+	res, err := Pull(ctx, host+"/giantswarm/vm-manager-guest-image:rel", filepath.Join("pulled", "images"), opts)
 	require.NoError(t, err)
 	assert.Equal(t, desc.Digest, res.Descriptor.Digest)
 	assert.FileExists(t, filepath.Join(parent, "pulled", "images", "giantswarm-vm-base_0.1.0.efi"))
@@ -202,7 +216,7 @@ func TestPushNeedsATag(t *testing.T) {
 func TestPullRefusesOtherArtifacts(t *testing.T) {
 	ctx := context.Background()
 	host, ca := testRegistry(t)
-	opts := Options{RegistryCAs: []string{ca}}
+	opts := signedOptions(t, ca)
 	dst := t.TempDir()
 	keep := filepath.Join(dst, "keep.txt")
 	require.NoError(t, os.WriteFile(keep, []byte("mine"), 0o600))
@@ -215,6 +229,9 @@ func TestPullRefusesOtherArtifacts(t *testing.T) {
 		repo, err := registry.Repository(ref, registry.Options{CAFiles: []string{ca}})
 		require.NoError(t, err)
 		_, err = oras.Copy(ctx, store, "x", repo, repo.Reference.Reference, oras.DefaultCopyOptions)
+		require.NoError(t, err)
+		// Signed with the trusted key: the refusal is the content's.
+		_, err = signArtifact(ctx, repo, manifest, opts.SigningKey)
 		require.NoError(t, err)
 	}
 

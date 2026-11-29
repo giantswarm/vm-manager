@@ -87,6 +87,9 @@ jobs:
             echo "export VERSION=${version}" >> "$BASH_ENV"
             install -D -m 0755 /tmp/workspace/vm-manager-linux-amd64 bin/vm-manager
             bin/vm-manager version
+            # A release trusts its own signature alone: no build key may be
+            # compiled into the binary it ships (pkg/guestimage, devSigningKeys).
+            bin/vm-manager image trust -o json | tee /dev/stderr | grep -q '"keys":\[\]'
       - run:
           name: Build the guest image (mkosi in a privileged archlinux container)
           command: hack/guest-image-build.sh

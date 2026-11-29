@@ -3,6 +3,8 @@ package guestimage
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,7 +76,7 @@ func releaseDescriptor(t *testing.T, repo *remote.Repository) ocispec.Descriptor
 func TestVerifyReleaseSignature(t *testing.T) {
 	ctx := context.Background()
 	repo, _ := pushRelease(t, releaseTag)
-	v := &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}
+	v := &Trust{Release: ReleaseIdentity, TrustedMaterial: releaseTrust(t)}
 
 	sig, err := verifySignature(ctx, repo, releaseDescriptor(t, repo), releaseTag, v)
 	require.NoError(t, err, "the release's own signature verifies against the release identity")
@@ -92,7 +94,7 @@ func TestVerifyRefusesAnotherRelease(t *testing.T) {
 	// refused like an unsigned one.
 	repo, _ := pushRelease(t, "0.29.2")
 	_, err := verifySignature(context.Background(), repo, releaseDescriptor(t, repo), "0.29.2",
-		&Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)})
+		&Trust{Release: ReleaseIdentity, TrustedMaterial: releaseTrust(t)})
 	require.ErrorIs(t, err, ErrUnverified)
 	assert.ErrorContains(t, err, "signed for refs/tags/v0.29.3, but the reference names tag 0.29.2")
 }
@@ -117,7 +119,7 @@ func TestVerifyRefusesAnotherIdentity(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := verifySignature(ctx, repo, releaseDescriptor(t, repo), releaseTag, &Verification{Identity: &id, TrustedMaterial: trust})
+			_, err := verifySignature(ctx, repo, releaseDescriptor(t, repo), releaseTag, &Trust{Release: id, TrustedMaterial: trust})
 			require.ErrorIs(t, err, ErrUnverified)
 		})
 	}
@@ -131,13 +133,90 @@ func TestPullRefusesUnsigned(t *testing.T) {
 	require.NoError(t, err)
 
 	dst := filepath.Join(t.TempDir(), "images")
-	_, err = Pull(ctx, ref, dst, Options{RegistryCAs: []string{ca}, Verification: &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
+	_, err = Pull(ctx, ref, dst, Options{RegistryCAs: []string{ca}, trust: &Trust{Release: ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
 	require.ErrorIs(t, err, ErrUnverified)
 	assert.ErrorContains(t, err, "carries no signature")
 	assert.NoDirExists(t, dst, "nothing is written before the signature verified")
 
-	_, err = Pull(ctx, ref, dst, Options{RegistryCAs: []string{ca}, Verification: &Verification{}})
-	require.NoError(t, err, "a verification without an identity accepts it (--allow-unsigned)")
+	// The binary's own trust, as the CLI pulls: no build keys compiled into
+	// the test binary, and an unsigned artifact is still refused.
+	_, err = Pull(ctx, ref, dst, Options{RegistryCAs: []string{ca}})
+	require.ErrorIs(t, err, ErrUnverified)
+	assert.NoDirExists(t, dst)
+}
+
+// TestPullBuildKey: a local build signed at push with a build key is pulled
+// by a vm-manager that trusts the key, and refused by one that trusts no key
+// (a release) or another key, before anything is written.
+func TestPullBuildKey(t *testing.T) {
+	ctx := context.Background()
+	host, ca := testRegistry(t)
+	ref := host + "/vm-manager-guest-image:dev"
+	keyPEM, pubPEM, err := GenerateSigningKey()
+	require.NoError(t, err)
+	key, err := ParseSigningKey(keyPEM)
+	require.NoError(t, err)
+	pub, err := ParsePublicKey(pubPEM)
+	require.NoError(t, err)
+	_, otherPEM, err := GenerateSigningKey()
+	require.NoError(t, err)
+	other, err := ParsePublicKey(otherPEM)
+	require.NoError(t, err)
+
+	_, err = Push(ctx, buildDir(t, "0.1.0"), ref, Options{RegistryCAs: []string{ca}, SigningKey: key})
+	require.NoError(t, err)
+	fp, err := Fingerprint(pub)
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		keys []*ecdsa.PublicKey
+		want string
+	}{
+		"a release trusts no build key": {want: "this vm-manager trusts none"},
+		"another build key":             {keys: []*ecdsa.PublicKey{other}, want: "which this vm-manager does not trust"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := filepath.Join(t.TempDir(), "images")
+			_, err := Pull(ctx, ref, dst, Options{RegistryCAs: []string{ca}, trust: &Trust{Release: ReleaseIdentity, Keys: tc.keys}})
+			require.ErrorIs(t, err, ErrUnverified)
+			assert.ErrorContains(t, err, tc.want)
+			assert.NoDirExists(t, dst, "nothing is written before the signature verified")
+		})
+	}
+
+	dst := filepath.Join(t.TempDir(), "images")
+	res, err := Pull(ctx, ref, dst, Options{RegistryCAs: []string{ca}, trust: &Trust{Release: ReleaseIdentity, Keys: []*ecdsa.PublicKey{other, pub}}})
+	require.NoError(t, err, "the build key %s is trusted", fp)
+	assert.True(t, res.Fetched)
+	assert.FileExists(t, filepath.Join(dst, PolicyFile))
+
+	// A pushed tag moved to an unsigned build is refused again: the
+	// signature is the manifest's, not the tag's.
+	_, err = Push(ctx, buildDir(t, "0.2.0"), ref, Options{RegistryCAs: []string{ca}})
+	require.NoError(t, err)
+	_, err = Pull(ctx, ref, filepath.Join(t.TempDir(), "images"), Options{RegistryCAs: []string{ca}, trust: &Trust{Release: ReleaseIdentity, Keys: []*ecdsa.PublicKey{pub}}})
+	require.ErrorIs(t, err, ErrUnverified)
+}
+
+// TestBuildTrust: a binary built without build keys (every CI build) trusts
+// the release identity alone; the compiled list parses into the keys.
+func TestBuildTrust(t *testing.T) {
+	trust, err := BuildTrust()
+	require.NoError(t, err)
+	assert.Equal(t, ReleaseIdentity.Issuer, trust.Release.Issuer)
+	assert.Empty(t, trust.Keys, "no build key without -ldflags -X")
+
+	_, pubPEM, err := GenerateSigningKey()
+	require.NoError(t, err)
+	saved := devSigningKeys
+	t.Cleanup(func() { devSigningKeys = saved })
+	devSigningKeys = base64.StdEncoding.EncodeToString(pubPEM)
+	trust, err = BuildTrust()
+	require.NoError(t, err)
+	require.Len(t, trust.Keys, 1)
+	devSigningKeys = "not base64!"
+	_, err = BuildTrust()
+	require.Error(t, err)
 }
 
 // TestPullVerifiesBeforeWriting: a pull of the signed release passes the
@@ -146,7 +225,7 @@ func TestPullRefusesUnsigned(t *testing.T) {
 func TestPullVerifiesBeforeWriting(t *testing.T) {
 	repo, ca := pushRelease(t, releaseTag)
 	ref := repo.Reference.String()
-	_, err := Pull(context.Background(), ref, filepath.Join(t.TempDir(), "images"), Options{RegistryCAs: []string{ca}, Verification: &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
+	_, err := Pull(context.Background(), ref, filepath.Join(t.TempDir(), "images"), Options{RegistryCAs: []string{ca}, trust: &Trust{Release: ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrUnverified, "the signature verified: %v", err)
 }

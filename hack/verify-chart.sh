@@ -93,11 +93,14 @@ initc | grep -q -- '--registry-ca' && fail "a registry CA renders without guestI
 initc --set guestImage.registryCA.configMap=lab-ca | grep -qx ' *- --registry-ca=/etc/vm-manager/registry-ca/ca.crt' || fail "guestImage.registryCA renders no --registry-ca"
 deployment --set guestImage.registryCA.configMap=lab-ca --set guestImage.registryCA.key=ca.pem | grep -A6 'name: registry-ca$' | grep -q 'key: ca.pem' || fail "guestImage.registryCA does not mount the ConfigMap's key"
 initc | grep -qx ' *- --image-dir=/var/lib/vm-manager/images' || fail "the init container pulls into another directory than the server reads"
-# The pull verifies the release's signature unless a lab opts out.
-if initc | grep -q -- '--allow-unsigned'; then
-  fail "the init container accepts unsigned guest images by default"
+# The pull always verifies the artifact's signature: no flag renders, and the
+# chart refuses the old opt-out.
+if deployment | grep -q -- '--allow-unsigned'; then
+  fail "the init container accepts unsigned guest images"
 fi
-initc --set guestImage.allowUnsigned=true | grep -qx ' *- --allow-unsigned' || fail "guestImage.allowUnsigned renders no --allow-unsigned"
+if render --set guestImage.allowUnsigned=true >/dev/null 2>&1; then
+  fail "the chart still takes guestImage.allowUnsigned: no value accepts an unsigned guest image"
+fi
 # A released chart pulls the digest its release signed (guest-image.digest,
 # written by the release pipeline before it packages the chart); a set tag or
 # digest wins over it.
