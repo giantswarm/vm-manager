@@ -53,6 +53,9 @@ type GuestMetrics struct {
 	Series         int `json:"series"`
 	SeriesExported int `json:"series_exported"`
 	SeriesDropped  int `json:"series_dropped"`
+	// ReportsRejected counts the uploads the IMDS refused since the VM's
+	// series were last forgotten, by reason (too_large, invalid).
+	ReportsRejected map[string]int `json:"reports_rejected,omitempty"`
 	// Sample is the first SampleSize entries of the report.
 	Sample []Entry `json:"sample"`
 }
@@ -112,6 +115,7 @@ func (r *Registry) VM(id string) (VMMetrics, bool) {
 		for _, n := range rep.dropped {
 			m.Guest.SeriesDropped += n
 		}
+		m.Guest.ReportsRejected = r.guest.rejectedOf(id)
 	}
 	return m, true
 }

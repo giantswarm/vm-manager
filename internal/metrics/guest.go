@@ -176,6 +176,20 @@ func (g *guestCollector) store(vmID string, raw json.RawMessage) error {
 	return nil
 }
 
+// rejectedOf copies the VM's refused uploads by reason, nil when none.
+func (g *guestCollector) rejectedOf(vmID string) map[string]int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.rejected[vmID]) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(g.rejected[vmID]))
+	for k, v := range g.rejected[vmID] {
+		out[k] = v
+	}
+	return out
+}
+
 // reject counts an upload the IMDS refused.
 func (g *guestCollector) reject(vmID, reason string) {
 	g.mu.Lock()

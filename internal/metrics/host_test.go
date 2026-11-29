@@ -216,4 +216,10 @@ func TestVMSummary(t *testing.T) {
 	assert.Equal(t, 0, m.Guest.SeriesDropped)
 	require.Len(t, m.Guest.Sample, SampleSize)
 	assert.Equal(t, Entry{Name: "io.systemd.Manager.ActiveTimestamp", Object: "initrd.target", Fields: map[string]any{"event": "enter"}, Value: float64(1789199899473434)}, m.Guest.Sample[0])
+	assert.Nil(t, m.Guest.ReportsRejected, "nothing refused yet")
+
+	r.RejectReport(context.Background(), "vm1", "too_large")
+	r.RejectReport(context.Background(), "vm1", "too_large")
+	m, _ = r.VM("vm1")
+	assert.Equal(t, map[string]int{"too_large": 2}, m.Guest.ReportsRejected, "the summary names the refused uploads")
 }
