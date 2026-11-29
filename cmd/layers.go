@@ -13,12 +13,12 @@ import (
 )
 
 type layersOptions struct {
-	plainHTTP bool
-	tempDir   string
+	registryCAs []string
+	tempDir     string
 }
 
 func (o *layersOptions) addFlags(f *pflag.FlagSet) {
-	f.BoolVar(&o.plainHTTP, "plain-http", envBool("VM_MANAGER_REGISTRY_PLAIN_HTTP", false), "Reach the registry over HTTP instead of HTTPS (a lab registry) (VM_MANAGER_REGISTRY_PLAIN_HTTP)")
+	addRegistryCAFlag(f, &o.registryCAs)
 	f.StringVar(&o.tempDir, "temp-dir", "", "Directory for a layer's uncompressed tar, index and tree while it is worked on; default: $TMPDIR")
 }
 
@@ -72,7 +72,7 @@ mkfs.erofs (erofs-utils with --tar=i and --mkfs-time) must be on PATH or given w
 			if cert == nil {
 				return fmt.Errorf("--cert %s holds no certificate of --key %s", certPath, keyPath)
 			}
-			repo, err := registry.Repository(args[0], o.plainHTTP)
+			repo, err := registry.Repository(args[0], registry.Options{CAFiles: o.registryCAs})
 			if err != nil {
 				return err
 			}
@@ -131,7 +131,7 @@ rotation the nodes trust both.`,
 				}
 				certs = append(certs, c...)
 			}
-			repo, err := registry.Repository(args[0], o.plainHTTP)
+			repo, err := registry.Repository(args[0], registry.Options{CAFiles: o.registryCAs})
 			if err != nil {
 				return err
 			}

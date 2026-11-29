@@ -3,6 +3,7 @@ package guestimage
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"log"
 	"net/http/httptest"
@@ -17,7 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 	oras "oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content/memory"
-	"oras.land/oras-go/v2/registry/remote"
+
+	"github.com/giantswarm/vm-manager/internal/registry"
 )
 
 // buildDir lays out what `make -C images` leaves behind, the published files
@@ -88,17 +90,22 @@ func readFile(t *testing.T, path string) string {
 	return string(raw)
 }
 
-func testRegistry(t *testing.T) string {
+// testRegistry serves an in-memory registry over TLS for the test and
+// returns its host and a PEM file of its certificate, which the clients
+// trust as a registry CA: there is no plain HTTP, in tests either.
+func testRegistry(t *testing.T) (host, ca string) {
 	t.Helper()
-	srv := httptest.NewServer(ggcr.New(ggcr.Logger(log.New(io.Discard, "", 0))))
+	srv := httptest.NewTLSServer(ggcr.New(ggcr.Logger(log.New(io.Discard, "", 0))))
 	t.Cleanup(srv.Close)
-	return strings.TrimPrefix(srv.URL, "http://")
+	ca = filepath.Join(t.TempDir(), "registry-ca.pem")
+	require.NoError(t, os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
+	return strings.TrimPrefix(srv.URL, "https://"), ca
 }
 
 func TestPushPull(t *testing.T) {
 	ctx := context.Background()
-	host := testRegistry(t)
-	opts := Options{PlainHTTP: true}
+	host, ca := testRegistry(t)
+	opts := Options{RegistryCAs: []string{ca}}
 	ref := host + "/giantswarm/vm-manager-guest-image:0.1.0"
 
 	src := buildDir(t, "0.1.0")
@@ -169,23 +176,24 @@ func TestPushPull(t *testing.T) {
 // from a checkout) resolves against the working directory once, not twice.
 func TestPushRelativeDir(t *testing.T) {
 	ctx := context.Background()
-	host := testRegistry(t)
+	host, ca := testRegistry(t)
 	parent := t.TempDir()
 	src := buildDir(t, "0.1.0")
 	rel := filepath.Join("images", "build")
 	require.NoError(t, os.MkdirAll(filepath.Join(parent, "images"), 0o750))
 	require.NoError(t, os.Rename(src, filepath.Join(parent, rel)))
 	t.Chdir(parent)
-	desc, err := Push(ctx, rel, host+"/giantswarm/vm-manager-guest-image:rel", Options{PlainHTTP: true})
+	desc, err := Push(ctx, rel, host+"/giantswarm/vm-manager-guest-image:rel", Options{RegistryCAs: []string{ca}})
 	require.NoError(t, err)
-	res, err := Pull(ctx, host+"/giantswarm/vm-manager-guest-image:rel", filepath.Join("pulled", "images"), Options{PlainHTTP: true})
+	res, err := Pull(ctx, host+"/giantswarm/vm-manager-guest-image:rel", filepath.Join("pulled", "images"), Options{RegistryCAs: []string{ca}})
 	require.NoError(t, err)
 	assert.Equal(t, desc.Digest, res.Descriptor.Digest)
 	assert.FileExists(t, filepath.Join(parent, "pulled", "images", "giantswarm-vm-base_0.1.0.efi"))
 }
 
 func TestPushNeedsATag(t *testing.T) {
-	_, err := Push(context.Background(), buildDir(t, "0.1.0"), testRegistry(t)+"/giantswarm/vm-manager-guest-image", Options{PlainHTTP: true})
+	host, ca := testRegistry(t)
+	_, err := Push(context.Background(), buildDir(t, "0.1.0"), host+"/giantswarm/vm-manager-guest-image", Options{RegistryCAs: []string{ca}})
 	assert.ErrorContains(t, err, "tag")
 }
 
@@ -193,8 +201,8 @@ func TestPushNeedsATag(t *testing.T) {
 // file outside the directory, is refused before the directory is touched.
 func TestPullRefusesOtherArtifacts(t *testing.T) {
 	ctx := context.Background()
-	host := testRegistry(t)
-	opts := Options{PlainHTTP: true}
+	host, ca := testRegistry(t)
+	opts := Options{RegistryCAs: []string{ca}}
 	dst := t.TempDir()
 	keep := filepath.Join(dst, "keep.txt")
 	require.NoError(t, os.WriteFile(keep, []byte("mine"), 0o600))
@@ -204,9 +212,8 @@ func TestPullRefusesOtherArtifacts(t *testing.T) {
 		manifest, err := oras.PackManifest(ctx, store, oras.PackManifestVersion1_1, artifactType, oras.PackManifestOptions{Layers: layers})
 		require.NoError(t, err)
 		require.NoError(t, store.Tag(ctx, manifest, "x"))
-		repo, err := remote.NewRepository(ref)
+		repo, err := registry.Repository(ref, registry.Options{CAFiles: []string{ca}})
 		require.NoError(t, err)
-		repo.PlainHTTP = true
 		_, err = oras.Copy(ctx, store, "x", repo, repo.Reference.Reference, oras.DefaultCopyOptions)
 		require.NoError(t, err)
 	}

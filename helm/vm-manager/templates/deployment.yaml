@@ -58,8 +58,8 @@ spec:
             - pull
             - {{ include "vm-manager.guestImageRef" . }}
             - --image-dir={{ include "vm-manager.imageDir" . }}
-            {{- if .Values.guestImage.plainHTTP }}
-            - --plain-http
+            {{- if .Values.guestImage.registryCA.configMap }}
+            - --registry-ca=/etc/vm-manager/registry-ca/ca.crt
             {{- end }}
             {{- if .Values.guestImage.allowUnsigned }}
             - --allow-unsigned
@@ -91,6 +91,11 @@ spec:
             {{- if .Values.guestImage.pullSecret }}
             - name: registry-config
               mountPath: /etc/vm-manager/registry
+              readOnly: true
+            {{- end }}
+            {{- if .Values.guestImage.registryCA.configMap }}
+            - name: registry-ca
+              mountPath: /etc/vm-manager/registry-ca
               readOnly: true
             {{- end }}
       {{- end }}
@@ -253,6 +258,14 @@ spec:
             items:
               - key: .dockerconfigjson
                 path: config.json
+        {{- end }}
+        {{- if and .Values.guestImage.enabled .Values.guestImage.registryCA.configMap }}
+        - name: registry-ca
+          configMap:
+            name: {{ .Values.guestImage.registryCA.configMap }}
+            items:
+              - key: {{ .Values.guestImage.registryCA.key }}
+                path: ca.crt
         {{- end }}
         {{- if $idpCA }}
         - name: idp-ca

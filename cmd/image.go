@@ -56,16 +56,22 @@ func (o *imageDirOptions) dir() string {
 
 type imageArtifactOptions struct {
 	imageDirOptions
-	plainHTTP bool
+	registryCAs []string
 }
 
 func (o *imageArtifactOptions) addFlags(f *pflag.FlagSet) {
 	o.imageDirOptions.addFlags(f)
-	f.BoolVar(&o.plainHTTP, "plain-http", envBool("VM_MANAGER_REGISTRY_PLAIN_HTTP", false), "Reach the registry over HTTP instead of HTTPS (a lab registry) (VM_MANAGER_REGISTRY_PLAIN_HTTP)")
+	addRegistryCAFlag(f, &o.registryCAs)
 }
 
 func (o *imageArtifactOptions) options() guestimage.Options {
-	return guestimage.Options{PlainHTTP: o.plainHTTP, Logger: slog.Default()}
+	return guestimage.Options{RegistryCAs: o.registryCAs, Logger: slog.Default()}
+}
+
+// addRegistryCAFlag adds --registry-ca: the registry is always reached over
+// HTTPS with its certificate verified, against the system roots plus these.
+func addRegistryCAFlag(f *pflag.FlagSet, cas *[]string) {
+	f.StringSliceVar(cas, "registry-ca", envList("VM_MANAGER_REGISTRY_CA"), "PEM file of a CA certificate the registry's TLS certificate may chain to besides the system roots, for a registry under a private CA (a lab's, a mirror's); repeatable. The registry is always reached over HTTPS (VM_MANAGER_REGISTRY_CA, comma-separated)")
 }
 
 func newImageCmd() *cobra.Command {

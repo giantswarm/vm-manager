@@ -73,7 +73,8 @@ DER-encoded before it is embedded.
     vm-manager layers sign <registry>/<repository>:<tag> --key layers.key --cert layers.crt
     vm-manager layers verify <registry>/<repository>:<tag> --cert layers.crt [--cert next.crt]
 
-Both take `@<digest>` instead of a tag, `--plain-http` for a lab registry and `--temp-dir`
+Both take `@<digest>` instead of a tag, `--registry-ca` for a registry under a private CA
+(always over HTTPS with its certificate verified; there is no plain HTTP) and `--temp-dir`
 for the work files (a layer's tar, index, device and tree; the default is `$TMPDIR`).
 Registry credentials come from the Docker config (`$DOCKER_CONFIG/config.json` or
 `~/.docker/config.json`), as for `vm-manager image pull`. `sign` needs `mkfs.erofs` from an

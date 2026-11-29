@@ -78,3 +78,18 @@ func splitList(s string) []string {
 	}
 	return out
 }
+
+// envList splits a comma-separated variable; unset or empty is no entries.
+func envList(key string) []string {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return nil
+	}
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}

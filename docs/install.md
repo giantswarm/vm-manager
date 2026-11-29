@@ -332,8 +332,9 @@ What the chart renders, and why:
 - The **guest image** is a published artifact: an init container runs `vm-manager image
   pull` before the server starts and fetches `guestImage.registry/repository:tag` (the
   chart's appVersion by default, the digest its release signed when the chart carries one
-  in `guest-image.digest`; `guestImage.digest` pins a manifest, `guestImage.plainHTTP`
-  reaches a lab registry over HTTP, `guestImage.pullSecret` names a `dockerconfigjson`
+  in `guest-image.digest`; `guestImage.digest` pins a manifest, `guestImage.registryCA`
+  names a ConfigMap with the CA of a registry under a private CA, a lab's or a mirror's
+  (always HTTPS with the certificate verified; there is no plain HTTP), `guestImage.pullSecret` names a `dockerconfigjson`
   Secret for a private mirror) into `/var/lib/vm-manager/images` — the image directory is
   part of the state volume. Before it writes anything the pull requires the release's
   signature on that digest: cosign keyless, a Fulcio certificate issued to the CircleCI

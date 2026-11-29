@@ -201,7 +201,7 @@ func TestKubernetesCluster(t *testing.T) {
 	loads := reg.buildWorkloads(ctx, t, mirrored[sandboxImage], giantSwarmKey, installationKey, untrustedKey)
 	execRoutes := reg.pushExecRoutes(ctx, t, giantSwarmKey)
 
-	c := &cluster{t: t, m: m, key: testKey, version: version, layerCertificates: []string{installationCert.PEM}, files: []map[string]any{reg.hostsTOML()}}
+	c := &cluster{t: t, m: m, key: testKey, version: version, layerCertificates: []string{installationCert.PEM}, files: reg.files()}
 	t.Cleanup(c.teardown)
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": clusterNetwork, "cidr": clusterCIDR}, nil)
 	c.network = clusterNetwork
