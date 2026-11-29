@@ -125,10 +125,13 @@ cache, `make images verify` (everything, warm) ~30 s.
   `ImportCredential=vm.* firstboot.* ssh.* system.*`) runs `/usr/lib/vm-manager/sysinstall`:
   reads the target from `$CREDENTIALS_DIRECTORY/vm.install-target`, finds the booted
   UKI on the installer image's ESP (`EFI/Linux/giantswarm-vm-base_<v>.efi`; the ESP is
-  mounted read-only by the script itself, see "Deviations"), forwards every
-  `firstboot.*`, `ssh.authorized_keys.root`, `system.machine_id` credential with
-  `--load-credential=` and executes
-  `systemd-sysinstall $TARGET --erase=yes --confirm=no --welcome=no --chrome=no --variables=yes --reboot=yes --kernel=<uki>`.
+  mounted read-only by the script itself, see "Deviations") and executes
+  `systemd-sysinstall $TARGET --erase=yes --confirm=no --welcome=no --chrome=no --variables=yes --reboot=no --kernel=<uki> --copy-locale=no --copy-keymap=no --copy-timezone=no`.
+  It forwards no credential: systemd-sysinstall would seal it onto the target ESP, where
+  systemd-boot loads it into every boot's initrd, and root on a node could seal and add
+  credentials of its own the same way. vm-manager passes the installed system's
+  credentials over SMBIOS on every boot instead, and the image carries its locale, keymap
+  and timezone.
   The stock interactive `systemd-sysinstall.service` is masked.
 - `/usr/lib/sysupdate.d/{50-verity,55-verity-sig,60-root,70-uki}.transfer`: A/B OS
   updates from `http://169.254.169.254/giantswarm/v1/sysupdate/base/` (sysupdate.d(5)
@@ -308,8 +311,8 @@ Two units of the same name, `vm-agent-attest.service`, one per stage:
 
 | Where | Ordering | Runs |
 |---|---|---|
-| initrd (`mkosi.initrd.conf/mkosi.extra`) | `initrd.target.wants/`; `After=basic.target network-online.target systemd-imds-early-network.service systemd-imds-import.service tpm2.target systemd-tpm2-setup-early.service systemd-pcrphase-initrd.service`, `Before=ignition-fetch.service ignition-complete.target`; `ignition-fetch.service.d/10-vm-agent-attest.conf` adds `Wants=`+`After=vm-agent-attest.service` to the fetch stage | `vm-agent attest --stage=initrd --timeout=90s`: nonce, quote of PCRs 0-7 and 11, posted with the firmware and userspace event logs. Every installed boot, not only the first: vm-manager gates user-data again on every boot |
-| root (`mkosi.images/base/mkosi.extra`, preset-enabled) | `WantedBy=multi-user.target`, `Before=multi-user.target`; `After=network-online.target systemd-imds-import.service systemd-tpm2-setup.service vm-kubernetes.service systemd-pcrphase.service` | `vm-agent attest --stage=ready --timeout=90s`: PCRs 0-7, 11, 13 and 15 once the sysext is merged and measured and PCR 11 carries the full phase path; `READY=1` follows it |
+| initrd (`mkosi.initrd.conf/mkosi.extra`) | `initrd.target.wants/`; `After=basic.target network-online.target systemd-imds-early-network.service systemd-imds-import.service tpm2.target systemd-tpm2-setup-early.service systemd-pcrphase-initrd.service`, `Before=ignition-fetch.service ignition-complete.target`; `ignition-fetch.service.d/10-vm-agent-attest.conf` adds `Wants=`+`After=vm-agent-attest.service` to the fetch stage | `vm-agent attest --stage=initrd --timeout=90s`: nonce, quote of PCRs 0-7, 11, 12 and 13, posted with the firmware and userspace event logs. Every installed boot, not only the first: vm-manager gates user-data again on every boot |
+| root (`mkosi.images/base/mkosi.extra`, preset-enabled) | `WantedBy=multi-user.target`, `Before=multi-user.target`; `After=network-online.target systemd-imds-import.service systemd-tpm2-setup.service vm-kubernetes.service systemd-pcrphase.service` | `vm-agent attest --stage=ready --timeout=90s`: PCRs 0-7, 11, 12, 13 and 15 once the sysext is merged and measured and PCR 11 carries the full phase path; `READY=1` follows it |
 
 Why the ordering matters: `systemd-pcrphase-initrd.service` extends PCR 11 with
 `enter-initrd` when it starts and with `leave-initrd` when it stops, which happens at the
@@ -340,9 +343,9 @@ Golden values: `policy.json` from `make verify` has `pcr11` and `sysexts` only; 
 release pipeline adds the golden values of the release's container image before it
 publishes the artifact (`hack/guest-image-golden.sh`). The
 firmware PCRs a golden value can pin across VMs are 0 (firmware code), 2 and 3 (option
-ROMs), 4 (boot loader and UKI), 6 (os-separator only) and 7 (Secure Boot policy, which
-includes db and with it the image certificate vm-manager enrolls, see [IPE](#ipe): the
-values belong to an image's signing key as much as to the firmware). PCR 1
+ROMs), 4 (boot loader and UKI), 6 (os-separator only) and 7 (Secure Boot policy: Secure
+Boot on, and PK, KEK and db, which are the image certificate vm-manager enrolls, see
+[IPE](#ipe): the values belong to an image's signing key as much as to the firmware). PCR 1
 and 5 are quoted and recorded but not compared: EDK2 measures the SMBIOS tables into
 PCR 1, and the type 11 strings vm-manager passes are per-VM credentials (hostname,
 machine ID, SSH key, notify socket), as is the `Boot####` entry with the ESP's partition
@@ -352,8 +355,8 @@ pipeline records them: `vm-manager image golden giantswarm-vm-base --image-dir <
 a reference VM on the firmware the server boots and writes the golden values and
 `golden_firmware`, the firmware build they belong to; vm-manager has no mode that accepts
 a PCR without one. A boot on other firmware is then refused (`e2e/attestation_test.go`
-proves this with `OVMF_CODE.secboot.4m.fd`: `golden mismatch` on PCR 0 and 7, the VM
-killed before user-data is released).
+proves this with a distribution's OVMF build: `golden mismatch` on PCR 0, the VM killed
+before user-data is released).
 
 ## Persistent state
 
@@ -837,8 +840,10 @@ How it holds together:
 
 | Piece | Where | Does |
 |---|---|---|
-| Trust in the image's key | vm-manager | `create_vm` keeps a copy of the image's certificate (`<id>_<v>.crt`, which is `keys/verity.crt`) in the VM's directory, and every start of the VM's QEMU writes it into the db of the VM's UEFI variable store and removes PK, KEK, dbx, dbt and dbr (`internal/uefivars`, `qemu.Spec.UEFIDB`; Secure Boot stays off). The guest kernel loads db onto its `.platform` keyring, which Arch's kernel trusts for dm-verity root hash signatures and for IPE policies (`CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG_PLATFORM_KEYRING`, `CONFIG_IPE_POLICY_SIG_PLATFORM_KEYRING`). A VM keeps the certificate of the image it was created from |
-| The trust anchor out of the guest's reach | vm-manager | The firmware stays in setup mode, which authenticates no write to db, so the store is rewritten before every QEMU start, and the installed boot runs with `-no-reboot`: the guest's reboot ends QEMU (`SHUTDOWN` reason `guest-reset`) and vm-manager starts the next boot as a new process, instead of a reset that would boot from the store as the guest left it. Whatever a boot writes into db, PK, KEK or dbx is gone at the next one |
+| Trust in the image's key | vm-manager | `create_vm` keeps a copy of the image's certificate (`<id>_<v>.crt`, which is `keys/verity.crt`) in the VM's directory, and every start of the VM's QEMU writes it into the VM's UEFI variable store as PK, KEK and db and removes dbx, dbt, dbr, `SecureBootEnable` and `CustomMode` (`internal/uefivars`, `qemu.Spec.UEFIDB` and `SecureBoot`): the firmware starts in user mode with Secure Boot on. The guest kernel loads db onto its `.platform` keyring, which Arch's kernel trusts for dm-verity root hash signatures and for IPE policies (`CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG_PLATFORM_KEYRING`, `CONFIG_IPE_POLICY_SIG_PLATFORM_KEYRING`). A VM keeps the certificate of the image it was created from |
+| Secure Boot | image, vm-manager | The UKI, the kernel in it and systemd-boot are signed with the image key (`SecureBoot=` in `mkosi.conf`), and `policy.json` says so (`"secure_boot": true`, written by `scripts/verify` after `sbverify`). vm-manager boots such an image on the Secure Boot build of OVMF (`OVMF_CODE_4M.secboot.fd`), with System Management Mode because its QEMU firmware descriptor says the build needs it: OVMF runs only what db signs, and systemd-stub ignores a command line a loader entry passes (the UKI has its own). An image without `secure_boot`, or a firmware that does not enforce Secure Boot, boots in setup mode with db alone |
+| The trust anchor out of the guest's reach | vm-manager | Only SMM code writes the variable store (the pflash is secure), and PK, KEK and db change only with a signature of the image key, which the build discards; the store is rewritten before every QEMU start anyway, and the installed boot runs with `-no-reboot`: the guest's reboot ends QEMU (`SHUTDOWN` reason `guest-reset`) and vm-manager starts the next boot as a new process, instead of a reset that would boot from the store as the guest left it |
+| The ESP out of the boot | image, verifier | The ESP is writable for root, so nothing on it may change a boot unnoticed. The installed ESP carries the signed boot loader, the signed UKI and its Type #1 entry, and no credential or extension: the installer forwards none and `systemd-sysupdate-notify-pcrlock.socket` is off. The verifier rejects any command line in PCR 12 that vm-manager did not pass (systemd-boot measures an entry's `options` even where the stub ignores them), any credential or configuration extension archive in PCR 12, and at the initrd stage anything in PCR 13 beyond the os-separator (an extension image) |
 | IPE started | UKI command line | `lsm=` is the kernel's `CONFIG_LSM` (`landlock,lockdown,yama,integrity,bpf`) plus `ipe`: Arch builds IPE in but does not start it |
 | The root verified by the kernel | UKI command line, initrd | `systemd.verity_root_options=root-hash-signature=auto`: systemd-veritysetup opens the root with the signature from the verity signature partition, which udev's `dissect_image` builtin puts on the root partition. Stock udev dissects only the disk systemd-boot reported; `85-vm-manager-dissect-image.rules` in the initrd dissects every other GPT disk too, the installer disk of a `-kernel` boot included. `dmsetup table root` shows `root_hash_sig_key_desc` |
 | The sysext verified by the kernel | systemd-sysext | Hands the signature to the kernel first and falls back to `/usr/lib/verity.d` in userspace only when the kernel refuses; with the certificate on `.platform` it does not refuse |
@@ -886,12 +891,6 @@ What the policy means for workloads and what it does not cover:
   - Go, Rust, C and C++ binaries and CPython run.
 
   The routes to executable memory that IPE's checks do not see are closed below.
-- **The kernel command line of a later boot.** With Secure Boot off, systemd-stub takes a
-  command line a boot loader entry on the ESP passes over the UKI's own; root can write the
-  ESP. Such a boot runs the same UKI (PCR 4 and 11 do not change) without `lsm=…ipe`; the
-  command line lands in PCR 12, which attestation does not verify. Secure Boot (the stub
-  then ignores such a command line) or a verified PCR 12 closes it: items 26 and 24 of
-  [docs/plan.md](../docs/plan.md).
 
 Local work: `make -C images smoke-boot` enrolls the certificate into the NVRAM template it
 hands systemd-vmspawn (`vm-manager image enroll <vars> --cert <crt>`, what vm-manager does before every QEMU start)
@@ -1062,7 +1061,11 @@ signed artifacts and never holds private keys. `make keys` is idempotent.
    (`fsck.erofs --extract`) with a `svnGiantSwarm` modalias: `IMDS_VENDOR=giantswarm`.
 5. `systemctl --root is-enabled`: `vm-sysinstall.service` enabled, stock
    `systemd-sysinstall.service` masked, `systemd-sysupdate.timer` off, the rest enabled;
-   `/etc/systemd/import-pubring.pgp` matches the dev key.
+   `/etc/systemd/import-pubring.pgp` matches the dev key. Secure Boot: `sbverify` against
+   `build/<id>_<v>.crt` passes for the UKI and the root's
+   `systemd-bootx64.efi.signed` (what bootctl installs), `systemd-sysupdate-notify-pcrlock.socket`
+   is off and the installer forwards no credential and copies no setting; `policy.json`
+   then carries `"secure_boot": true`.
 6. Initrd listing: networkd, imdsd, `systemd-imds` and generator, the imds units, the
    repart drop-in, and the giantswarm record in the initrd's `hwdb.bin` (without
    `IMDS_KEY_USERDATA`); `usr/bin/ignition` with the four stage units, their
@@ -1228,10 +1231,9 @@ on AF_VSOCK port 22.
   installer side, and bootctl persists the entry token it derived (IMAGE_ID, the image
   has no machine ID) to the same path inside the target root, which under the default
   `/etc/kernel` fails with EROFS; the target ESP is the only writable place there.
-  Without `layout=uki` kernel-install assumes Type #1 entries and installs the UKI and
-  its sealed credentials into `<esp>/giantswarm-vm-base/` with a `loader/entries/*.conf`
-  instead of `EFI/Linux/<uki>.efi` plus `<uki>.efi.extra.d/*.cred`, where sysupdate and
-  systemd-stub expect them. Consequence: `<esp>/kernel-install/entry-token` exists on
+  Without `layout=uki` kernel-install assumes Type #1 entries and installs the UKI into
+  `<esp>/giantswarm-vm-base/` with a `loader/entries/*.conf` instead of
+  `EFI/Linux/<uki>.efi`, where sysupdate expects it. Consequence: `<esp>/kernel-install/entry-token` exists on
   installed disks. To be dropped once bootctl tolerates a read-only root for a token
   derived from os-release.
 - `systemd-firstboot.service.d/vm-manager.conf` applies the static hostname to the

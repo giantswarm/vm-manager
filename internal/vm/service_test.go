@@ -71,6 +71,8 @@ type harness struct {
 	attestor imds.Attestor
 	// detach is the Options.DetachOnClose of the next start.
 	detach bool
+	// firmware, when set, is the Options.Firmware of the next start.
+	firmware *qemu.Firmware
 	// logs, when set, receives the service log of the next start.
 	logs *logBuffer
 }
@@ -199,6 +201,7 @@ func (h *harness) start() {
 		Vsock:            h.vsock,
 		Attestor:         h.attestor,
 		DetachOnClose:    h.detach,
+		Firmware:         h.firmware,
 		OVMFCode:         filepath.Join(h.imageDir, "OVMF_CODE.fd"),
 		OVMFVarsTemplate: filepath.Join(h.imageDir, "OVMF_VARS.fd"),
 		Region:           "host1",
@@ -1372,6 +1375,44 @@ func TestCreateKeepsTheImageCertificate(t *testing.T) {
 	_, err = h.svc.Create(h.ctx, h.spec("node2"))
 	require.ErrorContains(t, err, "certificate")
 	assert.Len(t, h.svc.List(), 1, "node2 left nothing behind")
+}
+
+// TestSecureBootFollowsTheImageAndTheFirmware: a VM of an image whose policy
+// says it signs its boot loader starts with Secure Boot (its certificate as
+// PK, KEK and db) on a firmware that enforces it, in setup mode on one that
+// does not; SMM follows the firmware alone.
+func TestSecureBootFollowsTheImageAndTheFirmware(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "image"}, NotBefore: time.Unix(0, 0), NotAfter: time.Unix(1<<31, 0)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	digest := strings.Repeat("a", 64)
+	h := newHarnessWith(t, func(dir string, img *images.Image) {
+		img.Certificate = filepath.Join(dir, "giantswarm-vm-base_0.1.0.crt")
+		require.NoError(t, os.WriteFile(img.Certificate, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+		img.Policy = json.RawMessage(`{"pcr11":{"enter-initrd":"` + digest + `","enter-initrd:leave-initrd:sysinit:ready":"` + digest + `"},"secure_boot":true}`)
+	})
+	h.firmware = &qemu.Firmware{SecureBoot: true, RequiresSMM: true}
+	h.restart()
+
+	v := h.create("signed")
+	assert.True(t, v.SecureBoot, "the image signs its boot loader")
+	installer := h.waitInstances(1).Spec()
+	assert.True(t, installer.SecureBoot, "installer boot")
+	assert.True(t, installer.SMM)
+	boot := h.install(v.ID).Spec()
+	assert.True(t, boot.SecureBoot, "installed boot")
+	assert.True(t, boot.SMM)
+
+	// The same VM on a firmware that does not enforce Secure Boot.
+	h.firmware = &qemu.Firmware{}
+	h.restart()
+	_, err = h.svc.Start(h.ctx, v.ID)
+	require.NoError(t, err)
+	next := h.rt.At(h.rt.Count() - 1).Spec()
+	assert.False(t, next.SecureBoot, "setup mode")
+	assert.False(t, next.SMM)
 }
 
 // TestGuestRebootStartsANewBoot: QEMU of the installed boot ends on the

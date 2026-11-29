@@ -333,3 +333,63 @@ func TestParseCertificates(t *testing.T) {
 	_, err = ParseCertificates(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("junk")}))
 	assert.Error(t, err)
 }
+
+// TestEnrollSecureBoot: PK, KEK and db are the given certificates, and what
+// would keep OVMF in setup mode, Secure Boot off or db extended (a
+// SecureBootEnable of 0, CustomMode, dbx) is gone; a second run changes
+// nothing, and an EnrollDB afterwards returns the store to setup mode.
+func TestEnrollSecureBoot(t *testing.T) {
+	vars := filepath.Join(t.TempDir(), "vars.fd")
+	data := emptyStore(t)
+	platform, exchange, img, guest := testCert(t, "platform"), testCert(t, "exchange"), testCert(t, "image"), testCert(t, "guest")
+	s, err := Parse(data)
+	require.NoError(t, err)
+	require.NoError(t, s.Set("db", ImageSecurityDatabase, AttrDB, SignatureList(img, guest)))
+	require.NoError(t, s.Set("dbx", ImageSecurityDatabase, AttrDB, SignatureList(img)))
+	require.NoError(t, s.Set("SecureBootEnable", secureBootControl[0].guid, 0x3, []byte{0}))
+	require.NoError(t, s.Set("CustomMode", secureBootControl[1].guid, 0x3, []byte{1}))
+	require.NoError(t, s.Set("BootOrder", GlobalVariable, 0x7, []byte{1, 0}))
+	require.NoError(t, os.WriteFile(vars, s.Bytes(), 0o600))
+
+	keys := SecureBootKeys{PK: platform, KEK: exchange, DB: []*x509.Certificate{img}}
+	changes, err := EnrollSecureBoot(vars, keys)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"dbx removed", "SecureBootEnable removed", "CustomMode removed", "PK written", "KEK written", "db replaced"}, changes)
+	got, err := os.ReadFile(vars) // #nosec G304 -- the test's temp file
+	require.NoError(t, err)
+	s, err = Parse(got)
+	require.NoError(t, err)
+	for name, want := range map[variableID][]byte{pk: SignatureList(platform), kek: SignatureList(exchange), db: SignatureList(img)} {
+		v, ok := s.Get(name.name, name.guid)
+		require.True(t, ok, name.name)
+		assert.Equal(t, want, v.Data, name.name)
+		assert.Equal(t, uint32(AttrDB), v.Attributes, name.name)
+	}
+	names := []string{}
+	for _, v := range s.Variables() {
+		names = append(names, v.Name)
+	}
+	assert.ElementsMatch(t, []string{"BootOrder", "PK", "KEK", "db"}, names, "other variables stay")
+
+	changes, err = EnrollSecureBoot(vars, keys)
+	require.NoError(t, err)
+	assert.Empty(t, changes, "already enrolled")
+
+	// A guest that replaced KEK with its own key is undone.
+	s, err = Parse(got)
+	require.NoError(t, err)
+	require.NoError(t, s.Set("KEK", GlobalVariable, AttrDB, SignatureList(guest)))
+	require.NoError(t, os.WriteFile(vars, s.Bytes(), 0o600)) // #nosec G703 -- the test's temp file
+	changes, err = EnrollSecureBoot(vars, keys)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"KEK replaced"}, changes)
+
+	changes, err = EnrollDB(vars, img)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"PK removed", "KEK removed"}, changes, "back to setup mode, db already in place")
+
+	for _, bad := range []SecureBootKeys{{KEK: exchange, DB: keys.DB}, {PK: platform, DB: keys.DB}, {PK: platform, KEK: exchange}} {
+		_, err := EnrollSecureBoot(vars, bad)
+		assert.Error(t, err)
+	}
+}

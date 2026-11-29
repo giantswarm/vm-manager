@@ -196,6 +196,11 @@ type VM struct {
 	// Booted is set once an installed boot reached READY=1; only the first
 	// installed boot gets ignition.firstboot.
 	Booted bool `json:"booted"`
+	// SecureBoot is set when the VM's image signs its boot loader and UKI
+	// with its certificate (attest.Policy.SecureBoot): on a firmware that
+	// enforces Secure Boot, every start enrolls the certificate as PK, KEK
+	// and db (qemu.Spec.SecureBoot). Kept with the VM like the certificate.
+	SecureBoot bool `json:"secureBoot,omitempty"`
 	// UserDataConsumedAt is when the boot the user-data was released to was
 	// past Ignition, told by its verified ready-stage quote or its READY=1,
 	// whichever came first. The user-data was dropped from memory and from the state

@@ -4,16 +4,20 @@
 // signing certificate into the VM's UEFI signature database (db), so that the
 // guest kernel loads it onto its platform keyring and verifies the image's
 // dm-verity root hash signatures and its IPE policy against it
-// (images/README.md, IPE). Secure Boot stays off: no PK or KEK is written, the
-// firmware remains in setup mode and boots what it booted before.
+// (images/README.md, IPE). For an image that signs its boot loader and UKI,
+// EnrollSecureBoot also enrolls the certificate as PK and KEK: OVMF's Secure
+// Boot build then starts in user mode and runs only what db signs. EnrollDB
+// writes db alone: the firmware stays in setup mode and boots what it booted
+// before.
 //
 // Setup mode authenticates no write to the Secure Boot variables, so root in
 // the guest can change db at runtime, and a reset of the same QEMU process
-// would boot with it. EnrollDB is therefore not a one-time enrollment but the
-// state vm-manager writes before every start of a VM's QEMU (Spec.UEFIDB in
-// internal/runtime/qemu), and a guest's reboot is a new QEMU process: db is
-// the image's certificate and PK, KEK, dbx, dbt and dbr are absent, whatever
-// the previous boot wrote.
+// would boot with it; in user mode a change needs a signature of the PK's or
+// KEK's key, which for vm-manager's images is the image key the build
+// discards. Either way the enrollment is not a one-time step but the state
+// vm-manager writes before every start of a VM's QEMU (Spec.UEFIDB and
+// SecureBoot in internal/runtime/qemu), and a guest's reboot is a new QEMU
+// process: whatever the previous boot wrote is gone.
 //
 // The store is the authenticated-variable format of
 // MdeModulePkg/Include/Guid/VariableFormat.h: an EFI_FIRMWARE_VOLUME_HEADER
@@ -357,59 +361,122 @@ func SignatureList(certs ...*x509.Certificate) []byte {
 	return buf.Bytes()
 }
 
-// removed are the Secure Boot variables EnrollDB keeps out of a store: with
-// a PK the firmware leaves setup mode (and boots only what its db signed),
-// KEK authorizes db updates, dbx, dbt and dbr revoke or add trust (the guest
-// kernel loads dbx onto its blacklist keyring).
-var removed = []struct {
+// variableID names a variable of a store.
+type variableID struct {
 	name string
 	guid GUID
-}{
-	{"PK", GlobalVariable}, {"KEK", GlobalVariable},
-	{"dbx", ImageSecurityDatabase}, {"dbt", ImageSecurityDatabase}, {"dbr", ImageSecurityDatabase},
 }
 
+var (
+	pk  = variableID{"PK", GlobalVariable}
+	kek = variableID{"KEK", GlobalVariable}
+	db  = variableID{"db", ImageSecurityDatabase}
+	// revocations are dbx, dbt and dbr: they revoke or add trust (the guest
+	// kernel loads dbx onto its blacklist keyring), and no enrollment keeps
+	// what a guest wrote there.
+	revocations = []variableID{{"dbx", ImageSecurityDatabase}, {"dbt", ImageSecurityDatabase}, {"dbr", ImageSecurityDatabase}}
+	// secureBootControl are OVMF's switches of a store with a PK:
+	// SecureBootEnable (gEfiSecureBootEnableDisableGuid) of 0 keeps Secure
+	// Boot off in user mode, and AuthVariableLib turns a missing one into
+	// enabled; CustomMode (gEfiCustomModeEnableGuid) of 1 lets the Secure
+	// Boot variables be written without authentication.
+	secureBootControl = []variableID{
+		{"SecureBootEnable", MustParseGUID("f0a30bc7-af08-4556-99c4-001009c93a44")},
+		{"CustomMode", MustParseGUID("c076ec0c-7028-4399-a072-71ee5c448b9f")},
+	}
+)
+
 // EnrollDB makes the variable store file at path hold the certificates as
-// db, with AttrDB, and none of PK, KEK, dbx, dbt and dbr. It returns what it
-// changed ("db written", "db replaced", "PK removed", ...), nothing for a
-// store that already was in that state, which it leaves untouched;
+// db, with AttrDB, and none of PK, KEK, dbx, dbt and dbr: without a PK the
+// firmware stays in setup mode and boots what it booted before. It returns
+// what it changed ("db written", "db replaced", "PK removed", ...), nothing
+// for a store that already was in that state, which it leaves untouched;
 // otherwise the file is replaced (a temporary file renamed over it).
 func EnrollDB(path string, certs ...*x509.Certificate) ([]string, error) {
 	if len(certs) == 0 {
 		return nil, errors.New("enroll db: no certificate")
 	}
-	data, err := os.ReadFile(path) // #nosec G304 -- the VM's own variable store.
+	changes, err := enroll(path, map[variableID][]byte{db: SignatureList(certs...)}, append([]variableID{pk, kek}, revocations...))
 	if err != nil {
 		return nil, fmt.Errorf("enroll db: %w", err)
 	}
+	return changes, nil
+}
+
+// SecureBootKeys are the certificates EnrollSecureBoot writes: the platform
+// key, the key exchange key and the signature database.
+type SecureBootKeys struct {
+	PK  *x509.Certificate
+	KEK *x509.Certificate
+	DB  []*x509.Certificate
+}
+
+// EnrollSecureBoot makes the variable store file at path hold keys.PK as
+// PK, keys.KEK as KEK and keys.DB as db, each with AttrDB, and none of dbx,
+// dbt, dbr, SecureBootEnable and CustomMode: OVMF's Secure Boot build then
+// starts in user mode with Secure Boot on and runs only images db signs. A
+// guest cannot change the three without a signature of PK's or KEK's key,
+// and vm-manager writes them again before every start. Changes are reported
+// and the file written as by EnrollDB.
+func EnrollSecureBoot(path string, keys SecureBootKeys) ([]string, error) {
+	if keys.PK == nil || keys.KEK == nil || len(keys.DB) == 0 {
+		return nil, errors.New("enroll secure boot: PK, KEK and at least one db certificate are required")
+	}
+	set := map[variableID][]byte{pk: SignatureList(keys.PK), kek: SignatureList(keys.KEK), db: SignatureList(keys.DB...)}
+	changes, err := enroll(path, set, append(append([]variableID(nil), revocations...), secureBootControl...))
+	if err != nil {
+		return nil, fmt.Errorf("enroll secure boot: %w", err)
+	}
+	return changes, nil
+}
+
+// enroll writes every variable of set with AttrDB, in PK, KEK, db order,
+// and removes the variables of remove, leaving the file untouched when the
+// store already was in that state. Exactly one plain record with the wanted
+// content and attributes counts as in place: with two live records, or one
+// in deleted transition, which one the firmware reads is not this parser's
+// to decide, so the variable is written again.
+func enroll(path string, set map[variableID][]byte, remove []variableID) ([]string, error) {
+	data, err := os.ReadFile(path) // #nosec G304 -- the VM's own variable store.
+	if err != nil {
+		return nil, err
+	}
 	s, err := Parse(data)
 	if err != nil {
-		return nil, fmt.Errorf("enroll db: %s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	var changes []string
-	for _, r := range removed {
+	for _, r := range remove {
 		if s.Delete(r.name, r.guid) {
 			changes = append(changes, r.name+" removed")
 		}
 	}
-	// Exactly one plain record with the image's content counts as in place:
-	// with two live records, or one in deleted transition, which one the
-	// firmware reads is not this parser's to decide, so db is rewritten.
-	want := SignatureList(certs...)
-	switch dbs := s.records("db", ImageSecurityDatabase); {
-	case len(dbs) == 0:
-		changes = append(changes, "db written")
-	case len(dbs) > 1 || dbs[0].state != varAdded || dbs[0].Attributes != AttrDB || !bytes.Equal(dbs[0].Data, want):
-		changes = append(changes, "db replaced")
+	var write []variableID
+	for _, id := range []variableID{pk, kek, db} {
+		want, ok := set[id]
+		if !ok {
+			continue
+		}
+		switch recs := s.records(id.name, id.guid); {
+		case len(recs) == 0:
+			changes = append(changes, id.name+" written")
+		case len(recs) > 1 || recs[0].state != varAdded || recs[0].Attributes != AttrDB || !bytes.Equal(recs[0].Data, want):
+			changes = append(changes, id.name+" replaced")
+		default:
+			continue
+		}
+		write = append(write, id)
 	}
 	if len(changes) == 0 {
 		return nil, nil
 	}
-	if err := s.Set("db", ImageSecurityDatabase, AttrDB, want); err != nil {
-		return nil, fmt.Errorf("enroll db: %s: %w", path, err)
+	for _, id := range write {
+		if err := s.Set(id.name, id.guid, AttrDB, set[id]); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
 	}
 	if err := writeFile(path, s.Bytes()); err != nil {
-		return nil, fmt.Errorf("enroll db: %w", err)
+		return nil, err
 	}
 	return changes, nil
 }

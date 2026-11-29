@@ -405,6 +405,7 @@ func (h *Harness) Spec(phase qemu.Phase, tp *tpm.Instance, name string) qemu.Spe
 		TPMSocket: tp.SocketPath(),
 		OVMFCode:  h.OVMFCode,
 		OVMFVars:  h.OVMFVars,
+		SMM:       qemu.ProbeFirmware(h.OVMFCode).RequiresSMM,
 		// What vm-manager passes: the runtime writes the image's
 		// certificate into db before every start, which the image's IPE
 		// policy needs (images/README.md, IPE).

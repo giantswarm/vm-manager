@@ -118,10 +118,10 @@ sysext; [images/README.md](../images/README.md) is the reference):
     deferred and grows var.
   - `vm-sysinstall.service`: `ConditionCredential=vm.install-target`, runs
     `systemd-sysinstall $TARGET --erase=yes --confirm=no --welcome=no --chrome=no
-    --variables=yes --reboot=no --kernel=<UKI on the installer ESP>` and forwards
-    `firstboot.hostname`, `ssh.authorized_keys.root`, `system.machine_id` and any
-    `firstboot.*` credential it finds in `$CREDENTIALS_DIRECTORY` with
-    `--load-credential=`, then reboots with `systemctl reboot` itself (sysinstall's own
+    --variables=yes --reboot=no --kernel=<UKI on the installer ESP> --copy-locale=no
+    --copy-keymap=no --copy-timezone=no`, forwarding no credential (vm-manager passes them
+    over SMBIOS on every boot, and a sealed credential on the ESP would be loaded into every
+    boot's initrd), then reboots with `systemctl reboot` itself (sysinstall's own
     reboot needs logind, which the read-only installer root cannot start). The stock
     interactive `systemd-sysinstall.service` is masked.
   - sshd with `systemd-ssh-generator` (AF_VSOCK port 22) and networkd DHCP.
@@ -180,9 +180,9 @@ Phase A, installer boot (no persistent disk yet):
    `vmm.notify_socket=vsock-stream:2:<port>`.
 3. `vm-sysinstall.service` installs the booted OS onto the target: repart copies the
    root/verity/sig partitions bit-identically, creates the ESP and var (the B slots are
-   deferred to the first installed boot), `bootctl link` installs the UKI plus
-   TPM-encrypted credential files, `bootctl install` adds systemd-boot, then the unit
-   reboots. QEMU runs with `-no-reboot`; vm-manager sees the exit and starts phase B.
+   deferred to the first installed boot), kernel-install installs the signed UKI with a
+   Type #1 entry and no credential file, `bootctl install` adds the signed systemd-boot,
+   then the unit reboots. QEMU runs with `-no-reboot`; vm-manager sees the exit and starts phase B.
    Measured: 12 s.
 
 Phase B, installed boot (every boot from now on):
@@ -198,7 +198,7 @@ Phase B, installed boot (every boot from now on):
    (wanted by `initrd.target`, `After=systemd-pcrphase-initrd.service` so PCR 11 carries
    exactly `enter-initrd`, after the IMDS early network, `Before=ignition-fetch.service`
    through a drop-in on the fetch unit) runs `vm-agent attest --stage=initrd --timeout=90s`:
-   a nonce, a quote of PCRs 0-7, 11 and 12 with the VM's AK, posted with both event logs.
+   a nonce, a quote of PCRs 0-7, 11, 12 and 13 with the VM's AK, posted with both event logs.
    vm-manager verifies and marks the VM attested; until then `/user-data` is 503 with
    `Retry-After`, which Ignition's fetch stage retries with backoff (see the IMDS
    contract). A rejected quote fails the unit visibly (exit 2), and vm-manager kills the
@@ -314,23 +314,25 @@ closed it; open follow-ups are scheduled in [plan.md](plan.md).
   13 (sysext). A per-VM prediction of 1 and 5 by replaying the firmware event log the
   agent already posts (`event_log`) against what vm-manager itself passed as SMBIOS and
   what sysinstall wrote as GPT is the follow-up if they are wanted.
-- **PCR 12 and the kernel command line.** Implemented (#293,
-  `e2e/kernel_cmdline_attestation_test.go`). With Secure Boot off, systemd-stub uses a
-  command line it is passed (a Type #1 entry's `options`) instead of the UKI's own, so
-  PCR 11 does not cover what the kernel runs with; systemd-boot and systemd-stub both
-  measure such a command line into PCR 12, the stub also the
-  `io.systemd.stub.kernel-cmdline-extra` addition and the credential archives it and
-  systemd-boot load from the ESP. Both stages quote PCR 12; the verifier replays the
-  firmware event log and the userspace log's `os-separator` against it and requires the
-  command lines to be exactly what vm-manager passed (`attest.Policy.KernelCmdlineExtra`,
-  the VM record's `kernelCmdlineExtra`, set when its installed boot starts). The command
-  line's digest binds its text; a credential archive's does not, because its files are
-  TPM-sealed per install (the `extra` credentials `systemd-sysinstall` writes, the
-  pcrlock policy `systemd-sysupdate-notify-pcrlock` writes into `/loader/credentials/`),
-  so archives are accepted by description, at most one per kind. Closing that is the image's part: an
-  installed system without ESP credentials (vm-manager passes them over SMBIOS on every
-  boot) has no archive in PCR 12, and Secure Boot makes the stub ignore loader command
-  lines.
+- **The ESP and the kernel command line.** Implemented (#293,
+  `e2e/kernel_cmdline_attestation_test.go`). The installed ESP is writable for root on a
+  node. With Secure Boot off, systemd-stub used a command line a Type #1 entry's `options`
+  passed instead of the UKI's own, and credentials or extension images on the ESP reach
+  the initrd; PCR 11 sees none of it. Now the image signs its UKI and systemd-boot with
+  its key and says so in `policy.json` (`secure_boot`); vm-manager enrolls the image
+  certificate as PK, KEK and db before every start (`uefivars.EnrollSecureBoot`) and boots
+  the Secure Boot build of OVMF with SMM when its QEMU firmware descriptor asks for it
+  (`qemu.ProbeFirmware`), so the stub ignores loader command lines. The installer puts no
+  credential on the ESP (vm-manager passes them over SMBIOS on every boot) and the image
+  turns off the pcrlock notification that would write one. Both stages quote PCR 12; the
+  verifier replays the firmware event log and the userspace log's `os-separator` against
+  it, binds every command line to its text and requires exactly what vm-manager passed
+  (`attest.Policy.KernelCmdlineExtra`, the VM record's `kernelCmdlineExtra`, set when its
+  installed boot starts), and rejects any credential or configuration extension archive:
+  systemd-boot still measures an entry's `options`, so such a change also fails
+  attestation. The initrd quote covers PCR 13 too and accepts only zero or the
+  os-separator, so an extension image from the ESP fails the quote that releases
+  user-data.
 - **VM processes and vm-manager restarts.** Resolved: QEMU and swtpm run as transient
   systemd *services* (`systemd-run --service-type=exec -p RemainAfterExit=yes`, units
   `vm-manager-<id>-qemu` and `-swtpm` in `vm-manager.slice`), started under the user

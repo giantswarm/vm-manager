@@ -21,7 +21,9 @@
 # whose quotes are checked as every boot's are but for the golden comparison,
 # the PCRs of its ready quote become the golden values, and a fresh VM must
 # then verify against them. serve has no mode that accepts a PCR without a
-# golden value.
+# golden value. The firmware is vm-manager's own (firmware/README.md), booted
+# with SMM and Secure Boot and the guest image's certificate enrolled as PK,
+# KEK and db, so PCR 7 carries Secure Boot on and those keys.
 #
 # A reference boot that does not attest is tried again with a fresh VM, up
 # to GOLDEN_ATTEMPTS times, each bounded by GOLDEN_INSTALL_TIMEOUT and

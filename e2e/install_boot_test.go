@@ -40,18 +40,19 @@ const (
 	typeVar           = "4d21b016-b534-45c2-a9fb-5c16e091fd2d"
 )
 
-// hostname is passed as firstboot.hostname in the installer phase only:
-// systemd-sysinstall seals it for the vTPM next to the UKI on the target
-// ESP, and the installed system must come up with it without being told
-// again.
+// hostname is passed as firstboot.hostname in both phases, as vm-manager
+// passes its credentials over SMBIOS on every boot: the installer seals none
+// onto the target ESP, where systemd-boot would load them into every boot's
+// initrd (giantswarm/vm-manager#293).
 const hostname = "e2e-install-boot"
 
 // TestInstallBoot is the two-phase boot flow of docs/design.md "Boot flow"
 // against the real image: the installer boot runs systemd-sysinstall onto a
 // blank disk and QEMU exits on the guest's reboot (-no-reboot); the target
 // then carries the expected A/B layout; the installed boot reports READY=1
-// over vsock, answers ssh over vsock with the sealed hostname, no failed
-// units and the imported credentials, and powers down on request.
+// over vsock, answers ssh over vsock with the hostname it was passed, no
+// failed units, the imported credentials and no credential file on its ESP,
+// and powers down on request.
 func TestInstallBoot(t *testing.T) {
 	testInstallBoot(t, directKernelInstaller)
 }
@@ -263,6 +264,7 @@ func runBootPhase(ctx context.Context, t *testing.T, h *Harness) time.Duration {
 	t.Helper()
 	tp := h.StartTPM(ctx)
 	spec := h.Spec(qemu.PhaseBoot, tp, "boot")
+	spec.Credentials[qemu.CredentialHostname] = hostname
 	spec.Credentials[qemu.CredentialSSHAuthorizedKeysRoot] = h.AuthorizedKey
 
 	started := time.Now()
@@ -272,11 +274,10 @@ func runBootPhase(ctx context.Context, t *testing.T, h *Harness) time.Duration {
 	assert.True(t, ready.Privileged(), "READY=1 came from port %d, not from PID 1", ready.Port)
 	assert.Less(t, elapsed, bootCeiling)
 
-	// The static hostname can only come from the firstboot.hostname the
-	// installer sealed for this vTPM (phase B passes none), the running
-	// hostname from the image's drop-in that applies it.
+	// The static hostname comes from the firstboot.hostname this boot was
+	// passed, the running hostname from the image's drop-in that applies it.
 	static := strings.TrimSpace(h.SSHRetry(ctx, sshCeiling, "hostnamectl --static"))
-	assert.Equal(t, hostname, static, "static hostname: the sealed firstboot.hostname was not applied\n%s", h.ConsoleTail(inst))
+	assert.Equal(t, hostname, static, "static hostname: firstboot.hostname was not applied\n%s", h.ConsoleTail(inst))
 	running, err := h.SSH(ctx, "hostnamectl hostname")
 	require.NoError(t, err)
 	assert.Equal(t, hostname, strings.TrimSpace(running), "running hostname")
@@ -306,6 +307,9 @@ func runBootPhase(ctx context.Context, t *testing.T, h *Harness) time.Duration {
 	} {
 		assert.Contains(t, creds, want, "credential %s not imported", want)
 	}
+	espCreds, err := h.SSH(ctx, "find /boot -name '*.cred'")
+	require.NoError(t, err)
+	assert.Empty(t, strings.TrimSpace(espCreds), "the installer sealed credentials onto the ESP")
 	machineID, err := h.SSH(ctx, "cat /etc/machine-id")
 	require.NoError(t, err)
 	assert.Equal(t, h.MachineID, strings.TrimSpace(machineID), "machine id")

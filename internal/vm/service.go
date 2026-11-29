@@ -24,7 +24,7 @@ import (
 
 // Defaults for Options.
 const (
-	DefaultOVMFCode         = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+	DefaultOVMFCode         = "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd"
 	DefaultOVMFVarsTemplate = qemu.DefaultOVMFVarsTemplate
 	DefaultInstallTimeout   = 5 * time.Minute
 	// DefaultBootTimeout leaves room for the two attestation stages (90 s of
@@ -52,10 +52,17 @@ const (
 	volumePrefix = "vm-"
 )
 
-// ovmfCandidates are the firmware pairs FindOVMF probes, in order: Arch
-// edk2-ovmf, Ubuntu/Debian ovmf (4M and legacy names), Fedora edk2-ovmf.
+// ovmfCandidates are the firmware pairs FindOVMF probes, in order: the
+// Secure Boot builds of Arch edk2-ovmf, Ubuntu/Debian ovmf and Fedora
+// edk2-ovmf with their blank variable store templates (a VM of an image that
+// signs its boot loader boots with Secure Boot on, every other one in setup
+// mode, see qemu.Spec.SecureBoot), then the plain builds (4M and legacy
+// names).
 var ovmfCandidates = [][2]string{
 	{DefaultOVMFCode, DefaultOVMFVarsTemplate},
+	{"/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"},
+	{"/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"},
+	{"/usr/share/edk2/x64/OVMF_CODE.4m.fd", DefaultOVMFVarsTemplate},
 	{"/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"},
 	{"/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"},
 	{"/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"},
@@ -92,6 +99,10 @@ type Options struct {
 	// OVMFCode and OVMFVarsTemplate are the firmware files; empty runs FindOVMF.
 	OVMFCode         string
 	OVMFVarsTemplate string
+	// Firmware is what OVMFCode's QEMU firmware descriptor says: whether
+	// the machine needs SMM and whether the firmware enforces Secure Boot;
+	// nil reads it (qemu.ProbeFirmware).
+	Firmware *qemu.Firmware
 	// Region is served as /region; empty uses the host name.
 	Region string
 	// InstallTimeout bounds the installer boot, BootTimeout the wait for
@@ -146,6 +157,10 @@ func (o *Options) defaults() error {
 		if o.OVMFVarsTemplate == "" {
 			o.OVMFVarsTemplate = vars
 		}
+	}
+	if o.Firmware == nil {
+		fw := qemu.ProbeFirmware(o.OVMFCode)
+		o.Firmware = &fw
 	}
 	if o.Region == "" {
 		o.Region, _ = os.Hostname()

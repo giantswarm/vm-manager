@@ -2,12 +2,14 @@ package qemu
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -276,14 +278,14 @@ func (r *Runtime) prepare(spec Spec) error {
 		if err != nil {
 			return fmt.Errorf("UEFI db certificate %s: %w", spec.UEFIDB, err)
 		}
-		changes, err := uefivars.EnrollDB(spec.OVMFVars, certs...)
+		changes, err := enroll(spec, certs)
 		if err != nil {
 			return fmt.Errorf("OVMF vars: %w", err)
 		}
 		switch {
 		case len(changes) == 0:
-		case fresh || (len(changes) == 1 && changes[0] == "db written"):
-			r.log.Info("UEFI db set from the image certificate", "vm", spec.ID, "changes", changes)
+		case fresh || slices.Equal(changes, []string{"db written"}) || slices.Equal(changes, []string{"PK written", "KEK written", "db written"}):
+			r.log.Info("UEFI Secure Boot variables set from the image certificate", "vm", spec.ID, "secureBoot", spec.SecureBoot, "changes", changes)
 		default:
 			r.log.Warn("the guest changed its UEFI Secure Boot variables, restored from the image certificate", "vm", spec.ID, "changes", changes)
 		}
@@ -452,4 +454,13 @@ func (i *Instance) Kill() error {
 	}
 	<-i.exited
 	return nil
+}
+
+// enroll writes the image certificates into the variable store: PK, KEK and
+// db for a Secure Boot VM, db alone (setup mode) otherwise.
+func enroll(spec Spec, certs []*x509.Certificate) ([]string, error) {
+	if !spec.SecureBoot {
+		return uefivars.EnrollDB(spec.OVMFVars, certs...)
+	}
+	return uefivars.EnrollSecureBoot(spec.OVMFVars, uefivars.SecureBootKeys{PK: certs[0], KEK: certs[0], DB: certs})
 }

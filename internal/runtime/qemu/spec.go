@@ -169,11 +169,21 @@ type Spec struct {
 	OVMFCode string
 	OVMFVars string
 	// UEFIDB is a certificate file (PEM or DER) whose certificates Runtime
-	// writes into OVMFVars as db before every start, removing PK, KEK, dbx,
-	// dbt and dbr (uefivars.EnrollDB): the firmware stays in setup mode,
-	// where the guest can write them itself. Empty leaves the store as it
-	// is.
+	// writes into OVMFVars before every start. Without SecureBoot they are
+	// db alone and PK, KEK, dbx, dbt and dbr are removed (uefivars.EnrollDB):
+	// the firmware stays in setup mode, where the guest can write them
+	// itself. With SecureBoot the first certificate is PK and KEK too
+	// (uefivars.EnrollSecureBoot): the firmware starts in user mode and runs
+	// only images the certificates signed. Empty leaves the store as it is.
 	UEFIDB string
+	// SecureBoot enrolls UEFIDB as PK, KEK and db; the firmware must be a
+	// Secure Boot build (Firmware.SecureBoot) and the image's boot loader
+	// and UKI signed with UEFIDB's key.
+	SecureBoot bool
+	// SMM runs the machine with System Management Mode and the variable
+	// store flash marked secure, which a firmware that keeps its variables
+	// in SMM needs (Firmware.RequiresSMM, every Secure Boot build of OVMF).
+	SMM bool
 	// SerialLog receives the guest serial console (the first serial port,
 	// ttyS0, which the image's kernel command line uses at 115200 baud).
 	SerialLog string
@@ -254,7 +264,7 @@ func Command(spec Spec) ([]string, error) {
 	install := spec.Phase == PhaseInstall
 	args := []string{
 		"-name", "guest=" + escape(spec.ID),
-		"-machine", "q35",
+		"-machine", machine(spec),
 		"-accel", "kvm",
 		"-cpu", "host",
 		"-smp", strconv.Itoa(spec.CPUs),
@@ -266,6 +276,11 @@ func Command(spec Spec) ([]string, error) {
 		"-qmp", "unix:" + escape(spec.QMPSocket) + ",server=on,wait=off",
 		"-drive", "if=pflash,format=raw,unit=0,readonly=on,file=" + escape(spec.OVMFCode),
 		"-drive", "if=pflash,format=raw,unit=1,file=" + escape(spec.OVMFVars),
+	}
+	if spec.SMM {
+		// Only SMM code may write the variable store, so the guest cannot
+		// rewrite PK, KEK or db behind the firmware's back.
+		args = append(args, "-global", "driver=cfi.pflash01,property=secure,value=on")
 	}
 	if install {
 		args = append(args, "-kernel", spec.UKI)
@@ -387,6 +402,15 @@ func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", apierr.ErrInvalid, fmt.Sprintf(format, a...))
 }
 
+// machine is the -machine value: q35, with System Management Mode when the
+// firmware needs it.
+func machine(spec Spec) string {
+	if spec.SMM {
+		return "q35,smm=on"
+	}
+	return "q35"
+}
+
 func (s Spec) validate() error {
 	switch {
 	case s.ID == "":
@@ -407,6 +431,8 @@ func (s Spec) validate() error {
 		return invalid("vsock cid must be in %d..%d, got %d", MinCID, MaxCID, s.VsockCID)
 	case s.OVMFCode == "" || s.OVMFVars == "":
 		return invalid("OVMF code and vars paths are required")
+	case s.SecureBoot && s.UEFIDB == "":
+		return invalid("secure boot needs the image certificate (UEFIDB)")
 	case s.SerialLog == "":
 		return invalid("serial log path is required")
 	case s.QMPSocket == "":

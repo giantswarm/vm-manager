@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/giantswarm/vm-manager/internal/apierr"
+	"github.com/giantswarm/vm-manager/internal/attest"
 	"github.com/giantswarm/vm-manager/internal/images"
 	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
@@ -336,14 +337,33 @@ func (s *Service) keepCertificate(e *entry, img images.Image) error {
 	if err := writeAtomic(path, data, 0o600); err != nil {
 		return fmt.Errorf("keep the image certificate: %w", err)
 	}
+	signed := false
+	if img.Policy != nil {
+		// An invalid policy leaves the VM in setup mode; PolicyFor rejects
+		// its quotes with the reason.
+		if p, err := attest.ParsePolicy(img.Policy); err == nil {
+			signed = p.SecureBoot
+		}
+	}
 	s.mu.Lock()
 	e.rec.Paths.UEFIDB = path
+	e.rec.SecureBoot = signed
 	s.save(e)
 	s.mu.Unlock()
 	for _, c := range certs {
-		s.log.Info("image certificate kept for the VM's UEFI db", "id", e.rec.ID, "image", img.Ref(), "subject", c.Subject.String(), "sha256", certFingerprint(c))
+		s.log.Info("image certificate kept for the VM's UEFI db", "id", e.rec.ID, "image", img.Ref(), "subject", c.Subject.String(), "sha256", certFingerprint(c), "secureBoot", signed)
+	}
+	if signed && !s.opts.Firmware.SecureBoot {
+		s.log.Warn("the image signs its boot loader for Secure Boot, but the firmware does not enforce it: the VM boots in setup mode", "id", e.rec.ID, "image", img.Ref(), "firmware", s.opts.OVMFCode)
 	}
 	return nil
+}
+
+// secureBoot reports whether a start of rec enrolls its image certificate
+// as PK, KEK and db: the image signs its boot loader, the VM has the
+// certificate and the firmware enforces Secure Boot.
+func (s *Service) secureBoot(rec *VM) bool {
+	return rec.SecureBoot && rec.Paths.UEFIDB != "" && s.opts.Firmware.SecureBoot
 }
 
 // discard undoes a Create that failed before the installer was up.
@@ -508,6 +528,8 @@ func (s *Service) qemuSpec(rec *VM, phase qemu.Phase, img images.Image, netSocke
 		OVMFCode:    s.opts.OVMFCode,
 		OVMFVars:    rec.Paths.OVMFVars,
 		UEFIDB:      rec.Paths.UEFIDB,
+		SecureBoot:  s.secureBoot(rec),
+		SMM:         s.opts.Firmware.RequiresSMM,
 		SerialLog:   rec.Paths.Console,
 		QMPSocket:   rec.Paths.QMPSocket,
 		ProcessLog:  rec.Paths.QEMULog,

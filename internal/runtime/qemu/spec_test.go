@@ -168,6 +168,22 @@ func TestCommandDetails(t *testing.T) {
 		assert.Contains(t, joined, "type=11,value=io.systemd.credential.binary:tab=YQli")
 		assert.NotContains(t, joined, "tpm")
 	})
+	t.Run("smm", func(t *testing.T) {
+		s := bootSpec()
+		s.SMM = true
+		got, err := Command(s)
+		require.NoError(t, err)
+		joined := strings.Join(got, " ")
+		assert.Contains(t, joined, "-machine q35,smm=on")
+		assert.Contains(t, joined, "-global driver=cfi.pflash01,property=secure,value=on", "only SMM writes the variable store")
+		s.SMM = false
+		got, err = Command(s)
+		require.NoError(t, err)
+		joined = strings.Join(got, " ")
+		assert.Contains(t, joined, "-machine q35 ")
+		assert.NotContains(t, joined, "smm")
+		assert.NotContains(t, joined, "cfi.pflash01")
+	})
 	t.Run("no netdev no credentials", func(t *testing.T) {
 		s := bootSpec()
 		s.Netdevs, s.Credentials, s.ExtraDrives = nil, nil, nil
@@ -225,6 +241,7 @@ func TestCommandErrors(t *testing.T) {
 		{name: "credential colon", mutate: func(s *Spec) { s.Credentials["a:b"] = "x" }, want: "without / : ="},
 		{name: "credential non-ascii", mutate: func(s *Spec) { s.Credentials["nämé"] = "x" }, want: "printable ASCII"},
 		{name: "cmdline extra multiline", mutate: func(s *Spec) { s.KernelCmdlineExtra = "a\nb" }, want: "single line"},
+		{name: "secure boot without certificate", mutate: func(s *Spec) { s.SecureBoot, s.UEFIDB = true, "" }, want: "secure boot needs the image certificate"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

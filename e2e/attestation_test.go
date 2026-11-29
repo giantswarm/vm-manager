@@ -37,14 +37,14 @@ const (
 	policyFile = "policy.json"
 )
 
-// tamperedOVMFCandidates are the Secure Boot builds of the firmware the
-// server boots with by default (OVMF_CODE.4m.fd on Arch, OVMF_CODE_4M.fd on
-// Ubuntu/Debian): a different firmware volume and Secure Boot configuration,
-// hence different PCR 0 and 7 than the golden values recorded with the
-// default build. The tamper case of the design.
+// tamperedOVMFCandidates are the plain builds next to the Secure Boot one the
+// server boots with by default (OVMF_CODE.secboot.4m.fd on Arch,
+// OVMF_CODE_4M.secboot.fd on Ubuntu/Debian): a different firmware volume that
+// does not enforce Secure Boot, hence different PCR 0 and 7 than the golden
+// values recorded with the default build. The tamper case of the design.
 var tamperedOVMFCandidates = []string{
-	"/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd",
-	"/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
+	"/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+	"/usr/share/OVMF/OVMF_CODE_4M.fd",
 }
 
 // findTamperedOVMF returns the first installed candidate, or the error of
@@ -86,7 +86,7 @@ var goldenMismatch = regexp.MustCompile(`golden mismatch: .*\bpcr [02-47] expect
 //     user-data released and applied by Ignition.
 //  4. layer certificates: enrolled, sealed and measured; a node that
 //     measures one more is refused at its next ready quote.
-//  5. tamper: a server booting the Secure Boot OVMF build against the same
+//  5. tamper: a server booting the plain OVMF build against the same
 //     golden values; the initrd quote is rejected with a golden mismatch of
 //     a firmware PCR that names the build the values were recorded for, and
 //     the VM is killed with user-data still gated.
@@ -219,7 +219,7 @@ func TestAttestation(t *testing.T) {
 	}
 	t.Run("tamper: different firmware is refused and user-data stays gated", func(t *testing.T) {
 		if tamperErr != nil {
-			t.Skipf("e2e: no Secure Boot OVMF build to tamper with: %v", tamperErr)
+			t.Skipf("e2e: no plain OVMF build to tamper with: %v", tamperErr)
 		}
 		v := create(t, m, attestTamperVM, vm.WaitInstalled)
 		require.NotNil(t, v.InstalledAt, "create_vm with wait_for installed: state %s lastError %q\n%s", v.State, v.LastError, srv.logTail())

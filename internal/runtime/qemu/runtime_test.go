@@ -318,6 +318,45 @@ func TestRuntimeUEFIDB(t *testing.T) {
 	})
 }
 
+// TestRuntimeSecureBoot: with Spec.SecureBoot every start writes the image
+// certificate as PK, KEK and db, and a KEK the guest could not have written
+// without the image key is replaced anyway.
+func TestRuntimeSecureBoot(t *testing.T) {
+	h := newHarness(t, Options{})
+	require.NoError(t, os.WriteFile(h.template, uefivars.Blank(), 0o600))
+	certPath, cert := writeTestCert(t, t.TempDir(), "image")
+	h.spec.UEFIDB, h.spec.SecureBoot, h.spec.SMM = certPath, true, true
+
+	inst, _ := h.start(t)
+	require.NoError(t, inst.Kill())
+	exited(t, inst)
+	data, err := os.ReadFile(h.spec.OVMFVars) // #nosec G304 -- the test's temp file
+	require.NoError(t, err)
+	s, err := uefivars.Parse(data)
+	require.NoError(t, err)
+	for _, v := range []struct {
+		name string
+		guid uefivars.GUID
+	}{{"PK", uefivars.GlobalVariable}, {"KEK", uefivars.GlobalVariable}, {"db", uefivars.ImageSecurityDatabase}} {
+		got, ok := s.Get(v.name, v.guid)
+		require.True(t, ok, v.name)
+		assert.Equal(t, uefivars.SignatureList(cert), got.Data, "%s is the image certificate", v.name)
+	}
+
+	_, guest := writeTestCert(t, t.TempDir(), "guest")
+	require.NoError(t, s.Set("KEK", uefivars.GlobalVariable, uefivars.AttrDB, uefivars.SignatureList(guest)))
+	require.NoError(t, os.WriteFile(h.spec.OVMFVars, s.Bytes(), 0o600)) // #nosec G703 -- the test's temp file
+	inst, err = h.rt.Start(context.Background(), h.spec)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = inst.Kill() })
+	data, err = os.ReadFile(h.spec.OVMFVars) // #nosec G304 -- the test's temp file
+	require.NoError(t, err)
+	s, err = uefivars.Parse(data)
+	require.NoError(t, err)
+	kek, _ := s.Get("KEK", uefivars.GlobalVariable)
+	assert.Equal(t, uefivars.SignatureList(cert), kek.Data, "the image certificate again")
+}
+
 // TestInstanceShutdownReason: the reason of QEMU's last SHUTDOWN event is
 // there once the process exited, whether or not anyone read the events.
 func TestInstanceShutdownReason(t *testing.T) {
