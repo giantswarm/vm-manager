@@ -254,9 +254,11 @@ podSecurityContext: {}  # @schema additionalProperties: true
 # empty their capability sets), hands them their files (CHOWN, FOWNER), reads
 # and removes what those users own (DAC_OVERRIDE) and stops their processes
 # (KILL). Unconfined, because the runtime's default seccomp profile refuses
-# AF_VSOCK, which the guests' READY=1 and ssh need: vm-manager installs that
-# default set plus AF_VSOCK on itself instead (seccompFilter). No bridges, no
-# tap devices, no CAP_NET_ADMIN: the networks are userspace.
+# AF_VSOCK, which the guests' READY=1 and ssh need: vm-manager always installs
+# that default set plus AF_VSOCK on itself, and on every process it starts,
+# before it serves, and refuses to start when that filter is not in force or
+# vsock is refused. No bridges, no tap devices, no CAP_NET_ADMIN: the networks
+# are userspace.
 securityContext:  # @schema additionalProperties: true
   privileged: false
   runAsUser: 0
@@ -275,12 +277,6 @@ securityContext:  # @schema additionalProperties: true
       - SETPCAP
   seccompProfile:
     type: Unconfined
-
-# -- Install the container runtime's default seccomp set plus socket(AF_VSOCK)
-# on vm-manager and every process it starts (`--seccomp-filter`); it refuses
-# to start when the filter is not in force. For the Unconfined container of
-# securityContext; QEMU stacks its own -sandbox on top.
-seccompFilter: true
 
 devicePlugin:
   # -- Run `vm-manager device-plugin` as a DaemonSet on the nodes the

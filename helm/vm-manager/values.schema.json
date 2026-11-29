@@ -516,13 +516,9 @@
                 }
             }
         },
-        "seccompFilter": {
-            "type": "boolean",
-            "description": "Install the container runtime's default seccomp set plus socket(AF_VSOCK) on vm-manager and every process it starts (`--seccomp-filter`); it refuses to start when the filter is not in force. For the Unconfined container of securityContext; QEMU stacks its own -sandbox on top."
-        },
         "securityContext": {
             "type": "object",
-            "description": "Container security context: unprivileged. /dev/kvm and /dev/vhost-vsock come from the device plugin (devicePlugin), nothing is mounted from the node. Root with seven capabilities and nothing else: vm-manager starts the QEMU and swtpm of each VM as a user of their own (SETUID, SETGID, SETPCAP to empty their capability sets), hands them their files (CHOWN, FOWNER), reads and removes what those users own (DAC_OVERRIDE) and stops their processes (KILL). Unconfined, because the runtime's default seccomp profile refuses AF_VSOCK, which the guests' READY=1 and ssh need: vm-manager installs that default set plus AF_VSOCK on itself instead (seccompFilter). No bridges, no tap devices, no CAP_NET_ADMIN: the networks are userspace.",
+            "description": "Container security context: unprivileged. /dev/kvm and /dev/vhost-vsock come from the device plugin (devicePlugin), nothing is mounted from the node. Root with seven capabilities and nothing else: vm-manager starts the QEMU and swtpm of each VM as a user of their own (SETUID, SETGID, SETPCAP to empty their capability sets), hands them their files (CHOWN, FOWNER), reads and removes what those users own (DAC_OVERRIDE) and stops their processes (KILL). Unconfined, because the runtime's default seccomp profile refuses AF_VSOCK, which the guests' READY=1 and ssh need: vm-manager always installs that default set plus AF_VSOCK on itself, and on every process it starts, before it serves, and refuses to start when that filter is not in force or vsock is refused. No bridges, no tap devices, no CAP_NET_ADMIN: the networks are userspace.",
             "additionalProperties": true,
             "properties": {
                 "allowPrivilegeEscalation": {

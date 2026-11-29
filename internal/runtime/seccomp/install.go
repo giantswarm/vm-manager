@@ -60,3 +60,21 @@ func Check() error {
 	}
 	return nil
 }
+
+// ErrVsockRefused is a filter around the process, not vm-manager's own, that
+// refuses AF_VSOCK sockets: the container runtime's default profile does.
+var ErrVsockRefused = errors.New("AF_VSOCK refused by a seccomp filter vm-manager did not install; run its container with seccompProfile Unconfined, vm-manager filters itself")
+
+// CheckVsock proves that creating an AF_VSOCK socket is not refused by a
+// seccomp filter (EPERM). A kernel without vsock answers otherwise and is not
+// the filter's to judge.
+func CheckVsock() error {
+	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err == nil {
+		return unix.Close(fd)
+	}
+	if errors.Is(err, unix.EPERM) {
+		return ErrVsockRefused
+	}
+	return nil
+}

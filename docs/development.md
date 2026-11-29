@@ -163,8 +163,8 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   integration test `TestIntegrationSystemdExec` drives the host's real user
   manager; `TestOSExecUser` needs root (run the package's test binary in the
   vm-manager container image).
-- `internal/runtime/seccomp` — the filter `serve --seccomp-filter` installs on
-  vm-manager and every process it starts: Docker's default profile
+- `internal/runtime/seccomp` — the filter `serve` always installs on vm-manager
+  and every process it starts: Docker's default profile
   (`github.com/moby/profiles/seccomp`, which containerd's RuntimeDefault mirrors)
   resolved for the process' capabilities and kernel, plus `socket(AF_VSOCK)`, compiled
   for x86-64 alone (other ABIs refused) into a binary search on the syscall number;
@@ -403,7 +403,7 @@ automation. The tiers are those of [design.md](design.md) "Testing strategy".
 | `test.yml` | `ubuntu-latest` | every PR, push to main | `make test vet-e2e` (T0/T1, plus `go vet -tags e2e ./e2e/...` so the e2e package cannot rot unnoticed) and `make lint lint-e2e` |
 | `image.yml` | `archlinux:latest` container (`--privileged`) on `ubuntu-26.04` | PRs touching `images/**`, `cmd/vm-agent/**`, `internal/agent/**` or the workflow; push to main with the same paths; manual; called by `e2e.yml` | `make -C images` (all: keys, base image, every Kubernetes sysext of `KUBERNETES_VERSIONS`, verify; T2), sizes and the expected PCR 11 values in the job summary, `images/build/` (UKI, disk image, split partitions, `sysupdate/`, `policy.json`; not `base/`) as the **`guest-image`** artifact, 7 days (30 on main) |
 | `e2e.yml` | `ubuntu-26.04` (nested KVM) | every PR, push to main: **fast** subset; nightly 02:17 UTC and manual: **full** suite | T3: `go test -tags e2e` against the artifact, consoles and logs as the **`e2e-logs-<suite>`** artifact |
-| `chart.yml` | `ubuntu-latest` | every PR, push to main | `make helm-lint helm-verify`: the chart lints and the render assertions of `hack/verify-chart.sh` hold (unprivileged with its seven capabilities, `--seccomp-filter` and the device request, the device plugin's DaemonSet the only node paths, the guest-image init container and its reference, the state claim, OAuth from the identity contract, the MCPServer CR) |
+| `chart.yml` | `ubuntu-latest` | every PR, push to main | `make helm-lint helm-verify`: the chart lints and the render assertions of `hack/verify-chart.sh` hold (unprivileged with its seven capabilities and the device request, no seccomp switch, the init container under `RuntimeDefault`, the device plugin's DaemonSet the only node paths, the guest-image init container and its reference, the state claim, OAuth from the identity contract, the MCPServer CR) |
 
 The image build runs in an Arch container because the image is Arch (mkosi 27, systemd 261,
 erofs-utils, ukify, systemd-measure) and the hosted Ubuntu runner has none of that at the needed

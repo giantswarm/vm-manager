@@ -301,13 +301,15 @@ in the giantswarm catalog, and the guest image the pod boots as the OCI artifact
 What the chart renders, and why:
 
 - A **Deployment** (one replica, `Recreate`) running `serve --launcher process
-  --seccomp-filter --state-dir /var/lib/vm-manager --image-dir /var/lib/vm-manager/images`,
+  --state-dir /var/lib/vm-manager --image-dir /var/lib/vm-manager/images`,
   **unprivileged**: root with seven capabilities (CHOWN, DAC_OVERRIDE, FOWNER, KILL,
   SETUID, SETGID, SETPCAP: starting each VM's processes as their own user and handing
   them their files), `allowPrivilegeEscalation: false`, seccomp `Unconfined` with
   vm-manager's own filter on itself and every process it starts — the container runtime's
   default set plus `AF_VSOCK`, which that set refuses and the guests' READY=1 and ssh need;
-  vm-manager refuses to start when the filter is not in force. The pod requests one
+  vm-manager always installs it, with no way to turn it off, and refuses to start when it
+  is not in force or a filter around it refuses vsock. The guest-image init container
+  runs under the runtime's own profile (`RuntimeDefault`). The pod requests one
   `giantswarm.io/kvm`. Nothing is mounted from the node (the networks are userspace: no
   bridges, no tap devices, no `CAP_NET_ADMIN`).
 - A **DaemonSet** `vm-manager device-plugin` on the same nodes (`nodeSelector`,
