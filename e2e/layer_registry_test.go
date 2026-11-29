@@ -263,9 +263,8 @@ func registryCertificate(t *testing.T, addr string) (tls.Certificate, []byte) {
 }
 
 // outboundAddress is the host's address on its default route: a VM's
-// connection is dialed from the host process, and loopback is not reachable
-// from the guest (no host alias on the cluster network). A UDP socket's
-// connect sends nothing.
+// connection is dialed from the host process, and the host's loopback is not
+// reachable from a guest. A UDP socket's connect sends nothing.
 func outboundAddress(t *testing.T) string {
 	t.Helper()
 	conn, err := net.Dial("udp", "192.0.2.1:9")

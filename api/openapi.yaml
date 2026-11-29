@@ -552,8 +552,6 @@ components:
         enableIMDS:
           type: boolean
           description: Always true for networks created through the API.
-        enableHostAlias:
-          type: boolean
     Lease:
       type: object
       required: [vmID, mac, ip]

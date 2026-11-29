@@ -296,8 +296,8 @@ type IMDSConn struct {
 // imdsListener names the VM behind every IMDS connection: the frames of a
 // connection's client address can only have come through the port leased
 // that address, so the port's VM is the caller. A connection from an
-// address no connected port holds (the host dialing in, say) is handed out
-// as it is, without a VM, and gets nothing but a refusal.
+// address no connected port holds is handed out as it is, without a VM, and
+// gets nothing but a refusal.
 type imdsListener struct {
 	net.Listener
 	n *Network

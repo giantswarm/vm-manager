@@ -240,13 +240,13 @@ func get(t *testing.T, client *http.Client, url string) string {
 }
 
 // TestFakeVM drives a complete network with two in-process guests: IMDS
-// inside the stack, NAT to the host, host-to-guest dialing, port forwards,
+// inside the stack, the host's loopback out of reach, port forwards,
 // guest-to-guest switching and the DHCP lease table.
 func TestFakeVM(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	m := newTestManager(t)
-	n, err := m.Create(ctx, Spec{Name: "lab", CIDR: "10.77.0.0/24", DNSSearchDomain: "lab.internal", EnableIMDS: true, EnableHostAlias: true})
+	n, err := m.Create(ctx, Spec{Name: "lab", CIDR: "10.77.0.0/24", DNSSearchDomain: "lab.internal", EnableIMDS: true})
 	require.NoError(t, err)
 
 	att1, err := n.Attach(ctx, "vm-1")
@@ -289,26 +289,24 @@ func TestFakeVM(t *testing.T) {
 		assert.Equal(t, []string{"vm-1", "vm-2"}, callers, "each connection names the VM of its port")
 	})
 
-	t.Run("nat to host loopback", func(t *testing.T) {
+	t.Run("the host's loopback is out of reach", func(t *testing.T) {
 		hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, "hello from the host")
 		}))
 		t.Cleanup(hostSrv.Close)
 		_, port, err := net.SplitHostPort(hostSrv.Listener.Addr().String())
 		require.NoError(t, err)
-		body := get(t, vm1.httpClient(), "http://"+net.JoinHostPort(n.HostIP().String(), port)+"/")
-		assert.Equal(t, "hello from the host", body)
+		dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		c, err := vm1.dial(dialCtx, net.JoinHostPort("10.77.0.254", port))
+		if err == nil {
+			_ = c.Close()
+		}
+		require.Error(t, err, "the reserved address leads nowhere, the host's loopback least of all")
 	})
 
 	const echoPort = 2222
 	vm1.echoListener(t, echoPort)
-
-	t.Run("host dials guest", func(t *testing.T) {
-		c, err := n.Dial(ctx, net.JoinHostPort(att1.IP.String(), strconv.Itoa(echoPort)))
-		require.NoError(t, err)
-		defer func() { _ = c.Close() }()
-		echo(t, c, "ping from the host")
-	})
 
 	t.Run("guest dials guest", func(t *testing.T) {
 		c, err := vm2.dial(ctx, net.JoinHostPort(att1.IP.String(), strconv.Itoa(echoPort)))

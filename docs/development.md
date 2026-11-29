@@ -141,9 +141,8 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
 - `internal/network` — rootless virtual networks on gvisor-tap-vsock: one L2
   segment per network, one port (unix socket) per VM with port security on its
   frames, DHCP with static leases derived from the MAC, DNS, NAT,
-  the IMDS virtual IP 169.254.169.254, the opt-in host alias, host port
-  forwards, a dialer into the network for ssh, and persisted `State` for
-  restarts (`doc.go` has the addressing).
+  the IMDS virtual IP 169.254.169.254, host port forwards and persisted
+  `State` for restarts (`doc.go` has the addressing).
 - `internal/nonce` — the one nonce store (5 min TTL, single use) the IMDS hands
   to both attestors.
 - `internal/runtime/proc` — starts and supervises long-running host

@@ -46,7 +46,7 @@
 //	a.b.c.0     network address
 //	a.b.c.1     gateway: default route, DHCP server, DNS forwarder (Spec.GatewayIP overrides)
 //	a.b.c.2-253 pool handed to VMs by Attach, lowest free address first
-//	a.b.c.254   host alias: with Spec.EnableHostAlias the VM reaches the host's loopback here
+//	a.b.c.254   reserved: never leased and not answered
 //	a.b.c.255   broadcast
 //
 // The IMDS address 169.254.169.254 is a virtual IP of the gateway: the
@@ -90,13 +90,12 @@
 // # Host access
 //
 // Outbound traffic from a VM is dialed from the host process, so the VM can
-// reach whatever the host can reach (NAT). With [Spec.EnableHostAlias] the
-// host alias address is translated to 127.0.0.1 so a VM can also use services
-// bound to the host's loopback; it is off by default because that includes
-// vm-manager's own API. In the other direction [Network.Dial] opens a TCP connection into
-// the network from the host (ssh does not: exec_vm uses the guest's vsock) and
-// [Network.Forward] exposes a VM port on a host address with a plain
-// accept-and-proxy loop.
+// reach whatever the host's network reaches (NAT), and the pod's
+// NetworkPolicy is the guests' egress policy. Nothing translates a guest
+// address to the host's loopback, where vm-manager's own API listens. In the
+// other direction [Network.Forward] exposes a VM port on a host address with
+// a plain accept-and-proxy loop (exec_vm uses the guest's vsock, not the
+// network).
 //
 // # Limitations
 //
@@ -111,7 +110,7 @@
 // A kernel-backed backend (tap devices on a bridge with systemd-networkd
 // doing DHCP and masquerading) would implement the same Manager and Network
 // API: Attach would return "-netdev tap,fd=N" style arguments instead of the
-// stream socket, Dial and Forward would use the host's own stack, and
+// stream socket, Forward would use the host's own stack, and
 // ListenIMDS would bind 169.254.169.254 on the bridge. Nothing in
 // internal/vm needs to know which backend is active.
 package network

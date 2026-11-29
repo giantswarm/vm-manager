@@ -165,19 +165,53 @@ func TestPortSecurity(t *testing.T) {
 		defer func() { _ = c.Close() }()
 		echo(t, c, "vm-2 reaches vm-1 under its own identity")
 	})
-	t.Run("the host reaching the IMDS is no VM", func(t *testing.T) {
-		c, err := n.Dial(ctx, IMDSAddress)
-		if err != nil {
-			return // the gateway does not route to its own virtual address
-		}
-		defer func() { _ = c.Close() }()
-		require.NoError(t, c.SetDeadline(time.Now().Add(5*time.Second)))
-		_, err = io.WriteString(c, "GET / HTTP/1.0\r\n\r\n")
-		require.NoError(t, err)
-		body, _ := io.ReadAll(c)
-		assert.Contains(t, string(body), "(none)")
-	})
 	mu.Lock()
 	defer mu.Unlock()
 	assert.NotContains(t, callers, "vm-3", "no request from vm-3's port reached the IMDS")
 }
+
+// stubListener accepts one connection from a fixed client address.
+type stubListener struct {
+	net.Listener
+	conn net.Conn
+}
+
+func (l stubListener) Accept() (net.Conn, error) { return l.conn, nil }
+
+type stubConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c stubConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestIMDSListenerNamesNoVMForAnUnknownAddress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	m := newTestManager(t)
+	n, err := m.Create(ctx, Spec{Name: "lab", CIDR: "10.77.0.0/24", EnableIMDS: true})
+	require.NoError(t, err)
+	_, err = n.Attach(ctx, "vm-1")
+	require.NoError(t, err)
+
+	for name, remote := range map[string]net.Addr{
+		"a leased address without a connected port": &net.TCPAddr{IP: net.ParseIP("10.77.0.2"), Port: 40000},
+		"an address nobody leased":                  &net.TCPAddr{IP: net.ParseIP("10.77.0.9"), Port: 40000},
+		"no address at all":                         stubAddr("pipe"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ln := imdsListener{Listener: stubListener{conn: stubConn{remote: remote}}, n: n}
+			c, err := ln.Accept()
+			require.NoError(t, err)
+			_, named := c.(*IMDSConn)
+			assert.False(t, named, "the connection names no VM")
+			_, ok := CallerVM(ConnContext(ctx, c))
+			assert.False(t, ok)
+		})
+	}
+}
+
+type stubAddr string
+
+func (a stubAddr) Network() string { return string(a) }
+func (a stubAddr) String() string  { return string(a) }

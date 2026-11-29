@@ -291,10 +291,10 @@ closed it; open follow-ups are scheduled in [plan.md](plan.md).
   `require_attestation: true` whose quote is rejected sits in Ignition's fetch loop until
   its 2-minute fetch timeout and then in `emergency.target` (the tamper subtest of
   `e2e/attestation_test.go`).
-- **Host loopback alias.** Implemented (`internal/network`, `Spec.EnableHostAlias`). The
-  virtual network can translate the host alias address (`.254`) to the host's
-  `127.0.0.1`, which would expose vm-manager's own API to unattested guests. It is opt-in
-  per network and off for every network the API creates.
+- **No host loopback alias.** No guest address is translated to the host's `127.0.0.1`,
+  where vm-manager's own API listens; the last host address of a network (`.254` in a
+  /24) stays reserved, never leased and not answered, so addressing is the same as when it
+  was an opt-in alias.
 - **Sysext file lifecycle.** Implemented (#27). systemd-sysext merges every `kubernetes_*.raw` it
   finds and sysupdate.d(5) rejects `InstancesMax=` below 2, so `vm-kubernetes.service`
   deletes every `kubernetes_*.raw` other than the requested version before it refreshes;

@@ -334,7 +334,7 @@ Ethernet switch with a gVisor TCP/IP stack as gateway, DHCP server, DNS forwarde
 so vm-manager needs no bridges, tap devices, iptables or `CAP_NET_ADMIN` and runs the same
 way on a laptop and a CI runner. For a network `a.b.c.0/24`: `.1` is the gateway, `.2`-`.253`
 the pool (MAC and IP derived from each other, so a lease is static for the VM's life and
-survives restarts through `networks.json`), `.254` the host alias, `.255` broadcast. VMs on
+survives restarts through `networks.json`), `.254` reserved, `.255` broadcast. VMs on
 different networks never see each other, even with overlapping CIDRs; a VM reaches whatever
 the host reaches. Every VM has its own port on its network's switch, a socket only its QEMU
 connects to, and every frame it sends must carry its lease: its MAC as the source, its
@@ -351,10 +351,10 @@ exactly where a cloud guest expects it; the guest is identified by the port its 
 came through on the network the request arrived on and nothing else (no token flow,
 `X-Forwarded-For` ignored, anything else gets 403). Every network's IMDS has its own handler
 that knows that network's VMs only, so networks with overlapping CIDRs never answer for
-each other's VMs. The
-host alias translates to the host's `127.0.0.1` and is **off by default**
-(`EnableHostAlias`): it would expose vm-manager's own API to guests that have not
-attested yet. In the other direction `forward_port` binds a `127.0.0.1:<port>` on the host
+each other's VMs. No guest
+address leads to the host's `127.0.0.1`, where vm-manager's own API listens: the last host
+address of a network (`.254` in a /24) is reserved, never leased and not answered. In the
+other direction `forward_port` binds a `127.0.0.1:<port>` on the host
 and proxies it to the guest's port (6443 for `kubectl`); a forward lives until the VM is
 deleted. `exec_vm` does not use the network: the guest's sshd listens on AF_VSOCK only, and
 vm-manager dials it on the VM's vsock CID, which no other VM or pod can answer for. Expect hundreds
