@@ -44,9 +44,9 @@ const (
 	keepEnv     = "VM_MANAGER_E2E_KEEP"
 )
 
-// kernelCmdlineExtra is appended to the UKI command line in both phases; see
-// Harness.Spec.
-const kernelCmdlineExtra = "systemd.imds=no"
+// harnessVendor is the SMBIOS system vendor of the machines the harness
+// boots: not vm-manager's (qemu.DefaultManufacturer), see Harness.Spec.
+const harnessVendor = "vm-manager-e2e"
 
 // Sizing and limits.
 const (
@@ -353,17 +353,18 @@ func (h *Harness) Spec(phase qemu.Phase, tp *tpm.Instance, name string) qemu.Spe
 			qemu.CredentialNotifySocket: h.Notify.Credential(),
 			qemu.CredentialMachineID:    h.MachineID,
 		},
-		// User networking has no IMDS at 169.254.169.254, and the image's
-		// hwdb record makes the guest query one in the initrd and again
-		// in the host system, each failing after a network timeout
-		// (~45 s) before vm-sysinstall.service and READY=1 may proceed.
-		// Until the network e2e serves a real IMDS, the IMDS logic is
-		// switched off (systemd-imds-generator(8) systemd.imds=).
-		KernelCmdlineExtra: kernelCmdlineExtra,
-		VsockCID:           h.CID,
-		TPMSocket:          tp.SocketPath(),
-		OVMFCode:           h.OVMFCode,
-		OVMFVars:           h.OVMFVars,
+		// User networking has no IMDS at 169.254.169.254. The harness
+		// boots the image as a machine vm-manager did not start, as `make
+		// -C images smoke-boot` does: under another SMBIOS vendor the
+		// image's hwdb record does not match, so no IMDS unit runs, and
+		// the attestation units, the layer keyring's IMDS part and
+		// vm-kubernetes.service skip themselves. The image has no kernel
+		// command line switch for that (images/README.md).
+		SMBIOS:    qemu.SMBIOS{Manufacturer: harnessVendor},
+		VsockCID:  h.CID,
+		TPMSocket: tp.SocketPath(),
+		OVMFCode:  h.OVMFCode,
+		OVMFVars:  h.OVMFVars,
 		// What vm-manager passes: the runtime writes the image's
 		// certificate into db before every start, which the image's IPE
 		// policy needs (images/README.md, IPE).

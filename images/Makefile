@@ -12,11 +12,9 @@
 #   make ignition                            Ignition binary for the initrd (cached)
 #   make agent                               vm-agent binary for base and initrd (make -C .. agent)
 #   make e2e-sysext                          the e2e tests' firmware sysext, base tree is reused
-#   make PROFILE=debug base smoke-boot       root autologin, empty root password
 #   make clean                               drop build/ (keys/ are kept)
 
 MKOSI    ?= mkosi
-PROFILE  ?=
 IMAGE_ID := giantswarm-vm-base
 VERSION  := $(strip $(shell cat mkosi.version))
 BUILD    := build
@@ -114,8 +112,6 @@ LAYER_TREE := $(BUILD)/layer/tree
 LAYER_DST  := $(LAYER_TREE)/usr/lib/vm-manager/layer-certificates/giantswarm.crt
 export LAYER_CERT
 
-MKOSI_ARGS := $(if $(PROFILE),--profile=$(PROFILE))
-
 .PHONY: all keys ignition agent layer-certificate images base kubernetes kubernetes-all kubernetes-packages containerd cni cni-all cni-plugins e2e-sysext verify verify-base verify-kubernetes verify-cni smoke-boot clean summary
 
 # `images` builds the default Kubernetes version and CNI release; the other
@@ -163,9 +159,9 @@ FORCE:
 define mkosi-ipe
 	rm -f $(IPE_P7B) $(IPE_DIR)/roothash
 	mkdir -p $(IPE_TREE)
-	$(MKOSI) $(MKOSI_ARGS) --force build
+	$(MKOSI) --force build
 	$(SCRIPTS)/sign-ipe-policy $(IPE_POLICY) $(VERSION) $(ROOTHASH) $(KEYS) $(IPE_DIR)
-	$(MKOSI) $(MKOSI_ARGS) $(1) --force build
+	$(MKOSI) $(1) --force build
 	test "$$(tr -d '\n' <$(IPE_DIR)/roothash)" = "$$(tr -d '\n' <$(ROOTHASH))" || \
 		{ echo "mkosi-ipe: the second run built root $$(cat $(ROOTHASH)), the IPE policy names $$(cat $(IPE_DIR)/roothash): the root is not reproducible" >&2; exit 1; }
 endef
@@ -215,7 +211,7 @@ base: keys layer-certificate ignition agent
 # removed by hand, other versions stay.
 kubernetes: keys kubernetes-packages containerd
 	rm -f $(BUILD)/kubernetes_$(KUBERNETES_VERSION) $(BUILD)/kubernetes_$(KUBERNETES_VERSION).*
-	$(MKOSI) $(MKOSI_ARGS) $(KUBERNETES_MKOSI_ARGS) --format=none --bootable=no --dependency=kubernetes build
+	$(MKOSI) $(KUBERNETES_MKOSI_ARGS) --format=none --bootable=no --dependency=kubernetes build
 	$(SCRIPTS)/publish-sysupdate kubernetes $(BUILD) kubernetes $(KUBERNETES_VERSION) $(KEYS)
 
 # build/e2e/ipe-e2e.raw, the test-only sysext e2e/kubernetes_sysext_test.go
@@ -236,7 +232,7 @@ kubernetes-%:
 # reused, the previous build of this release removed by hand.
 cni: keys cni-plugins
 	rm -f $(BUILD)/cni_$(CNI_VERSION) $(BUILD)/cni_$(CNI_VERSION).*
-	$(MKOSI) $(MKOSI_ARGS) --format=none --bootable=no --dependency=cni build
+	$(MKOSI) --format=none --bootable=no --dependency=cni build
 	$(SCRIPTS)/publish-sysupdate cni $(BUILD) cni $(CNI_VERSION) $(KEYS)
 
 # Every release of CNI_VERSIONS, published side by side.
@@ -263,12 +259,12 @@ verify-cni:
 
 # Headless boot with a vTPM; console log in $(BUILD)/smoke.log.
 smoke-boot:
-	$(SCRIPTS)/smoke-boot $(BUILD) $(IMAGE_ID) $(VERSION) "$(PROFILE)"
+	$(SCRIPTS)/smoke-boot $(BUILD) $(IMAGE_ID) $(VERSION)
 
 # All images, the sysexts for $(KUBERNETES_VERSION) and $(CNI_VERSION).
 summary: kubernetes-packages containerd
-	$(MKOSI) $(MKOSI_ARGS) $(KUBERNETES_MKOSI_ARGS) --dependency=kubernetes --dependency=cni summary
+	$(MKOSI) $(KUBERNETES_MKOSI_ARGS) --dependency=kubernetes --dependency=cni summary
 
 clean:
-	-$(MKOSI) $(MKOSI_ARGS) clean
+	-$(MKOSI) clean
 	rm -rf $(BUILD)

@@ -203,8 +203,8 @@ Phase B, installed boot (every boot from now on):
    contract). A rejected quote fails the unit visibly (exit 2) but not the boot: with
    `require_attestation` the fetch stage times out into `emergency.target`, without it
    user-data was released when the boot started and the verdict is on record only. The
-   unit is skipped on the installer boot, with `systemd.imds=no` and outside vm-manager
-   (`ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)`). Proven by
+   unit is skipped on the installer boot and outside vm-manager
+   (`ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)`), never by a kernel command line switch. Proven by
    `e2e/attestation_test.go`: verified quote, user-data applied by Ignition; a boot on
    `OVMF_CODE.secboot.4m.fd` rejected with a golden mismatch on PCR 0 and 7 and gated.
 6. Ignition (first boot only: `ignition.firstboot` on the cmdline) fetches the Ignition

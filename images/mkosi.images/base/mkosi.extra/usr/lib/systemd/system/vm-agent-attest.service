@@ -15,9 +15,9 @@
 Description=Attest the running system to vm-manager (TPM quote incl. PCR 13)
 Documentation=https://github.com/giantswarm/vm-manager/blob/main/images/README.md
 # Same gates as vm-kubernetes.service and the initrd stage: no installer boot,
-# no boot with systemd.imds=no, only a VM vm-manager started (SMBIOS vendor).
+# only a VM vm-manager started (the SMBIOS vendor its QEMU sets, which nothing
+# in the guest can change). No kernel command line switch skips it.
 ConditionCredential=!vm.install-target
-ConditionKernelCommandLine=!systemd.imds=no
 ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)
 Wants=network-online.target
 After=network-online.target systemd-imds-import.service systemd-tpm2-setup.service

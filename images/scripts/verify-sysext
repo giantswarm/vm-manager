@@ -171,7 +171,7 @@ assert [(x["platform"], x["snapshotter"], x["differ"]) for x in u] == [("linux/a
                 ' -- "$tmp/root" "$base" "$ext" "$name" >| "$tmp/merge.txt" 2>&1 || fail "merge onto the base tree failed: $(tail -3 "$tmp/merge.txt" | tr '\n' ' ')"
                 ok "systemd-sysext merged $name onto the base tree ($(/usr/bin/grep -m1 '^/usr' "$tmp/merge.txt" | tr -s ' ')); systemd-analyze verify is clean"
         else
-                echo "verify-sysext $component: skip: unprivileged user namespaces unavailable, merge test not run"
+                fail "unprivileged user namespaces unavailable: the merge test cannot run, and no sysext is verified without it"
         fi
 }
 
@@ -234,7 +234,7 @@ content_cni() {
                 ' -- "$tmp/root" "$base" "$ext" "$name" "${found[@]}" >| "$tmp/merge.txt" 2>&1 || fail "merge onto the base tree failed: $(tail -3 "$tmp/merge.txt" | tr '\n' ' ')"
                 ok "systemd-sysext merged $name onto the base tree ($(/usr/bin/grep -m1 '^/usr' "$tmp/merge.txt" | tr -s ' '))"
         else
-                echo "verify-sysext $component: skip: unprivileged user namespaces unavailable, merge test not run"
+                fail "unprivileged user namespaces unavailable: the merge test cannot run, and no sysext is verified without it"
         fi
 }
 

@@ -92,7 +92,6 @@ done
 served=0
 if systemd-analyze condition \
         'ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)' \
-        'ConditionKernelCommandLine=!systemd.imds=no' \
         'ConditionCredential=!vm.install-target' >/dev/null 2>&1; then
         if /usr/lib/systemd/systemd-imds /layer-certificates >"$work/served" 2>"$work/imds.err"; then
                 split_pem "$work/served"

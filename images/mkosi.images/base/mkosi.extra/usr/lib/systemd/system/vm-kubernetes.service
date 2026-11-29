@@ -3,11 +3,10 @@ Description=Pull, activate and measure the Kubernetes sysext
 Documentation=man:systemd-sysupdate(8) man:systemd-sysext(8) man:systemd-pcrphase.service(8)
 # The installer boot (vm.install-target credential set) copies the OS to the
 # target disk and reboots; the sysext is pulled by the installed system, onto
-# its var partition. systemd.imds=no on the kernel command line switches the
-# IMDS logic off (systemd-imds-generator(8)); without it systemd-imds would
-# socket-activate systemd-imdsd and wait on an address nobody serves.
+# its var partition. Only a VM vm-manager started has an IMDS to pull from
+# (the SMBIOS vendor its QEMU sets, as the attestation units check).
 ConditionCredential=!vm.install-target
-ConditionKernelCommandLine=!systemd.imds=no
+ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)
 Wants=network-online.target
 # The IMDS answers once the network is up and systemd-imds-import.service has
 # talked to it; systemd-sysext.service merged whatever /var/lib/extensions

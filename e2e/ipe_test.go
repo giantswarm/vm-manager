@@ -74,7 +74,7 @@ func TestIPE(t *testing.T) {
 	t.Logf("platform keyring:\n%s", sh("keyctl show %:.platform"))
 	assert.Contains(t, sh("keyctl show %:.platform"), "asymmetric", "the image certificate on the platform keyring")
 	assert.Contains(t, sh("dmsetup table root"), "root_hash_sig_key_desc", "the root's verity device carries its signature, verified by the kernel")
-	// No IMDS (systemd.imds=no): the initrd enrolled the image's Giant Swarm
+	// No IMDS (not vm-manager's SMBIOS vendor): the initrd enrolled the image's Giant Swarm
 	// layer certificate alone and sealed the keyring.
 	assertLayerKeyring(t, sh, gsLayerCertificateCN)
 

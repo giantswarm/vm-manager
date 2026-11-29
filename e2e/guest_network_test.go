@@ -48,10 +48,13 @@ func assertGuestNetworkSurface(ctx context.Context, t *testing.T, g *guest) {
 	assert.Equal(t, "disabled", g.sh(ctx, "systemctl is-enabled sshd.service || true"), "sshd.service would listen on TCP 22")
 	assert.Equal(t, "active", g.sh(ctx, "systemctl is-active sshd-vsock.socket || true"), "systemd-ssh-generator's AF_VSOCK socket")
 	assert.Contains(t, g.sh(ctx, "systemctl show sshd-vsock.socket -p Listen --value"), "vsock::22", "the socket sshd answers on")
+	assert.Equal(t, "masked", g.sh(ctx, "systemctl show sshd-unix-local.socket -p LoadState --value"), "no local AF_UNIX sshd")
+	assert.NotContains(t, g.sh(ctx, "systemctl show sshd@.service -p ExecStart --value"), "ephemeral", "sshd reads no key from a credential")
 	// sshd -T prints the effective configuration, keys in sshd_config's
 	// spelling or in lower case depending on the release.
 	config := strings.ToLower(g.sh(ctx, "sshd -T"))
-	for _, want := range []string{"passwordauthentication no", "kbdinteractiveauthentication no"} {
+	for _, want := range []string{"passwordauthentication no", "kbdinteractiveauthentication no", "allowusers root",
+		"authenticationmethods publickey", "authorizedkeyscommand none", "disableforwarding yes", "permittunnel no", "permittty no"} {
 		assert.Contains(t, config, want, "sshd -T")
 	}
 	resolve := g.sh(ctx, "resolvectl status --no-pager | grep -m1 Protocols")

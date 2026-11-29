@@ -119,6 +119,10 @@ done
 [[ "$(is_enabled systemd-homed.service)" != enabled ]] || fail "systemd-homed.service should be disabled"
 # sshd answers on systemd-ssh-generator's AF_VSOCK socket only.
 [[ "$(is_enabled sshd.service)" != enabled ]] || fail "sshd.service is enabled: sshd would listen on TCP 22"
+# No login and no shell (scripts/no-login), no local AF_UNIX sshd.
+for u in debug-shell.service getty@.service autovt@.service serial-getty@.service console-getty.service sshd-unix-local.socket; do
+        [[ "$(is_enabled "$u")" == masked ]] || fail "$u is not masked in the root"
+done
 ok "vm-sysinstall.service enabled, systemd-sysinstall.service masked, sysupdate timer off, sshd.service off"
 [[ -s "$tmp/root/etc/systemd/import-pubring.pgp" ]] || fail "/etc/systemd/import-pubring.pgp missing"
 cmp -s "$tmp/root/etc/systemd/import-pubring.pgp" "$keys/import-pubring.pgp" || fail "import-pubring.pgp differs from $keys"
@@ -164,6 +168,12 @@ ok "vm-imds-filter.service enabled, /usr/bin/nft in the image, imds-filter.nft r
 
 # 6. Initrd: networkd + imdsd + generator + our hwdb record.
 zstd -dc "$initrd" 2>/dev/null | cpio -t 2>/dev/null >| "$tmp/initrd.lst" || true
+# No login and no shell in the initrd either: the masks of scripts/no-login and
+# the emergency and rescue drop-ins that run no shell.
+for f in etc/systemd/system/debug-shell.service etc/systemd/system/serial-getty@.service \
+         usr/lib/systemd/system/emergency.service.d/10-vm-manager.conf usr/lib/systemd/system/rescue.service.d/10-vm-manager.conf; do
+        /usr/bin/grep -qx "$f" "$tmp/initrd.lst" || fail "initrd lacks $f"
+done
 for f in usr/lib/systemd/systemd-networkd usr/lib/systemd/systemd-imdsd usr/lib/systemd/systemd-imds \
          usr/lib/systemd/system-generators/systemd-imds-generator \
          usr/lib/systemd/system/systemd-imdsd.socket usr/lib/systemd/system/systemd-imds-early-network.service \

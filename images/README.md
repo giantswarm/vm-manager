@@ -14,7 +14,6 @@ make -C images                                 # keys, base image + kubernetes a
 make -C images keys base verify-base smoke-boot  # base-only cycle (~5 min cold, ~1 min warm)
 make -C images kubernetes verify-kubernetes    # sysext only, base tree reused (~20 s warm)
 make -C images cni verify-cni                  # CNI sysext only (CNI_VERSION), base tree reused
-make -C images PROFILE=debug base smoke-boot   # root autologin + empty root password
 make -C images clean                           # drop build/, keep keys/
 ```
 
@@ -27,7 +26,6 @@ make -C images clean                           # drop build/, keep keys/
 | `mkosi.images/kubernetes/` | the Kubernetes sysext (`Format=sysext`, `Overlay=yes`): package list (`kubeadm=%v kubelet=%v kubectl=%v`, pinned to the image version), `mkosi.version` (executable: prints `KUBERNETES_VERSION` from the Makefile, so one configuration builds every listed release), `mkosi.extra/` (drop-ins, containerd.toml, sysctl, tmpfiles, preset), `mkosi.postinst` (version guard, drops `/opt`, seeds extension-release) |
 | `mkosi.repart/` | partition definitions of the *base image*: ESP 256M, erofs root (zstd), verity hash, verity signature |
 | `mkosi.initrd.conf/` | additions to mkosi's default initrd (`InitrdProfiles=network`): the giantswarm hwdb record compiled into the initrd's `hwdb.bin`, a `systemd-repart.service` drop-in, `persistent-etc.service` with its script `usr/lib/vm-manager/persistent-etc` (see [Persistent state](#persistent-state)), the Ignition binary (`ExtraTrees=../build/ignition/tree`) and the `ignition-*` units, see [Ignition](#ignition) |
-| `mkosi.profiles/debug/` | `Autologin=yes`, `RootPassword=hashed:` (unlocked, empty) for local iteration; the default build has neither |
 | `mkosi.version` | `ImageVersion=` (0.1.0). Bump it per release; sysupdate orders versions with `strverscmp`. It is the IPE policy's version too |
 | `ipe/giantswarm-vm.policy` | the IPE policy, generated for the root's verity root hash and signed between the two mkosi runs of `make base`/`images` into `build/ipe/tree/usr/lib/vm-manager/ipe/giantswarm-vm.p7b` for the initrd (see [IPE](#ipe)) |
 | `scripts/` | `gen-keys`, `build-ignition` (pinned upstream tag into `build/ignition/`), `fetch-kubernetes-packages` (one release's kubeadm/kubelet/kubectl from the Arch Linux Archive into `build/pkgs/<kv>/`, signatures checked), `hwdb-update` (mkosi postinst), `publish-sysupdate <component>` (accumulates versions), `sign-ipe-policy` (the IPE policy for a root hash, with the verity key), `fetch-containerd` (the pinned containerd release of the Giant Swarm line, digest-checked, into `build/containerd/tree/`), `fetch-cni-plugins` (one CNI release's plugins, exported by digest from the image its `cni/<name>` entry pins, staged with `cni.extra/<name>/` into `build/cni/tree/`), `build-e2e-sysext` (the e2e tests' signed firmware sysext into `build/e2e/`), `verify` (base), `verify-sysext <component>` (every published version of `kubernetes` or `cni`), `smoke-boot` |
@@ -138,7 +136,7 @@ cache, `make images verify` (everything, warm) ~30 s.
   pulls `kubernetes_@v.raw` into `/var/lib/extensions/` from `.../sysupdate/kubernetes/`
   (`Verify=yes`, key in `/etc/systemd/import-pubring.pgp`). `systemd-sysupdate.timer` stays off.
 - `vm-kubernetes.service` (enabled, `ConditionCredential=!vm.install-target`,
-  `ConditionKernelCommandLine=!systemd.imds=no`,
+  `ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)`,
   `After=network-online.target systemd-imds-import.service systemd-sysext.service
   systemd-tpm2-setup.service`, wanted by `multi-user.target` so `READY=1` waits for it)
   runs `/usr/lib/vm-manager/kubernetes` once per boot: reads `/kubernetes-version` from
@@ -156,11 +154,33 @@ cache, `make images verify` (everything, warm) ~30 s.
 - sshd answers on AF_VSOCK only: `systemd-ssh-generator` binds vsock port 22
   (`sshd-vsock.socket`) to Arch's per-connection `sshd@.service`, and `exec_vm` dials it
   on the VM's vsock CID from the host. `sshd.service`, which would listen on TCP 22 of
-  every address, reachable from every pod and peer VM, stays disabled.
-  `/etc/ssh/sshd_config.d/10-vm-manager.conf` sets `PasswordAuthentication no` and
-  `KbdInteractiveAuthentication no` (root's password is locked; vm-manager's per-VM key
-  is the way in). A person reaches a guest with `ssh -i <state-dir>/vms/<id>/ssh_key
-  root@vsock/<cid>` from the host.
+  every address, reachable from every pod and peer VM, stays disabled, and the
+  generator's AF_UNIX socket for local logins (`sshd-unix-local.socket`) is masked.
+  What root ssh keeps is what `exec_vm` needs, a command as root with vm-manager's per-VM
+  key, and nothing else (`/etc/ssh/sshd_config.d/10-vm-manager.conf`):
+  - `AllowUsers root`, `PermitRootLogin prohibit-password`, `AuthenticationMethods
+    publickey`: `exec_vm` runs as root and authenticates with the key alone.
+  - `AuthorizedKeysFile .ssh/authorized_keys` and `AuthorizedKeysCommand none`: root's
+    keys are the file that the `ssh.authorized_keys.root` credential vm-manager passes
+    fills; systemd's userdb drop-in would read user records too. `sshd@.service.d/
+    10-vm-manager.conf` runs `sshd -i` without Arch's extra key file from the
+    `ssh.ephemeral-authorized_keys-all` credential, which a kernel command line could set.
+  - `PasswordAuthentication no`, `KbdInteractiveAuthentication no`: root's password is
+    locked; nothing asks for one.
+  - `DisableForwarding yes`, `PermitTunnel no`, `PermitTTY no`, `PermitUserRC no`,
+    `PermitUserEnvironment no`: `exec_vm` runs one command and reads its output, without
+    a terminal, forwarding or client environment.
+
+  A person reaches a guest the same way, `ssh -i <state-dir>/vms/<id>/ssh_key
+  root@vsock/<cid> <command>` from the host, without a terminal.
+- No login and no shell (`scripts/no-login`, in the root and the initrd): the gettys of
+  the serial console and the VTs and `debug-shell.service` (`systemd.debug_shell`) are
+  masked. `emergency.service` and `rescue.service` keep their place, but their drop-ins
+  (`emergency.service.d`, `rescue.service.d`) start no shell: the unit says why the boot
+  stopped, and `emergency.target` stays the fail-closed halt of the initrd's security
+  units. Root reaches a running node through `exec_vm` alone. What the kernel command line
+  of a loader entry can still ask for while Secure Boot is off (`init=`, `systemd.crash_shell`)
+  is the subject of [IPE](#ipe), "The kernel command line of a later boot".
 - `resolved.conf.d/10-vm-manager.conf` (root and initrd): `LLMNR=no` and `MulticastDNS=no`.
   systemd-resolved would otherwise answer and trust multicast names from every peer VM
   and pod on UDP and TCP 5355 and UDP 5353. DNS comes from the network's DHCP server.
@@ -300,10 +320,11 @@ matches `enter-initrd:leave-initrd:sysinit:ready`. `vm-kubernetes.service` measu
 sysext into PCR 13 before the ready quote.
 
 Conditions, the same on both units: `ConditionCredential=!vm.install-target` (the
-installer boot has nothing to attest), `ConditionKernelCommandLine=!systemd.imds=no`
-(no IMDS) and `ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)`, the SMBIOS
-vendor vm-manager sets and the hwdb record keys on: a boot of the image elsewhere
-(`make smoke-boot`, `mkosi vm`) skips the units instead of waiting `--timeout` for an
+installer boot has nothing to attest) and `ConditionFirmware=smbios-field(sys_vendor =
+GiantSwarm)`, the SMBIOS vendor vm-manager sets and the hwdb record keys on, which nothing
+in the guest can change. No kernel command line switch skips them: a boot that does not
+attest earns no user-data. A boot of the image elsewhere
+(`make smoke-boot`, `mkosi vm`, the e2e tests that drive QEMU directly) skips the units instead of waiting `--timeout` for an
 IMDS nobody serves.
 
 Exit codes and failure: the agent exits 0 when the verifier accepted the quote, 2 when
@@ -600,10 +621,8 @@ with the version the VM was created with (`create_vm` accepts only a version the
 lists, the newest is the default). `vm-kubernetes.service` (base image, enabled, `WantedBy=multi-user.target`,
 `After=network-online.target systemd-imds-import.service systemd-sysext.service
 systemd-tpm2-setup.service`, skipped on the installer boot by
-`ConditionCredential=!vm.install-target` and on a boot with `systemd.imds=no` on the
-kernel command line by `ConditionKernelCommandLine=`, the switch systemd-imds-generator
-honours; without it `systemd-imds` would socket-activate `systemd-imdsd` against an
-address nobody serves, as the harness-driven `TestInstallBoot` showed) runs
+`ConditionCredential=!vm.install-target` and outside vm-manager by
+`ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)`, as the attestation units are) runs
 `/usr/lib/vm-manager/kubernetes` once per boot:
 
 1. `systemd-imds /kubernetes-version`. `KeyNotFound` (VM without a Kubernetes version,
@@ -977,7 +996,7 @@ runs `/usr/lib/vm-manager/layer-keyring` with `keyctl` (keyutils), `openssl`,
    (`/usr/lib/vm-manager/layer-certificates/giantswarm.crt`). It is part of the UKI, so PCR 11
    covers it, and it is not measured into PCR 15.
 2. On a vm-manager boot (the conditions of `vm-agent-attest.service`: SMBIOS vendor
-   GiantSwarm, no `systemd.imds=no`, not the installer boot) it reads the installation's
+   GiantSwarm, not the installer boot) it reads the installation's
    certificates from the IMDS (`/layer-certificates`, the `layer_certificates` of `create_vm`
    in their order; none when unset) and, for each in order, converts it to DER, adds it to
    `.dm-verity` and extends PCR 15 with `layer-certificate:<lowercase hex sha256 of the DER>`.
@@ -1112,8 +1131,8 @@ VM. Three boot credentials: a fixed `system.machine_id` and a
 `systemd.extra-unit.*`/`systemd.unit-dropin.*` pair that, after `systemctl
 is-system-running --wait`, prints the IPE policy's state to the console and powers the VM
 off. `timeout 180`, console in `build/smoke.log`, asserts the policy active and
-enforcing and `Reached target Multi-User System` (or a `login:` prompt with
-`PROFILE=debug`).
+enforcing and `Reached target Multi-User System`. There is no build with a login: the
+console shows the boot, and nothing on it asks for a password.
 
 ## How vm-manager boots this image
 

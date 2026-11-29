@@ -16,3 +16,11 @@ ln -sfn ../run/systemd/resolve/stub-resolv.conf "$BUILDROOT/etc/resolv.conf"
 # (mkosi applies presets in every image). Masks survive preset-all, so the
 # stock interactive installer is masked here; vm-sysinstall.service replaces it.
 systemctl --root="$BUILDROOT" mask systemd-sysinstall.service
+
+# No login and no shell (the initrd runs the same script).
+"$SRCDIR/scripts/no-login"
+
+# sshd answers on AF_VSOCK alone, where exec_vm dials it. systemd-ssh-generator
+# also binds an AF_UNIX socket for local logins, which nothing uses; its unit is
+# generated at boot, so the mask lives in /etc, which generators yield to.
+systemctl --root="$BUILDROOT" mask sshd-unix-local.socket
