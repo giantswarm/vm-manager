@@ -381,9 +381,17 @@ The repo-owned `guest-image` job in [`.circleci/custom.yml`](../.circleci/custom
 the guest image on the tag (mkosi in a privileged archlinux container on a machine executor,
 `hack/guest-image-build.sh`) and publishes it as the OCI artifact
 `gsoci.azurecr.io/giantswarm/vm-manager-guest-image:<version>` with `vm-manager image push`
-([`pkg/guestimage`](../pkg/guestimage)); the chart's `guestImage.tag` defaults to its
-appVersion, so a release is complete when that job is green (the image build takes about 30
-minutes on a cold cache). **GitHub Actions** tests what CircleCI cannot run: the guest
+([`pkg/guestimage`](../pkg/guestimage)), signs it at its digest (cosign keyless, the
+architect orb's `cosign-sign-verify`) and persists that digest to the workspace as
+`helm/vm-manager/guest-image.digest`. The generated `push-chart-release` waits for the job
+(`gen.ci.chartReleaseGateJob` in giantswarm/github) and attaches the workspace before it
+packages the chart, so a released chart pulls the signed digest; without the file (branch
+builds) it pulls `guestImage.tag`, the appVersion by default. A release is complete when
+that job is green (the image build takes about 30 minutes on a cold cache).
+`vm-manager image pull` verifies the release's signature
+(`pkg/guestimage/signature.go`: `ReleaseIdentity`, sigstore-go, the trust root from
+Sigstore's TUF repository); its tests verify the 0.29.3 release's own bundle offline
+(`pkg/guestimage/testdata`). **GitHub Actions** tests what CircleCI cannot run: the guest
 image build for the KVM boot tests on the runners' nested virtualization. The
 devctl-generated `zz_generated.*` workflows add pre-commit (with the chart schema and
 README hooks), the values-schema check, gitleaks, semantic PR titles and the release

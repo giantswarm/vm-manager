@@ -1,0 +1,149 @@
+package guestimage
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"regexp"
+	"testing"
+
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"oras.land/oras-go/v2/registry/remote"
+)
+
+// The release fixture is the 0.29.3 guest image's manifest, the referrer
+// that carries its signature and the Sigstore bundle, as the release
+// pipeline published them, and the public-good trust root of that day. The
+// bundle carries its own transparency log proof, so it verifies offline.
+const (
+	releaseFixture = "testdata/release-0.29.3"
+	releaseDigest  = "sha256:fcb893346052e90f333d228009fa6ad45c0b47910e133ef0244620bdf922fa52"
+	releaseTag     = "0.29.3"
+)
+
+func releaseTrust(t *testing.T) root.TrustedMaterial {
+	t.Helper()
+	tr, err := root.NewTrustedRootFromPath(filepath.Join(releaseFixture, "trusted_root.json"))
+	require.NoError(t, err)
+	return tr
+}
+
+// pushRelease puts the release fixture into a test registry: the manifest
+// (its layers are not needed to verify it), the referrer and the bundle.
+// It returns the repository with the reference set to tag.
+func pushRelease(t *testing.T, tag string) *remote.Repository {
+	t.Helper()
+	ctx := context.Background()
+	repo, err := remote.NewRepository(testRegistry(t) + "/giantswarm/vm-manager-guest-image:" + tag)
+	require.NoError(t, err)
+	repo.PlainHTTP = true
+	push := func(name, mediaType string, manifest bool) ocispec.Descriptor {
+		raw, err := os.ReadFile(filepath.Join(releaseFixture, name)) // #nosec G304 -- test fixtures
+		require.NoError(t, err)
+		desc := ocispec.Descriptor{MediaType: mediaType, Digest: digest.FromBytes(raw), Size: int64(len(raw))}
+		if manifest {
+			require.NoError(t, repo.Manifests().Push(ctx, desc, bytes.NewReader(raw)))
+		} else {
+			require.NoError(t, repo.Blobs().Push(ctx, desc, bytes.NewReader(raw)))
+		}
+		return desc
+	}
+	push("bundle.sigstore.json", BundleArtifactType, false)
+	m := push("manifest.json", ocispec.MediaTypeImageManifest, true)
+	require.Equal(t, releaseDigest, m.Digest.String())
+	require.NoError(t, repo.Tag(ctx, m, tag))
+	push("referrer.json", ocispec.MediaTypeImageManifest, true)
+	return repo
+}
+
+func releaseDescriptor(t *testing.T, repo *remote.Repository) ocispec.Descriptor {
+	t.Helper()
+	desc, err := repo.Resolve(context.Background(), repo.Reference.Reference)
+	require.NoError(t, err)
+	return desc
+}
+
+func TestVerifyReleaseSignature(t *testing.T) {
+	ctx := context.Background()
+	repo := pushRelease(t, releaseTag)
+	v := &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}
+
+	sig, err := verifySignature(ctx, repo, releaseDescriptor(t, repo), releaseTag, v)
+	require.NoError(t, err, "the release's own signature verifies against the release identity")
+	assert.Equal(t, "https://oidc.circleci.com", sig.Issuer)
+	assert.Equal(t, "refs/tags/v0.29.3", sig.Ref)
+	assert.Regexp(t, ReleaseIdentity.Subject, sig.Subject)
+
+	_, err = verifySignature(ctx, repo, releaseDescriptor(t, repo), "", v)
+	require.NoError(t, err, "by digest, any release tag signs")
+}
+
+func TestVerifyRefusesAnotherRelease(t *testing.T) {
+	// The 0.29.3 artifact under the 0.29.2 tag: a genuine signature, of
+	// another release. A tag that moved to an older (or newer) release is
+	// refused like an unsigned one.
+	repo := pushRelease(t, "0.29.2")
+	_, err := verifySignature(context.Background(), repo, releaseDescriptor(t, repo), "0.29.2",
+		&Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)})
+	require.ErrorIs(t, err, ErrUnverified)
+	assert.ErrorContains(t, err, "signed for refs/tags/v0.29.3, but the reference names tag 0.29.2")
+}
+
+func TestVerifyRefusesAnotherIdentity(t *testing.T) {
+	ctx := context.Background()
+	repo := pushRelease(t, releaseTag)
+	trust := releaseTrust(t)
+	for name, id := range map[string]Identity{
+		"another CircleCI project": {
+			Issuer:  ReleaseIdentity.Issuer,
+			Subject: regexp.MustCompile(`^https://circleci\.com/api/v2/projects/00000000-0000-0000-0000-000000000000/pipeline-definitions/[0-9a-f-]+$`),
+		},
+		"another issuer": {
+			Issuer:  "https://token.actions.githubusercontent.com",
+			Subject: ReleaseIdentity.Subject,
+		},
+		"another repository": {
+			Issuer:           ReleaseIdentity.Issuer,
+			Subject:          ReleaseIdentity.Subject,
+			SourceRepository: "github.com/giantswarm/other",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := verifySignature(ctx, repo, releaseDescriptor(t, repo), releaseTag, &Verification{Identity: &id, TrustedMaterial: trust})
+			require.ErrorIs(t, err, ErrUnverified)
+		})
+	}
+}
+
+func TestPullRefusesUnsigned(t *testing.T) {
+	ctx := context.Background()
+	host := testRegistry(t)
+	ref := host + "/giantswarm/vm-manager-guest-image:0.1.0"
+	_, err := Push(ctx, buildDir(t, "0.1.0"), ref, Options{PlainHTTP: true})
+	require.NoError(t, err)
+
+	dst := filepath.Join(t.TempDir(), "images")
+	_, err = Pull(ctx, ref, dst, Options{PlainHTTP: true, Verification: &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
+	require.ErrorIs(t, err, ErrUnverified)
+	assert.ErrorContains(t, err, "carries no signature")
+	assert.NoDirExists(t, dst, "nothing is written before the signature verified")
+
+	_, err = Pull(ctx, ref, dst, Options{PlainHTTP: true, Verification: &Verification{}})
+	require.NoError(t, err, "a verification without an identity accepts it (--allow-unsigned)")
+}
+
+// TestPullVerifiesBeforeWriting: a pull of the signed release passes the
+// signature check and only then reads the artifact; the fixture has no
+// layers to fetch, so the pull ends there, but past the check.
+func TestPullVerifiesBeforeWriting(t *testing.T) {
+	repo := pushRelease(t, releaseTag)
+	ref := repo.Reference.String()
+	_, err := Pull(context.Background(), ref, filepath.Join(t.TempDir(), "images"), Options{PlainHTTP: true, Verification: &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrUnverified, "the signature verified: %v", err)
+}

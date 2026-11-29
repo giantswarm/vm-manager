@@ -135,6 +135,23 @@ jobs:
             fi
             echo "${GUEST_IMAGE_REPOSITORY}@${digest}" | tee /tmp/.cosign_refs
       - architect/cosign-sign-verify
+      - run:
+          name: Hand the signed digest to the release chart
+          # push-chart-release waits for this job (gen.ci chartReleaseGateJob
+          # in giantswarm/github) and attaches the workspace at its checkout
+          # root before it packages the chart, so the released chart carries
+          # this file and its init container pulls the digest the release
+          # signed (helm/vm-manager/templates/_helpers.tpl). Only after
+          # cosign-sign-verify: the chart never names an unsigned digest.
+          command: |
+            set -euo pipefail
+            digest=$(sed 's/^.*@//' /tmp/.cosign_refs)
+            echo "${digest}" | grep -qx 'sha256:[0-9a-f]\{64\}' || { echo "not a digest: ${digest}" >&2; exit 1; }
+            echo "${digest}" | tee helm/vm-manager/guest-image.digest
+      - persist_to_workspace:
+          root: .
+          paths:
+            - helm/vm-manager/guest-image.digest
       - store_artifacts:
           path: images/build/policy.json
           destination: policy.json

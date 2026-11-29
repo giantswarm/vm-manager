@@ -61,6 +61,9 @@ spec:
             {{- if .Values.guestImage.plainHTTP }}
             - --plain-http
             {{- end }}
+            {{- if .Values.guestImage.allowUnsigned }}
+            - --allow-unsigned
+            {{- end }}
           env:
             {{- /* The CLI's defaults inside the pod are the pod's directories: `vm-manager image golden` over kubectl exec needs no flags. */}}
             - name: VM_MANAGER_STATE_DIR
