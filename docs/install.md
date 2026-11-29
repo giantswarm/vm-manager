@@ -113,13 +113,20 @@ the environment variable named in `vm-manager serve --help`, for example
 # /etc/vm-manager/env
 VM_MANAGER_NETWORK_SUBNET=192.168.127.0/24
 VM_MANAGER_BOOT_TIMEOUT=6m
-# VM_MANAGER_OAUTH_ENABLED=true and the DEX_* / OAUTH_TRUSTED_AUDIENCES variables, see README "Identity"
+# Required: the identity provider, see README "Identity". serve does not start without it.
+VM_MANAGER_OAUTH_BASE_URL=http://127.0.0.1:8080
+DEX_ISSUER_URL=https://dex.example.com
+DEX_CLIENT_ID=agent-platform
+DEX_CLIENT_SECRET=...
+OAUTH_TRUSTED_AUDIENCES=agent-platform
 ```
 
 Flags on the command line win over the environment, so `--listen`, `--state-dir` and
 `--image-dir` are fixed by the unit; use a drop-in (`systemctl edit vm-manager`) to change
-them. The listener stays on loopback because the API is anonymous without
-`--enable-oauth`; put a reverse proxy or the OAuth guard in front before exposing it.
+them. Every request but `/healthz` and `/readyz` needs a bearer token, an id_token of
+that provider for a trusted audience: the examples below send it as `$T`
+(`T="Authorization: Bearer <id_token>"`). There is no anonymous mode, on loopback
+neither.
 
 ### VMs survive restarts of the service
 
@@ -161,10 +168,10 @@ reuses it; a second vm-manager on the same state dir fails with "notify port in 
 
 ```sh
 journalctl -u vm-manager -f                  # "vm-manager starting", storage provider, image catalog, default network
-curl -s localhost:8080/healthz               # ok
-curl -s localhost:8080/api/v1/host | jq '{ready, missing, qemu, swtpm, ovmfCode, storageProviders}'
-curl -s localhost:8080/api/v1/images | jq '.[] | {id, version, kubernetesVersions}'
-curl -s localhost:8080/api/v1/networks | jq '.[] | {name, cidr: .spec.cidr, gateway}'
+curl -s localhost:8080/healthz               # ok, the only answer without a token
+curl -s -H "$T" localhost:8080/api/v1/host | jq '{ready, missing, qemu, swtpm, ovmfCode, storageProviders}'
+curl -s -H "$T" localhost:8080/api/v1/images | jq '.[] | {id, version, kubernetesVersions}'
+curl -s -H "$T" localhost:8080/api/v1/networks | jq '.[] | {name, cidr: .spec.cidr, gateway}'
 ```
 
 The log names the storage provider it selected (`systemd` or `file`), the number of
@@ -176,7 +183,7 @@ attached) and restart; a different subnet in the flag is only logged otherwise. 
 network is one call:
 
 ```sh
-curl -s -X POST localhost:8080/api/v1/networks \
+curl -s -H "$T" -X POST localhost:8080/api/v1/networks \
   -d '{"name":"lab","cidr":"192.168.130.0/24","dns_search_domain":"lab.internal"}' | jq .gateway
 ```
 
@@ -194,9 +201,9 @@ host's firmware in its own process, writes the PCRs of its ready quote into the 
 sudo -u vm-manager vm-manager image golden giantswarm-vm-base --image-dir /var/lib/vm-manager/images
 systemctl restart vm-manager
 API=localhost:8080/api/v1
-ID=$(curl -s -X POST $API/vms -d '{"name":"node-1","wait_for":"ready"}' | jq -r .id)
-curl -s $API/vms/$ID | jq '{state, ip, attestation, lastError}'
-curl -s $API/vms/$ID/attestation | jq .          # initrd and ready quote, both verified
+ID=$(curl -s -H "$T" -X POST $API/vms -d '{"name":"node-1","wait_for":"ready"}' | jq -r .id)
+curl -s -H "$T" $API/vms/$ID | jq '{state, ip, attestation, lastError}'
+curl -s -H "$T" $API/vms/$ID/attestation | jq .          # initrd and ready quote, both verified
 ```
 
 `create_vm` with `wait_for: ready` blocks through the installer boot (`installing`, about
@@ -210,11 +217,11 @@ needs write access to the image directory (hence `sudo -u vm-manager`).
 Work with the VM:
 
 ```sh
-curl -s -X POST $API/vms/$ID/exec -d '{"command":["systemctl","is-system-running"]}' | jq .
-curl -s -X POST $API/vms/$ID/forward -d '{"port":22}' | jq .           # 127.0.0.1:<port> on the host
-curl -s "$API/vms/$ID/console?lines=40" | jq -r .console
-curl -s $API/vms/$ID/metrics | jq .host
-curl -s -X DELETE $API/vms/$ID -o /dev/null -w '%{http_code}\n'
+curl -s -H "$T" -X POST $API/vms/$ID/exec -d '{"command":["systemctl","is-system-running"]}' | jq .
+curl -s -H "$T" -X POST $API/vms/$ID/forward -d '{"port":22}' | jq .           # 127.0.0.1:<port> on the host
+curl -s -H "$T" "$API/vms/$ID/console?lines=40" | jq -r .console
+curl -s -H "$T" $API/vms/$ID/metrics | jq .host
+curl -s -H "$T" -X DELETE $API/vms/$ID -o /dev/null -w '%{http_code}\n'
 ```
 
 A VM meant for a Kubernetes cluster gets `kubernetes_version` (the sysext version the
@@ -225,7 +232,7 @@ boot; `e2e/kubernetes_cluster_test.go` is a complete control plane plus worker t
 the API.
 
 The same operations as MCP tools: point an MCP client at `http://127.0.0.1:8080/mcp`
-(streamable HTTP); `development.md` shows the raw `initialize` / `tools/call` exchange
+(streamable HTTP) with the token as its bearer; `development.md` shows the raw `initialize` / `tools/call` exchange
 with curl.
 
 ## Logs and consoles
@@ -238,7 +245,7 @@ with curl.
 | the guest journal | `exec_vm` with `["journalctl","-b","-u","vm-agent-attest.service"]`, `["journalctl","-b","-p","warning"]`, `["systemctl","--failed"]` |
 | attestation verdicts | `GET /api/v1/vms/{id}/attestation` (`get_vm_attestation`); rejected quotes are also on the guest console (`vm-agent-attest.service`) |
 | the guest's last `systemd-report` upload | `GET /api/v1/vms/{id}/report`, summarized by `get_vm_metrics`, as series on `/metrics` |
-| Prometheus | `GET /metrics` (outside the OAuth guard; `--metrics-enabled=false` to turn it off) |
+| Prometheus | `GET /metrics` with a token or the scrape token of `--metrics-token-file`, never without (`--metrics-enabled=false` turns the exposition off) |
 
 State directory layout, all below `/var/lib/vm-manager`:
 
@@ -360,14 +367,21 @@ What the chart renders, and why:
   contents. A guest image from elsewhere carries the values recorded for the container
   image's firmware before its push (`hack/guest-image-golden.sh`), as a release's does.
   `guestImage.enabled: false` fetches nothing (the chart's own install smoke).
-- **OAuth** (`oauth.enabled`) against the platform identity: the issuer, client, client
-  secret and CA fall back to `global.identity.*` and the base URL to `global.domain`, the
-  way model-manager's chart reads them; `oauth.sso.allowPrivateIPs` is deprecated and has no effect; a JWKS host other
-  than the issuer's that resolves to a private address goes in
-  `oauth.sso.allowPrivateIPJWKSHosts`. The Dex client reaches a private address and follows
-  `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` without a setting; `oauth.dex.allowPrivateURLs`
-  is deprecated and has no effect. The trusted audiences are `oauth.trustedAudiences` (default
-  the platform client) plus `muster.mcpServer.auth.requiredAudiences`.
+- **OAuth**, always, against the platform identity: the issuer, client, client secret and
+  CA fall back to `global.identity.*` and the base URL to `global.domain`, the way
+  model-manager's chart reads them; the chart does not render without them, and no value
+  turns the guard off. A JWKS host other than the issuer's that resolves to a private
+  address goes in `oauth.sso.allowPrivateIPJWKSHosts`. The Dex client reaches a private
+  address and follows `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` without a setting. The
+  trusted audiences are `oauth.trustedAudiences` (default the platform client) plus
+  `muster.mcpServer.auth.requiredAudiences`.
+- **The scrape token** (`metrics`): a random token the chart generates once into the
+  Secret `<fullname>-metrics` (kept across upgrades; `metrics.existingSecret` names one of
+  your own, for a renderer without cluster access), mounted for `--metrics-token-file`.
+  `GET /metrics` accepts it besides the OAuth tokens and nothing else does. The
+  ServiceMonitor (`serviceMonitor.enabled`) scrapes with it (`authorization` from that
+  Secret), so the Prometheus Operator, or Alloy, needs to read Secrets in the release
+  namespace.
 - The **muster `MCPServer`** (`muster.mcpServer.enabled`): `streamable-http` to the
   Service, `auth.type: oauth` with `forwardToken: true`, labelled
   `agent-platform.giantswarm.io/tool-group: agent-platform` — the platform's own management

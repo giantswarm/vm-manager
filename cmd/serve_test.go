@@ -25,6 +25,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/imds"
 	"github.com/giantswarm/vm-manager/internal/metrics"
 	"github.com/giantswarm/vm-manager/internal/runtime/seccomp"
+	"github.com/giantswarm/vm-manager/internal/testidp"
 	"github.com/giantswarm/vm-manager/internal/vm"
 )
 
@@ -51,13 +52,22 @@ func TestServeWiring(t *testing.T) {
 }
 
 // TestServeWiringHelper runs serve the way CI does: a fresh state dir, no
-// images, no /dev/kvm and possibly no AF_VSOCK in the kernel. Every component
-// must come up, the default network must exist, and cancelling the context
-// must shut it all down within a few seconds.
+// images, no /dev/kvm and possibly no AF_VSOCK, against an identity provider
+// on a private address. Every component must come up, every route but the
+// probes must refuse a caller without a token and answer the person's
+// id_token, the exposition the scrape token, the default network must exist,
+// and cancelling the context must shut it all down within a few seconds.
 func TestServeWiringHelper(t *testing.T) {
 	if os.Getenv(serveWiringHelperEnv) != "1" {
 		t.Skip("helper process for TestServeWiring")
 	}
+	idp := testidp.ForTest(t)
+	person, err := idp.Token("admin@vm-manager.test", time.Hour)
+	require.NoError(t, err)
+	scrapeFile := filepath.Join(t.TempDir(), "scrape-token")
+	scrape := strings.Repeat("m", 40)
+	require.NoError(t, os.WriteFile(scrapeFile, []byte(scrape+"\n"), 0o600))
+
 	// Unix socket paths below the state dir are length-limited; keep it short.
 	stateDir, err := os.MkdirTemp("", "vmm-serve")
 	require.NoError(t, err)
@@ -79,6 +89,28 @@ func TestServeWiringHelper(t *testing.T) {
 		stopTimeout:             2 * time.Second,
 		metricsEnabled:          true,
 		metricsGuestSeriesLimit: metrics.DefaultMaxGuestSeries,
+		metricsTokenFile:        scrapeFile,
+		oauthBaseURL:            "http://" + addr,
+		oauthProvider:           "dex",
+		dexIssuerURL:            idp.Issuer,
+		dexClientID:             testidp.ClientID,
+		dexClientSecret:         "unused",
+		dexCAFile:               idp.CAFile,
+		oauthTrustedAudiences:   testidp.ClientID,
+	}
+	get := func(path, bearer string) (int, []byte) {
+		req, err := http.NewRequest(http.MethodGet, "http://"+addr+path, nil)
+		require.NoError(t, err)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, nil
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, body
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -87,13 +119,8 @@ func TestServeWiringHelper(t *testing.T) {
 
 	var nets []vm.NetworkInfo
 	up := func() bool {
-		resp, err := http.Get("http://" + addr + api.Prefix + "/networks")
-		if err != nil {
-			return false
-		}
-		defer func() { _ = resp.Body.Close() }()
-		body, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode == http.StatusOK && json.Unmarshal(body, &nets) == nil && len(nets) == 1
+		status, body := get(api.Prefix+"/networks", person)
+		return status == http.StatusOK && json.Unmarshal(body, &nets) == nil && len(nets) == 1
 	}
 	for deadline := time.Now().Add(5 * time.Second); !up(); {
 		select {
@@ -111,21 +138,26 @@ func TestServeWiringHelper(t *testing.T) {
 	assert.Equal(t, "192.168.221.1", nets[0].Gateway)
 	assert.True(t, nets[0].Spec.EnableIMDS, "the default network serves the IMDS")
 
-	resp, err := http.Get("http://" + addr + api.Prefix + "/images")
-	require.NoError(t, err)
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	status, body := get(api.Prefix+"/images", person)
+	assert.Equal(t, http.StatusOK, status)
 	assert.JSONEq(t, "[]", string(body), "an empty image dir is a warning, not an error")
 	assert.DirExists(t, filepath.Join(stateDir, imagesSubdir), "the default image dir is created")
 
-	resp, err = http.Get("http://" + addr + "/metrics")
-	require.NoError(t, err)
-	body, _ = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Contains(t, string(body), `vm_manager_network_leases{network="default"} 0`, "the host collector scrapes the VM service")
-	assert.Contains(t, string(body), `vm_manager_vms{state="ready"} 0`)
+	for _, path := range []string{api.Prefix + "/networks", api.Prefix + "/host", "/metrics"} {
+		status, _ := get(path, "")
+		assert.Equal(t, http.StatusUnauthorized, status, "%s without a token", path)
+	}
+	status, _ = get(api.Prefix+"/networks", scrape)
+	assert.Equal(t, http.StatusUnauthorized, status, "the scrape token opens the exposition only")
+	status, _ = get("/healthz", "")
+	assert.Equal(t, http.StatusOK, status)
+
+	for _, bearer := range []string{scrape, person} {
+		status, body = get("/metrics", bearer)
+		assert.Equal(t, http.StatusOK, status)
+		assert.Contains(t, string(body), `vm_manager_network_leases{network="default"} 0`, "the host collector scrapes the VM service")
+		assert.Contains(t, string(body), `vm_manager_vms{state="ready"} 0`)
+	}
 
 	cancel()
 	select {
@@ -140,12 +172,8 @@ func TestServeWiringHelper(t *testing.T) {
 	ctx, cancel = context.WithCancel(context.Background())
 	go func() { done <- runServe(ctx, o) }()
 	require.Eventually(t, func() bool {
-		resp, err := http.Get("http://" + addr + api.Prefix + "/networks/default")
-		if err != nil {
-			return false
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
+		status, _ := get(api.Prefix+"/networks/default", person)
+		return status == http.StatusOK
 	}, 5*time.Second, 50*time.Millisecond, "serve did not come up again")
 	cancel()
 	require.NoError(t, <-done)
@@ -169,11 +197,34 @@ func TestNewComponentsFailureCleansUp(t *testing.T) {
 
 func TestServeOptionsComplete(t *testing.T) {
 	base := func() *serveOptions {
-		return &serveOptions{stateDir: t.TempDir(), networkSubnet: "10.0.0.0/24", defaultNetwork: "default"}
+		return &serveOptions{stateDir: t.TempDir(), networkSubnet: "10.0.0.0/24", defaultNetwork: "default", metricsEnabled: true,
+			oauthBaseURL: "https://vmm.example.com", dexIssuerURL: "https://dex.example.com", dexClientID: "agent-platform", dexClientSecret: "s"}
 	}
 	o := base()
-	require.NoError(t, o.complete())
+	require.NoError(t, o.completeServe())
 	assert.Equal(t, filepath.Join(o.stateDir, imagesSubdir), o.imageDir)
+
+	// No identity provider, no server: there is no anonymous mode.
+	o = base()
+	o.oauthBaseURL = ""
+	assert.ErrorContains(t, o.completeServe(), "every request needs a token the identity provider issued")
+	assert.NoDirExists(t, filepath.Join(o.stateDir, imagesSubdir), "refused before anything is created")
+	o = base()
+	o.dexClientSecret = ""
+	assert.ErrorContains(t, o.completeServe(), "--dex-client-secret")
+	o = base()
+	o.oauthBaseURL = "http://vmm.example.com"
+	assert.ErrorContains(t, o.completeServe(), "http is allowed for loopback only")
+
+	o = base()
+	o.metricsEnabled, o.metricsTokenFile = false, "/run/secrets/token"
+	assert.ErrorContains(t, o.completeServe(), "--metrics-token-file needs --metrics-enabled")
+
+	// image golden boots VMs with complete alone: it serves nothing, so it
+	// needs no identity provider.
+	o = base()
+	o.oauthBaseURL, o.dexIssuerURL, o.dexClientID, o.dexClientSecret = "", "", "", ""
+	require.NoError(t, o.complete())
 
 	o = base()
 	o.networkSubnet = "nope"
@@ -276,27 +327,17 @@ func TestWarnStaleGolden(t *testing.T) {
 	assert.Empty(t, logs.String(), "no firmware to compare with")
 }
 
-func TestWarnDeprecatedOAuthOptions(t *testing.T) {
-	var logs bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&logs, nil))
-
-	warnDeprecatedOAuthOptions(&serveOptions{dexAllowPrivateIP: true}, log)
-	assert.Equal(t, 1, strings.Count(logs.String(), "level=WARN"), logs.String())
-	assert.Contains(t, logs.String(), "--allow-private-oauth-urls")
-	assert.Contains(t, logs.String(), "NO_PROXY")
-
-	logs.Reset()
-	warnDeprecatedOAuthOptions(&serveOptions{ssoAllowPrivateIPs: true}, log)
-	assert.Equal(t, 1, strings.Count(logs.String(), "level=WARN"), logs.String())
-	assert.Contains(t, logs.String(), "--sso-allow-private-ips (SSO_ALLOW_PRIVATE_IPS) has no effect")
-	assert.Contains(t, logs.String(), "--sso-allow-private-ip-jwks-hosts")
-
-	logs.Reset()
-	warnDeprecatedOAuthOptions(&serveOptions{}, log)
-	assert.Empty(t, logs.String())
-}
-
-func TestAllowPrivateOAuthURLsFlagStillParses(t *testing.T) {
-	cmd := newServeCmd()
-	require.NoError(t, cmd.Flags().Parse([]string{"--allow-private-oauth-urls=true"}))
+// TestRemovedAuthSwitchesAreGone: no flag turns authentication off or
+// loosens it; a configuration that still names one fails to start instead of
+// running with something else than it asked for.
+func TestRemovedAuthSwitchesAreGone(t *testing.T) {
+	for _, flag := range []string{
+		"--enable-oauth=false",
+		"--allow-public-client-registration=true",
+		"--allow-private-oauth-urls=true",
+		"--sso-allow-private-ips=true",
+	} {
+		cmd := newServeCmd()
+		assert.ErrorContains(t, cmd.Flags().Parse([]string{flag}), "unknown flag", flag)
+	}
 }

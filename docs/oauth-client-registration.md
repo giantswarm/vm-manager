@@ -1,16 +1,18 @@
 # OAuth client registration
 
-CIMD (Client ID Metadata Documents) is enabled whenever OAuth is enabled.
-The application explicitly enables the existing mcp-oauth CIMD implementation.
+vm-manager is always an OAuth resource server; there is no anonymous mode.
+CIMD (Client ID Metadata Documents) is always enabled: the application explicitly
+enables the existing mcp-oauth CIMD implementation.
 Discovery advertises `client_id_metadata_document_supported: true` while enabled.
 Unfamiliar clients require the library's default browser-bound consent before
 the upstream login. No trusted-client or consent bypass is configured by default.
 
 Prefer pre-registration for known clients and CIMD for unfamiliar clients.
 [MCP 2026-07-28 deprecates Dynamic Client Registration (DCR)](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration#dynamic-client-registration).
-DCR remains a compatibility fallback: its configuration, registration endpoint
-and conditional discovery advertisement continue to work. Enabling CIMD does
-not open unauthenticated DCR. Keep the existing registration access controls.
+DCR is closed: vm-manager configures no initial access token and no trusted
+registration allowlist, and no setting accepts unauthenticated registration, so
+`/oauth/register` refuses every request. Clients identify themselves by CIMD, or
+forward the platform's id_token as muster and the portal do.
 The [specification's deprecated registry](https://modelcontextprotocol.io/specification/2026-07-28/deprecated)
 allows removal in the first specification revision released on or after
 2027-07-28. This is not a scheduled mcp-oauth removal date.

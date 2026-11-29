@@ -1,6 +1,6 @@
-// Package server assembles the single HTTP listener: health endpoints, the
-// Prometheus exposition, the REST API, and the MCP streamable-HTTP endpoint
-// (the latter two optionally behind OAuth).
+// Package server assembles the single HTTP listener: health endpoints, and
+// behind OAuth the REST API, the MCP streamable-HTTP endpoint and the
+// Prometheus exposition.
 package server
 
 import (
@@ -21,34 +21,73 @@ import (
 type Config struct {
 	Addr    string
 	MCPPath string
-	// OAuth, when set, makes the server an OAuth 2.1 resource server: the MCP
-	// endpoint and the REST API require a bearer token the platform IdP
-	// issued (forwarded by muster / sent by the portal) or this server's own,
-	// and every call carries the caller's identity. Off: anonymous — only for
-	// a listener nothing but a trusted proxy or the local user can reach.
-	OAuth *OAuthConfig
-	// Metrics, when set, is served at GET /metrics outside the OAuth guard
-	// like the probes: Prometheus scrapers do not do OAuth flows, and the
-	// exposition holds no secrets (VM ids, names, states, counters).
-	// Operators who need it private firewall the path or disable it with
-	// --metrics-enabled=false.
+	// OAuth makes the server an OAuth 2.1 resource server, always: the MCP
+	// endpoint, the REST API and the exposition require a bearer token the
+	// platform IdP issued (forwarded by muster / sent by the portal) or this
+	// server's own, and every call carries the caller's identity.
+	OAuth OAuthConfig
+	// Metrics, when set, is served at GET /metrics behind the same guard as
+	// the API: the exposition names every VM. A Prometheus scrapes it with a
+	// token of its own (MetricsTokenFile) or an OAuth token.
 	Metrics http.Handler
+	// MetricsTokenFile names a file holding the scrape token, a bearer that
+	// GET /metrics accepts besides the OAuth tokens and nothing else does.
+	// Empty: the exposition takes OAuth tokens only.
+	MetricsTokenFile string
 }
 
 // Server is the assembled HTTP server.
 type Server struct {
-	http  *http.Server
-	oauth *oauthRuntime
-	log   *slog.Logger
+	http   *http.Server
+	auth   authenticator
+	scrape *scrapeToken
+	log    *slog.Logger
 }
 
-// New builds the server.
+// authenticator admits a request that carries a validated bearer token,
+// with the caller on its context, and refuses everything else with 401.
+type authenticator interface {
+	// register mounts the authorization server's own endpoints (metadata,
+	// authorize, token, callback, registration, revocation, introspection).
+	register(mux *http.ServeMux)
+	protect(next http.Handler) http.Handler
+	shutdown(ctx context.Context)
+}
+
+// New builds the server with the OAuth resource server cfg.OAuth configures.
 func New(cfg Config, svc api.Services, mcpSrv *mcpserver.MCPServer, log *slog.Logger) (*Server, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	o, err := newOAuth(cfg.OAuth, mcpPath(cfg), log)
+	if err != nil {
+		return nil, err
+	}
+	s, err := newServer(cfg, svc, mcpSrv, o, log)
+	if err != nil {
+		o.shutdown(context.Background())
+		return nil, err
+	}
+	return s, nil
+}
+
+func mcpPath(cfg Config) string {
 	if cfg.MCPPath == "" {
-		cfg.MCPPath = "/mcp"
+		return "/mcp"
+	}
+	return cfg.MCPPath
+}
+
+// newServer assembles the listener around auth, which guards every route but
+// the probes and the authorization server's own endpoints.
+func newServer(cfg Config, svc api.Services, mcpSrv *mcpserver.MCPServer, auth authenticator, log *slog.Logger) (*Server, error) {
+	cfg.MCPPath = mcpPath(cfg)
+	s := &Server{auth: auth, log: log}
+	if cfg.MetricsTokenFile != "" {
+		s.scrape = &scrapeToken{path: cfg.MetricsTokenFile, log: log}
+		if _, err := s.scrape.read(); err != nil {
+			return nil, fmt.Errorf("metrics scrape token: %w", err)
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", ok)
@@ -57,29 +96,20 @@ func New(cfg Config, svc api.Services, mcpSrv *mcpserver.MCPServer, log *slog.Lo
 	// getting connection errors from an unready server.
 	mux.HandleFunc("GET /readyz", ok)
 	if cfg.Metrics != nil {
-		mux.Handle("GET /metrics", cfg.Metrics)
+		mux.Handle("GET /metrics", s.metricsGuard(cfg.Metrics))
 	}
-
-	s := &Server{log: log}
-	if cfg.OAuth != nil {
-		o, err := newOAuth(*cfg.OAuth, cfg.MCPPath, log)
-		if err != nil {
-			return nil, err
-		}
-		o.register(mux)
-		s.oauth = o
-	}
+	auth.register(mux)
 
 	// The REST API on its own mux so one guard covers every route; the
-	// health endpoints above stay open for the probes.
+	// health endpoints above stay open for the probes and answer "ok" only.
 	rest := http.NewServeMux()
 	api.NewREST(svc, log).Register(rest)
-	mux.Handle(api.Prefix+"/", s.guard(rest))
+	mux.Handle(api.Prefix+"/", auth.protect(rest))
 
 	// mcp-go reads a POST body whole before validating it
 	// (CVE-2026-108859): the REST bound keeps that read small.
 	mcpHandler := mcpserver.NewStreamableHTTPServer(mcpSrv, mcpserver.WithEndpointPath(cfg.MCPPath))
-	mux.Handle(cfg.MCPPath, http.MaxBytesHandler(s.guard(mcpHandler), api.MaxBodyBytes))
+	mux.Handle(cfg.MCPPath, http.MaxBytesHandler(auth.protect(mcpHandler), api.MaxBodyBytes))
 
 	s.http = &http.Server{
 		Addr:              cfg.Addr,
@@ -107,12 +137,19 @@ func ok(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte("ok"))
 }
 
-// guard requires an authenticated caller when OAuth is on.
-func (s *Server) guard(next http.Handler) http.Handler {
-	if s.oauth == nil {
-		return next
+// metricsGuard admits the scrape token, and otherwise what the API admits.
+func (s *Server) metricsGuard(next http.Handler) http.Handler {
+	protected := s.auth.protect(next)
+	if s.scrape == nil {
+		return protected
 	}
-	return s.oauth.protect(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.scrape.admits(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		protected.ServeHTTP(w, r)
+	})
 }
 
 // Handler exposes the mux (tests).
@@ -138,9 +175,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if s.oauth != nil {
-		s.oauth.shutdown(shutdownCtx)
-	}
+	s.auth.shutdown(shutdownCtx)
 	if err := s.http.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}

@@ -1,4 +1,10 @@
 {{- if and .Values.metrics.enabled .Values.serviceMonitor.enabled }}
+{{- /*
+The exposition answers nothing without a token: the scrape presents the
+chart's scrape token (metrics-secret.yaml), an identity of its own that opens
+GET /metrics and nothing else. The Prometheus Operator, or Alloy, reads the
+Secret in this namespace.
+*/}}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -19,4 +25,9 @@ spec:
       {{- with .Values.serviceMonitor.interval }}
       interval: {{ . }}
       {{- end }}
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ include "vm-manager.metricsTokenSecretName" . }}
+          key: {{ include "vm-manager.metricsTokenKey" . }}
 {{- end }}

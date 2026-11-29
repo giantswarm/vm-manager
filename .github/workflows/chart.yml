@@ -89,6 +89,22 @@ jobs:
           kubectl -n "$NS" logs ds/vm-manager-device-plugin | grep 'device plugin registered with the kubelet'
           kubectl -n "$NS" logs deploy/vm-manager | grep 'seccomp filter in force'
 
+      - name: Nothing but the probes answers without a token
+        # vm-manager has no anonymous mode: the API, the MCP endpoint and the
+        # exposition answer 401 to a call without a token; the probes answer
+        # "ok". The port-forward reaches the Service the way a caller does.
+        run: |
+          kubectl -n "$NS" port-forward svc/vm-manager 18080:8080 >/dev/null 2>&1 &
+          pf=$!
+          trap 'kill "$pf"' EXIT
+          for _ in $(seq 30); do curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1 && break; sleep 1; done
+          test "$(curl -fsS http://127.0.0.1:18080/healthz)" = ok
+          for path in /api/v1/host /api/v1/vms /metrics /mcp; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080$path")
+            echo "GET $path without a token: $code"
+            test "$code" = 401
+          done
+
       - name: An upgrade that rolls the plugin and the pod together
         # The new plugin registers before the old one stops: no pod is
         # rejected for unhealthy devices during the rollout.

@@ -4,7 +4,16 @@
 # vm-manager's own seccomp filter as everywhere. The guest image fetch is off:
 # a branch build publishes no guest image artifact, releases do, so the pod
 # starts with an empty image directory (readiness does not depend on an
-# image). OAuth and the muster registration stay off: no identity provider and
-# no muster on the bare cluster.
+# image). The muster registration stays off: no muster on the bare cluster.
 guestImage:
   enabled: false
+# vm-manager has no anonymous mode. The bare cluster has no Dex, and the Dex
+# provider reads its discovery document at start; the Google provider does
+# not, so the pod starts against placeholder client values. No token reaches
+# it here: the smoke proves the refusals, the agentlab proves a person's token.
+oauth:
+  baseURL: https://vm-manager.smoke.test
+  provider: google
+  google:
+    clientID: chart-smoke.apps.googleusercontent.com
+    clientSecret: chart-smoke-placeholder

@@ -68,21 +68,18 @@ type serveOptions struct {
 
 	metricsEnabled          bool
 	metricsGuestSeriesLimit int
+	metricsTokenFile        string
 
-	oauthEnabled                  bool
-	oauthBaseURL                  string
-	oauthProvider                 string
-	dexIssuerURL                  string
-	dexClientID                   string
-	dexClientSecret               string
-	dexCAFile                     string
-	dexAllowPrivateIP             bool
-	googleClientID                string
-	googleClientSecret            string
-	oauthTrustedAudiences         string
-	ssoAllowPrivateIPs            bool
-	ssoAllowPrivateIPJWKSHosts    string
-	allowPublicClientRegistration bool
+	oauthBaseURL               string
+	oauthProvider              string
+	dexIssuerURL               string
+	dexClientID                string
+	dexClientSecret            string
+	dexCAFile                  string
+	googleClientID             string
+	googleClientSecret         string
+	oauthTrustedAudiences      string
+	ssoAllowPrivateIPJWKSHosts string
 }
 
 func newServeCmd() *cobra.Command {
@@ -90,14 +87,17 @@ func newServeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the REST + MCP server",
-		Long: `Run the vm-manager server. Every flag can also be set through the
-environment variable named next to it; flags win over the environment.`,
+		Long: `Run the vm-manager server. Every request to the MCP endpoint, the REST
+API and GET /metrics needs a bearer token the identity provider issued
+(--oauth-*, --dex-* or --google-*): serve does not start without one.
+Every flag can also be set through the environment variable named next to
+it; flags win over the environment.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runServe(cmd.Context(), o)
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&o.listen, "listen", envOr("VM_MANAGER_LISTEN", "127.0.0.1:8080"), "Listen address; loopback by default because the API is anonymous without --enable-oauth (VM_MANAGER_LISTEN)")
+	f.StringVar(&o.listen, "listen", envOr("VM_MANAGER_LISTEN", "127.0.0.1:8080"), "Listen address (VM_MANAGER_LISTEN)")
 	f.StringVar(&o.mcpPath, "mcp-path", envOr("VM_MANAGER_MCP_PATH", "/mcp"), "MCP endpoint path (VM_MANAGER_MCP_PATH)")
 	f.StringVar(&o.stateDir, "state-dir", envOr("VM_MANAGER_STATE_DIR", defaultStateDir()), "Directory for VM state, consoles, vTPM state and sockets; created if missing. Default: $XDG_STATE_HOME/vm-manager, else ~/.local/state/vm-manager, else /var/lib/vm-manager without a home directory (VM_MANAGER_STATE_DIR)")
 	f.StringVar(&o.imageDir, "image-dir", envOr("VM_MANAGER_IMAGE_DIR", ""), "Directory holding the base images, UKIs and sysext layers; default: <state-dir>/images (VM_MANAGER_IMAGE_DIR)")
@@ -112,22 +112,19 @@ environment variable named next to it; flags win over the environment.`,
 	f.StringVar(&o.launcher, "launcher", envOr("VM_MANAGER_LAUNCHER", string(proc.LauncherAuto)), "How QEMU and swtpm are started: systemd runs each as a transient unit (vm-manager-<id>-qemu, -swtpm) under the system manager as root or the user's own manager otherwise, so VMs survive a vm-manager restart; process runs plain children that end with vm-manager; auto picks systemd when a manager is reachable (VM_MANAGER_LAUNCHER)")
 	f.Uint32Var(&o.vmUIDBase, "vm-uid-base", envUint32("VM_MANAGER_VM_UID_BASE", vm.DefaultUIDBase), "First of the user ids the QEMU and swtpm of each VM run as when vm-manager runs as root, one per VM; the next 2^24 ids above that range are the networks' groups. Two vm-managers on one host need different bases (VM_MANAGER_VM_UID_BASE)")
 	f.BoolVar(&o.detachVMs, "detach-vms-on-exit", envBool("VM_MANAGER_DETACH_VMS_ON_EXIT", true), "Leave running VMs to the next vm-manager on shutdown instead of stopping them; effective with the systemd launcher only, which the next start reattaches to (VM_MANAGER_DETACH_VMS_ON_EXIT)")
-	f.BoolVar(&o.metricsEnabled, "metrics-enabled", envBool("VM_MANAGER_METRICS_ENABLED", true), "Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz: per-VM host metrics and the guests' systemd-report families (VM_MANAGER_METRICS_ENABLED)")
+	f.BoolVar(&o.metricsEnabled, "metrics-enabled", envBool("VM_MANAGER_METRICS_ENABLED", true), "Serve the Prometheus exposition at GET /metrics behind the same guard as the API: per-VM host metrics and the guests' systemd-report families (VM_MANAGER_METRICS_ENABLED)")
+	f.StringVar(&o.metricsTokenFile, "metrics-token-file", envOr("VM_MANAGER_METRICS_TOKEN_FILE", ""), "File holding the scrape token, at least 32 bytes: a bearer GET /metrics accepts besides the OAuth tokens, for a Prometheus that scrapes with a credential of its own; it opens nothing else. Read on every scrape, so a rotated file takes effect without a restart (VM_MANAGER_METRICS_TOKEN_FILE)")
 	f.IntVar(&o.metricsGuestSeriesLimit, "metrics-guest-series-limit", envInt("VM_MANAGER_METRICS_GUEST_SERIES_LIMIT", metrics.DefaultMaxGuestSeries), "Series kept per VM from one systemd-report upload, at most the default; the rest are counted in vm_guest_report_series_dropped_total (VM_MANAGER_METRICS_GUEST_SERIES_LIMIT)")
-	f.BoolVar(&o.oauthEnabled, "enable-oauth", envBool("VM_MANAGER_OAUTH_ENABLED", false), "Require an OAuth 2.1 bearer token on the MCP endpoint and the REST API, validated against the platform IdP (mcp-oauth); the caller's identity travels with every request (VM_MANAGER_OAUTH_ENABLED)")
 	f.StringVar(&o.oauthBaseURL, "oauth-base-url", envOr("VM_MANAGER_OAUTH_BASE_URL", ""), "Public base URL of this server: the issuer of its OAuth metadata, https or loopback http (VM_MANAGER_OAUTH_BASE_URL)")
 	f.StringVar(&o.oauthProvider, "oauth-provider", envOr("VM_MANAGER_OAUTH_PROVIDER", server.ProviderDex), "Identity provider: dex or google (VM_MANAGER_OAUTH_PROVIDER)")
 	f.StringVar(&o.dexIssuerURL, "dex-issuer-url", envOr("DEX_ISSUER_URL", ""), "Dex issuer URL (DEX_ISSUER_URL)")
 	f.StringVar(&o.dexClientID, "dex-client-id", envOr("DEX_CLIENT_ID", ""), "Dex client ID (DEX_CLIENT_ID)")
 	f.StringVar(&o.dexClientSecret, "dex-client-secret", envOr("DEX_CLIENT_SECRET", ""), "Dex client secret (DEX_CLIENT_SECRET)")
 	f.StringVar(&o.dexCAFile, "dex-ca-file", envOr("DEX_CA_FILE", ""), "PEM CA bundle of a Dex with a private certificate; verifies discovery, token and JWKS calls (DEX_CA_FILE)")
-	f.BoolVar(&o.dexAllowPrivateIP, "allow-private-oauth-urls", envBool("VM_MANAGER_OAUTH_ALLOW_PRIVATE_URLS", false), "Deprecated, no effect: the Dex client reaches private addresses and follows HTTP_PROXY, HTTPS_PROXY and NO_PROXY without it (VM_MANAGER_OAUTH_ALLOW_PRIVATE_URLS)")
 	f.StringVar(&o.googleClientID, "google-client-id", envOr("GOOGLE_CLIENT_ID", ""), "Google OAuth client ID (GOOGLE_CLIENT_ID)")
 	f.StringVar(&o.googleClientSecret, "google-client-secret", envOr("GOOGLE_CLIENT_SECRET", ""), "Google OAuth client secret (GOOGLE_CLIENT_SECRET)")
 	f.StringVar(&o.oauthTrustedAudiences, "oauth-trusted-audiences", envOr("OAUTH_TRUSTED_AUDIENCES", ""), "Comma-separated OAuth client IDs whose IdP id_tokens are accepted as bearer tokens — the platform client muster forwards tokens for and the portal logs in with (OAUTH_TRUSTED_AUDIENCES)")
-	f.BoolVar(&o.ssoAllowPrivateIPs, "sso-allow-private-ips", envBool("SSO_ALLOW_PRIVATE_IPS", false), "Deprecated, no effect: the issuer host's JWKS endpoint may resolve to a private address without it; list any other JWKS host in --sso-allow-private-ip-jwks-hosts (SSO_ALLOW_PRIVATE_IPS)")
 	f.StringVar(&o.ssoAllowPrivateIPJWKSHosts, "sso-allow-private-ip-jwks-hosts", envOr("SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS", ""), "Comma-separated hosts, other than the issuer's own, whose JWKS may resolve to an RFC 1918 or RFC 4193 address: a jwks_uri the IdP's discovery document puts on another host. Loopback and link-local stay refused (SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS)")
-	f.BoolVar(&o.allowPublicClientRegistration, "allow-public-client-registration", envBool("VM_MANAGER_OAUTH_ALLOW_PUBLIC_REGISTRATION", false), "Accept unauthenticated dynamic client registration; labs only (VM_MANAGER_OAUTH_ALLOW_PUBLIC_REGISTRATION)")
 	return cmd
 }
 
@@ -233,13 +230,26 @@ func (o *serveOptions) uidBase(log *slog.Logger) uint32 {
 	return o.vmUIDBase
 }
 
+// completeServe is complete plus what only a serving process needs: the
+// identity provider every request is validated against and the scrape token's
+// flags. image golden boots VMs with complete alone and serves nothing.
+// It refuses before complete creates the state directory.
+func (o *serveOptions) completeServe() error {
+	if o.metricsTokenFile != "" && !o.metricsEnabled {
+		return errors.New("--metrics-token-file needs --metrics-enabled")
+	}
+	if err := o.oauth().Validate(); err != nil {
+		return fmt.Errorf("every request needs a token the identity provider issued: set --oauth-base-url and --dex-issuer-url, --dex-client-id, --dex-client-secret (or --oauth-provider=google with --google-client-id, --google-client-secret): %w", err)
+	}
+	return o.complete()
+}
+
 func runServe(ctx context.Context, o *serveOptions) error {
 	log := slog.Default()
-	if err := o.complete(); err != nil {
+	if err := o.completeServe(); err != nil {
 		return err
 	}
 	bridgeLogrus(log)
-	warnDeprecatedOAuthOptions(o, log)
 	if err := installSeccompFilter(log); err != nil {
 		return err
 	}
@@ -273,31 +283,17 @@ func runServe(ctx context.Context, o *serveOptions) error {
 	reg.SetSource(c.vm)
 
 	svc := api.Services{Host: hostSvc, VM: c.vm, Images: c.images, Metrics: reg, DefaultNetwork: o.defaultNetwork}
-	cfg := server.Config{Addr: o.listen, MCPPath: o.mcpPath}
+	cfg := server.Config{Addr: o.listen, MCPPath: o.mcpPath, OAuth: o.oauth()}
 	if o.metricsEnabled {
 		cfg.Metrics = reg.Handler()
-	}
-	if o.oauthEnabled {
-		cfg.OAuth = &server.OAuthConfig{
-			BaseURL:                       o.oauthBaseURL,
-			Provider:                      o.oauthProvider,
-			DexIssuerURL:                  o.dexIssuerURL,
-			DexClientID:                   o.dexClientID,
-			DexClientSecret:               o.dexClientSecret,
-			DexCAFile:                     o.dexCAFile,
-			GoogleClientID:                o.googleClientID,
-			GoogleClientSecret:            o.googleClientSecret,
-			TrustedAudiences:              splitList(o.oauthTrustedAudiences),
-			AllowPrivateIPJWKSHosts:       splitList(o.ssoAllowPrivateIPJWKSHosts),
-			AllowPublicClientRegistration: o.allowPublicClientRegistration,
-		}
+		cfg.MetricsTokenFile = o.metricsTokenFile
 	}
 	srv, err := server.New(cfg, svc, api.NewMCPServer(svc, build), log)
 	if err != nil {
 		return errors.Join(err, c.close(log))
 	}
 	log.Info("vm-manager starting", "version", build.Version, "commit", build.Commit, "listen", o.listen, "rest", api.Prefix, "mcp", o.mcpPath,
-		"stateDir", o.stateDir, "imageDir", o.imageDir, "oauth", o.oauthEnabled, "metrics", o.metricsEnabled)
+		"stateDir", o.stateDir, "imageDir", o.imageDir, "metrics", o.metricsEnabled, "metricsScrapeToken", o.metricsTokenFile != "")
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -325,12 +321,20 @@ func bootFirmware(ctx context.Context, h *host.Service, path string, log *slog.L
 	return &attest.Firmware{SHA256: fw.SHA256, Package: fw.Package, Version: fw.Version}
 }
 
-func warnDeprecatedOAuthOptions(o *serveOptions, log *slog.Logger) {
-	if o.dexAllowPrivateIP {
-		log.Warn("--allow-private-oauth-urls (VM_MANAGER_OAUTH_ALLOW_PRIVATE_URLS) has no effect and will be removed: the Dex client reaches private addresses and follows HTTP_PROXY, HTTPS_PROXY and NO_PROXY without it")
-	}
-	if o.ssoAllowPrivateIPs {
-		log.Warn("--sso-allow-private-ips (SSO_ALLOW_PRIVATE_IPS) has no effect and will be removed: the issuer host's JWKS endpoint may resolve to a private address without it; list any other JWKS host in --sso-allow-private-ip-jwks-hosts")
+// oauth is the resource server the flags configure; there is no server
+// without one.
+func (o *serveOptions) oauth() server.OAuthConfig {
+	return server.OAuthConfig{
+		BaseURL:                 o.oauthBaseURL,
+		Provider:                o.oauthProvider,
+		DexIssuerURL:            o.dexIssuerURL,
+		DexClientID:             o.dexClientID,
+		DexClientSecret:         o.dexClientSecret,
+		DexCAFile:               o.dexCAFile,
+		GoogleClientID:          o.googleClientID,
+		GoogleClientSecret:      o.googleClientSecret,
+		TrustedAudiences:        splitList(o.oauthTrustedAudiences),
+		AllowPrivateIPJWKSHosts: splitList(o.ssoAllowPrivateIPJWKSHosts),
 	}
 }
 

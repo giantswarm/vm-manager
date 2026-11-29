@@ -14,7 +14,8 @@ Group=vm-manager
 SupplementaryGroups=kvm
 
 # Every serve flag has a VM_MANAGER_* environment fallback; put overrides
-# (OAuth, timeouts, the listen address) into /etc/vm-manager/env. Flags on
+# (timeouts, the listen address) and the identity provider, which serve
+# requires (OAuth), into /etc/vm-manager/env. Flags on
 # the command line win over the environment.
 EnvironmentFile=-/etc/vm-manager/env
 ExecStart=/usr/local/bin/vm-manager serve \

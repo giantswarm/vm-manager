@@ -24,8 +24,15 @@ info:
     how long the call blocks. `user_data` is CAPI's bootstrap Secret as
     Ignition JSON; the IMDS releases it to the guest only after a verified
     attestation quote.
+
+    Every operation needs a bearer token: an id_token of the platform's
+    identity provider for a trusted audience (what muster forwards) or a token
+    of this server's own OAuth flow. Without one the answer is 401; there is
+    no anonymous mode.
 servers:
   - url: /api/v1
+security:
+  - bearer: []
 paths:
   /host:
     get:
@@ -362,7 +369,8 @@ paths:
         The host's view of the VM (state, attestation, QEMU CPU time and resident
         memory, disk size, phase durations, its network's counters) and a summary
         of the guest's last systemd-report upload. Every series is also on the
-        Prometheus exposition at GET /metrics (outside /api/v1 and the OAuth guard).
+        Prometheus exposition at GET /metrics (outside /api/v1, behind the same
+        guard, which also admits the scrape token).
       parameters:
         - $ref: "#/components/parameters/VMID"
       responses:
@@ -409,6 +417,11 @@ paths:
               schema:
                 type: string
 components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: An OAuth 2.1 access token or a trusted IdP id_token.
   parameters:
     VMID:
       name: id

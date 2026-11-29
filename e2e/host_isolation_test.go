@@ -33,7 +33,10 @@ const (
 	// isolationGoldenDir is where the container's `vm-manager image golden`
 	// runs its reference VMs.
 	isolationGoldenDir = "/golden"
-	isolationTimeout   = 25 * time.Minute
+	// isolationIdPCA is where the container sees the suite's identity
+	// provider's CA, as the chart mounts the Dex CA.
+	isolationIdPCA   = "/etc/vm-manager/idp-ca.crt"
+	isolationTimeout = 25 * time.Minute
 	// isolationBuildWithin bounds the image build: the binary plus, on a
 	// cold cache, the Dockerfile's apt layers and its firmware stage, which
 	// fetches the pinned OVMF.
@@ -287,6 +290,7 @@ func runContainer(ctx context.Context, t *testing.T, ref, imageDir, artifacts st
 		"-v", imageDir+":"+isolationImageDir+":ro",
 		"-v", artifacts+":"+artifacts+":ro",
 		"-v", volume+":"+isolationStateDir,
+		"-v", idp(t).CAFile+":"+isolationIdPCA+":ro",
 		"--tmpfs", "/tmp",
 		ref, "-v", "serve",
 		"--listen", addr,
@@ -295,6 +299,7 @@ func runContainer(ctx context.Context, t *testing.T, ref, imageDir, artifacts st
 		"--image-dir", isolationImageDir,
 		"--stop-timeout", stopTimeout.String(),
 	)
+	args = append(args, authFlags(t, "http://"+addr, isolationIdPCA)...)
 	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput() // #nosec G204 -- arguments built above
 	require.NoError(t, err, "docker run: %s", out)
 	c := &container{t: t, name: name, url: "http://" + addr}
@@ -310,6 +315,7 @@ func runContainer(ctx context.Context, t *testing.T, ref, imageDir, artifacts st
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
+				requireRefusesAnonymous(t, c.url)
 				return c
 			}
 		}

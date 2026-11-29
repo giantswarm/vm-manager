@@ -1,37 +1,47 @@
-suite: deprecated Dex private URL setting
+suite: OAuth is always on
 templates:
   - templates/deployment.yaml
 set:
-  oauth.enabled: true
   oauth.baseURL: https://manager.example.test
   oauth.dex.issuerURL: https://dex.example.test
   oauth.dex.clientID: manager
   oauth.existingSecret: manager-oauth
 tests:
-  - it: still renders and passes the deprecated flag when allowPrivateURLs is true
-    set:
-      oauth.dex.allowPrivateURLs: true
+  - it: passes the identity provider on every install
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --allow-private-oauth-urls=true
-  - it: omits the deprecated flag by default
-    asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --allow-private-oauth-urls=true
-  - it: still renders and passes the deprecated JWKS flag when sso.allowPrivateIPs is true
-    set:
-      oauth.sso.allowPrivateIPs: true
-    asserts:
+          content: --oauth-base-url=https://manager.example.test
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --sso-allow-private-ips=true
-  - it: omits the deprecated JWKS flag by default
+          content: --dex-issuer-url=https://dex.example.test
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --dex-client-id=manager
+  - it: renders no switch that turns authentication off or loosens it
     asserts:
       - notContains:
           path: spec.template.spec.containers[0].args
-          content: --sso-allow-private-ips=true
+          any: true
+          content: --enable-oauth
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          any: true
+          content: --allow-public-client-registration
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          any: true
+          content: --allow-private-oauth-urls
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          any: true
+          content: --sso-allow-private-ips=
+  - it: refuses an install without a base URL
+    set:
+      oauth.baseURL: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "oauth.baseURL is required"
   - it: lists the JWKS hosts other than the issuer's that may resolve privately
     set:
       oauth.sso.allowPrivateIPJWKSHosts:

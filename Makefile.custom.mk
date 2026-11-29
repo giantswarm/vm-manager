@@ -129,13 +129,19 @@ guest-image: ## Build the guest image in a privileged archlinux container (hack/
 guest-image-golden: ## Record and verify the golden PCR values of images/build with a vm-manager container image (VM_MANAGER_IMAGE, default vm-manager:dev) on this KVM host, as the release pipeline does (hack/guest-image-golden.sh).
 	hack/guest-image-golden.sh $(or $(VM_MANAGER_IMAGE),vm-manager:dev) images/build
 
+# The identity contract every install sets (the agent-platform meta chart's
+# global.identity): the chart has no anonymous mode and renders nothing
+# without an identity provider.
+HELM_IDENTITY = --set global.domain=example.test --set global.identity.issuerUrl=https://dex.example.test \
+	--set global.identity.clientId=platform-client --set global.identity.existingSecret=idp
+
 .PHONY: helm-lint
 helm-lint: ## Lint the chart.
-	helm lint helm/vm-manager
+	helm lint helm/vm-manager $(HELM_IDENTITY)
 
 .PHONY: helm-template
-helm-template: ## Render the chart with defaults.
-	helm template vm-manager helm/vm-manager
+helm-template: ## Render the chart with defaults and an identity provider.
+	helm template vm-manager helm/vm-manager $(HELM_IDENTITY)
 
 .PHONY: helm-verify
 helm-verify: ## Render assertions for the chart (hack/verify-chart.sh).

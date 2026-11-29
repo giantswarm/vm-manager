@@ -7,7 +7,11 @@ vm-manager is running: KVM virtual machines with an instance metadata service, a
 Try it:
 
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "vm-manager.fullname" . }} 8080:{{ .Values.service.port }}
-  curl -s localhost:8080/api/v1/host     # ready + missing: what the node offers (add a bearer token with oauth.enabled)
+  curl -s -H "Authorization: Bearer $ID_TOKEN" localhost:8080/api/v1/host   # ready + missing: what the node offers
+
+Every request but /healthz and /readyz needs a bearer token: an id_token of
+the identity provider for one of the trusted audiences ({{ include "vm-manager.oauthTrustedAudiences" . | default "none" }}),
+or a token this server issued after its own login. Without one it answers 401.
 {{- if .Values.guestImage.enabled }}
 
 Guest image: {{ include "vm-manager.guestImageRef" . }} (fetched into {{ include "vm-manager.imageDir" . }} at pod start).
