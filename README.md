@@ -125,8 +125,9 @@ the progress; `installed`, `attested` or `ready` block for that milestone, bound
 `--install-timeout` (5 m) and `--boot-timeout` (4 m). Inside the guest, an installed boot
 does the following in order:
 
-1. **Firmware and boot loader.** OVMF, the Secure Boot build with the image's certificate
-   enrolled as PK, KEK and db, runs only the signed systemd-boot and UKI; it measures
+1. **Firmware and boot loader.** vm-manager's own OVMF (`firmware/README.md`), with SMM
+   and the image's certificate enrolled as PK, KEK and db, runs only the signed
+   systemd-boot and UKI; it measures
    itself, the option ROMs and the SMBIOS tables; systemd-boot and the UKI are measured
    into PCR 4, the UKI's sections and phase transitions into PCR 11, the command-line
    addition into PCR 12.
@@ -291,21 +292,22 @@ the verifier rejects every quote of it: record them the same way, `vm-manager im
 for a container image. The reference boot is checked as every boot is but for the golden
 comparison, gets no user-data, and runs in the command's own process: `serve` has no mode
 that accepts a PCR without a golden value. A boot on other firmware is then refused;
-`e2e/attestation_test.go` proves it with a second OVMF build (`golden mismatch` on PCR 0
-and 7, the VM killed before user-data is released).
+`e2e/attestation_test.go` proves it with a distribution's OVMF build (`golden mismatch` on
+PCR 0, the VM killed before user-data is released).
 
 What invalidates golden values. They belong to one image and one firmware build. A new
 image changes PCR 4 (boot loader and UKI), and PCR 13 with its Kubernetes sysext; a new
-OVMF build changes PCR 0, which measures the firmware, and PCR 7 when its variable store
-template changes. In the container image the firmware is the Secure Boot build of Ubuntu's
-`ovmf-generic` (`OVMF_CODE_4M.secboot.fd`, which QEMU's firmware descriptor says needs
-System Management Mode, so VMs run with `smm=on` and a secure variable store flash), pinned
-in the `Dockerfile`: a new build arrives as a pull request and release note of its own
-(`update OVMF to <version>, re-record golden PCRs`), whose release records the values for
-it, and no other release changes it. On a host install it is the host's package, which a
-system update replaces. `get_host` reports the build VMs boot with (`firmware`: the
-SHA-256 of `ovmfCode`, the dpkg package and version) and `serve` logs it at start, with a
-warning per image whose `golden_firmware` names another build. Values recorded under
+firmware build changes PCR 0, which measures the firmware, and PCR 7 when its variable
+store template changes. Every VM boots the OVMF of the Giant Swarm EDK2 line, a
+reproducible build with SMM, Secure Boot and TPM 2.0 that the `Dockerfile` pins by tag and
+digest (`firmware/README.md`); the container image ships it under
+`/usr/share/vm-manager/firmware`, and `make firmware` fetches the same files on a host. Its
+PCR 0 is the same for every VM size and every boot of a VM. A new release of the line
+arrives as a pull request and release note of its own (`update OVMF firmware to <version>,
+re-record golden PCRs`), whose release records the values for it, and no other release
+changes it. `get_host` reports the build VMs boot with (`firmware`: the SHA-256 of
+`ovmfCode` and the line's release its `firmware.json` names) and `serve` logs it at start,
+with a warning per image whose `golden_firmware` names another build. Values recorded under
 another build fail every quote with `golden mismatch: pcr 0`, and the verdict says which
 build they were recorded for and which one boots; when the build is the recorded one, it
 says so, and the boot itself differs.
@@ -430,7 +432,7 @@ Every flag has an environment fallback named in `vm-manager serve --help`; flags
 | `--install-timeout` | `VM_MANAGER_INSTALL_TIMEOUT` | `5m` | installer boot ceiling, then `failed` |
 | `--boot-timeout` | `VM_MANAGER_BOOT_TIMEOUT` | `4m` | ceiling of an installed boot: without a verified ready-stage quote by then it is killed and the VM `failed`, attested without `READY=1` it is `running`; raise it when user-data runs `kubeadm init` with image pulls |
 | `--stop-timeout` | `VM_MANAGER_STOP_TIMEOUT` | `30s` | graceful power-down before SIGKILL, also on shutdown |
-| `--ovmf-code`, `--ovmf-vars` | `VM_MANAGER_OVMF_CODE`, `VM_MANAGER_OVMF_VARS` | first pair found: the Secure Boot builds `/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd`, `/usr/share/OVMF/OVMF_CODE_4M.secboot.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd`, then the plain `/usr/share/edk2/x64/OVMF_CODE.4m.fd`, `/usr/share/OVMF/OVMF_CODE_4M.fd`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd` | firmware code image and variable store template (copied per VM); the code image's QEMU firmware descriptor (`/usr/share/qemu/firmware`, `/etc/qemu/firmware`) says whether VMs need SMM and whether the firmware enforces Secure Boot |
+| `--ovmf-code`, `--ovmf-vars` | `VM_MANAGER_OVMF_CODE`, `VM_MANAGER_OVMF_VARS` | `/usr/share/vm-manager/firmware/OVMF_CODE.fd`, `OVMF_VARS.fd` | code image and variable store template (copied per VM) of vm-manager's own firmware (`firmware/README.md`; `make firmware` fetches it into `firmware/build`). Every VM boots it with SMM and Secure Boot, the image certificate enrolled as PK, KEK and db |
 | `--notify-port` | `VM_MANAGER_NOTIFY_PORT` | `0` (kernel picks) | vsock port for the guests' `READY=1` |
 | `--metrics-enabled`, `--metrics-guest-series-limit` | `VM_MANAGER_METRICS_ENABLED`, `VM_MANAGER_METRICS_GUEST_SERIES_LIMIT` | `true`, `1000` (also the maximum) | see [Metrics](#metrics) |
 | `--enable-oauth`, `--oauth-base-url`, `--oauth-provider`, `--oauth-trusted-audiences`, `--sso-allow-private-ip-jwks-hosts`, `--allow-public-client-registration` | `VM_MANAGER_OAUTH_ENABLED`, `VM_MANAGER_OAUTH_BASE_URL`, `VM_MANAGER_OAUTH_PROVIDER`, `OAUTH_TRUSTED_AUDIENCES`, `SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS`, `VM_MANAGER_OAUTH_ALLOW_PUBLIC_REGISTRATION` | off, —, `dex`, —, —, `false` | see [Identity](#identity) |
@@ -520,6 +522,6 @@ multi-version publishing of the Kubernetes sysext directory.
 Follow-ups outside the prototype, in the order they are likely to matter: the CAPI
 infrastructure provider or cluster-manager glue that maps Machines to `create_vm`; a PCR 12
 prediction so the command-line addition is covered by the policy; EK-certified attestation
-keys and Secure Boot; a tap/bridge network backend; the host-side pre-install fast path
+keys; a tap/bridge network backend; the host-side pre-install fast path
 (`systemd-repart` from the same definitions, skipping the installer boot); a multi
 control plane endpoint (kube-vip on a reserved network address).

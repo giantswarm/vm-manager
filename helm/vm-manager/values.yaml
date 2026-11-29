@@ -114,11 +114,6 @@ vm:
   bootTimeout: 4m
   # -- Graceful power-down before SIGKILL, also on shutdown.
   stopTimeout: 30s
-  ovmf:
-    # -- OVMF firmware code image and variable store template; empty probes
-    # the known locations (the image ships Ubuntu's under /usr/share/OVMF).
-    code: ""
-    vars: ""
 
 metrics:
   # -- Serve the Prometheus exposition at GET /metrics, outside the OAuth

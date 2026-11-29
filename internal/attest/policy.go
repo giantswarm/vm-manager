@@ -98,7 +98,7 @@ const OSSeparator = "os-separator"
 //	  "pcr15": "layer-certificates",
 //	  "secure_boot": true,
 //	  "golden": { "sha256": { "0": "<hex>", ..., "7": "<hex>", "13": "<hex>" } },
-//	  "golden_firmware": { "sha256": "<hex>", "package": "ovmf-generic", "version": "2025.11-3ubuntu7.2" }
+//	  "golden_firmware": { "sha256": "<hex>", "package": "OVMF", "version": "edk2-stable202611, 1 patch" }
 //	}
 type Policy struct {
 	ImageID      string `json:"image_id,omitempty"`
@@ -126,8 +126,8 @@ type Policy struct {
 	// image certificate (<id>_<version>.crt), set by images/scripts/verify
 	// after it checked the signatures: vm-manager boots its VMs with that
 	// certificate as PK, KEK and db, Secure Boot on, so systemd-stub ignores
-	// a command line a loader entry passes. False for an image that predates
-	// it, whose VMs boot in setup mode.
+	// a command line a loader entry passes. create_vm refuses an image
+	// without it: every VM boots with Secure Boot.
 	SecureBoot bool `json:"secure_boot,omitempty"`
 	// Golden maps bank -> PCR index -> value recorded on a known-good boot.
 	Golden map[string]map[int]string `json:"golden,omitempty"`

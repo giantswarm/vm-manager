@@ -61,10 +61,12 @@ func TestKernelCommandLineAttestation(t *testing.T) {
 	srv := startServer(ctx, t, dir, image.Dir)
 	m := newMCPClient(ctx, t, srv.URL)
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": cmdlineNetwork, "cidr": cmdlineCIDR}, nil)
-	// Cleanups run last first: the VMs go before their network.
+	// Cleanups run last first, the VMs before their network, and after the
+	// test's context is cancelled.
+	cleanupCtx := context.WithoutCancel(ctx)
 	t.Cleanup(func() {
 		var deleted api.DeletedResponse
-		m.call(ctx, api.ToolDeleteNetwork, map[string]any{"name": cmdlineNetwork}, &deleted)
+		m.call(cleanupCtx, api.ToolDeleteNetwork, map[string]any{"name": cmdlineNetwork}, &deleted)
 		srv.stop()
 	})
 
@@ -90,7 +92,7 @@ func TestKernelCommandLineAttestation(t *testing.T) {
 	remove := func(t *testing.T, id string) {
 		t.Helper()
 		var deleted api.DeletedResponse
-		m.call(ctx, api.ToolDeleteVM, map[string]any{"id": id}, &deleted)
+		m.call(cleanupCtx, api.ToolDeleteVM, map[string]any{"id": id}, &deleted)
 		assert.True(t, deleted.Deleted)
 	}
 	// entry runs a shell snippet on the loader entry ($entry) and syncs.

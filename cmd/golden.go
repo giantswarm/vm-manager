@@ -67,12 +67,11 @@ what serve needs (/dev/kvm, AF_VSOCK, swtpm, QEMU).`,
 			return runImageGolden(cmd.Context(), o, args[0], cmd.OutOrStdout())
 		},
 	}
-	ovmfCode, ovmfVars := vm.FindOVMF()
 	f := cmd.Flags()
 	o.addFlags(f)
 	f.StringVar(&o.workDir, "work-dir", "", "Empty or missing directory the reference VMs' state is written to and removed from afterwards; default: a new directory below $TMPDIR. Keep it short: unix socket paths below it are limited")
-	f.StringVar(&o.ovmfCode, "ovmf-code", envOr("VM_MANAGER_OVMF_CODE", ovmfCode), "OVMF firmware code image, the one the server boots VMs with (VM_MANAGER_OVMF_CODE)")
-	f.StringVar(&o.ovmfVars, "ovmf-vars", envOr("VM_MANAGER_OVMF_VARS", ovmfVars), "OVMF variable store template, the server's (VM_MANAGER_OVMF_VARS)")
+	f.StringVar(&o.ovmfCode, "ovmf-code", envOr("VM_MANAGER_OVMF_CODE", vm.DefaultOVMFCode), "Code image of the OVMF firmware, the one the server boots VMs with (firmware/README.md; VM_MANAGER_OVMF_CODE)")
+	f.StringVar(&o.ovmfVars, "ovmf-vars", envOr("VM_MANAGER_OVMF_VARS", vm.DefaultOVMFVarsTemplate), "Variable store template of the OVMF firmware, the server's (VM_MANAGER_OVMF_VARS)")
 	f.StringVar(&o.launcher, "launcher", string(proc.LauncherProcess), "How QEMU and swtpm are started, as serve's --launcher; process ends them with this command")
 	f.StringVar(&o.networkSubnet, "network-subnet", "192.168.127.0/24", "CIDR of the reference VMs' network")
 	f.DurationVar(&o.installTimeout, "install-timeout", vm.DefaultInstallTimeout, "How long the installer boot of a reference VM may take")

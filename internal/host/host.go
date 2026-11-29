@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,9 +37,12 @@ const (
 const (
 	QEMUBinary  = "qemu-system-x86_64"
 	SwtpmBinary = "swtpm"
-	// DpkgQuery names the package that installed the firmware image.
-	DpkgQuery = "dpkg-query"
 )
+
+// FirmwareManifest is the file next to the firmware code image that names
+// its build: the release of the Giant Swarm EDK2 line it was fetched from
+// (firmware/fetch.sh writes it, firmware/README.md).
+const FirmwareManifest = "firmware.json"
 
 // StorageProviderFS is the systemd storage provider VM volumes come from.
 const StorageProviderFS = "fs"
@@ -168,9 +172,10 @@ type Firmware struct {
 	// SHA256 is the hex digest of the code image, the build's exact identity
 	// on any host.
 	SHA256 string `json:"sha256"`
-	// Package and Version name the dpkg package that installed the image,
-	// e.g. ovmf-generic 2025.11-3ubuntu7.2 in the vm-manager container image;
-	// empty on a host whose image dpkg does not know, Error says why.
+	// Package and Version name the build for people, from FirmwareManifest
+	// next to the image: "OVMF" and the release of the EDK2 line, e.g.
+	// "edk2-stable202611-gs.5"; empty when the manifest cannot be read, Error
+	// says why.
 	Package string `json:"package,omitempty"`
 	Version string `json:"version,omitempty"`
 	Error   string `json:"error,omitempty"`
@@ -301,9 +306,9 @@ func (s *Service) tool(ctx context.Context, name, arg, marker string) Tool {
 }
 
 // Firmware reads the build of the firmware code image VMs boot with: its
-// digest, and the dpkg package and version that installed it when dpkg
-// knows the file. The error is a missing or unreadable image.
-func (s *Service) Firmware(ctx context.Context) (*Firmware, error) {
+// digest, and the release FirmwareManifest next to it names. The error is a
+// missing or unreadable image.
+func (s *Service) Firmware(_ context.Context) (*Firmware, error) {
 	if s.ovmfCode == "" {
 		return nil, errors.New("no firmware code image configured")
 	}
@@ -324,33 +329,31 @@ func (s *Service) Firmware(ctx context.Context) (*Firmware, error) {
 		return nil, fmt.Errorf("read %s: %w", s.ovmfCode, err)
 	}
 	fw := &Firmware{SHA256: hex.EncodeToString(h.Sum(nil))}
-	if fw.Package, fw.Version, err = s.dpkgPackage(ctx, s.ovmfCode); err != nil {
+	if fw.Version, err = s.firmwareRelease(); err != nil {
 		fw.Error = err.Error()
+	} else {
+		fw.Package = "OVMF"
 	}
 	return fw, nil
 }
 
-// dpkgPackage is the package that installed path and its version:
-// dpkg-query --search prints "ovmf-generic: /usr/share/OVMF/OVMF_CODE_4M.fd"
-// (a comma-separated list when several packages ship the path, the first
-// wins), --show the version of that package.
-func (s *Service) dpkgPackage(ctx context.Context, path string) (pkg, version string, err error) {
-	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	out, err := s.run.Output(ctx, DpkgQuery, "--search", path)
+// firmwareRelease is the release of the EDK2 line FirmwareManifest names.
+func (s *Service) firmwareRelease() (string, error) {
+	path := filepath.Join(filepath.Dir(s.ovmfCode), FirmwareManifest)
+	data, err := os.ReadFile(s.path(path)) // #nosec G304 -- the manifest next to the configured firmware image
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	owners, _, ok := strings.Cut(firstLine(out), ": ")
-	if !ok {
-		return "", "", fmt.Errorf("%s --search %s: unexpected output %q", DpkgQuery, path, firstLine(out))
+	var m struct {
+		Version string `json:"version"`
 	}
-	pkg, _, _ = strings.Cut(owners, ", ")
-	out, err = s.run.Output(ctx, DpkgQuery, "--show", "--showformat=${Version}", pkg)
-	if err != nil {
-		return "", "", err
+	if err := json.Unmarshal(data, &m); err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
 	}
-	return pkg, strings.TrimSpace(out), nil
+	if m.Version == "" {
+		return "", fmt.Errorf("%s: no version", path)
+	}
+	return m.Version, nil
 }
 
 // storageProviders are the non-directory entries (the provider sockets) of

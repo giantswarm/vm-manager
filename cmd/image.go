@@ -242,14 +242,15 @@ func newImageEnrollCmd() *cobra.Command {
 	var cert string
 	cmd := &cobra.Command{
 		Use:   "enroll <ovmf-vars-file> --cert <file>",
-		Short: "Enroll an image's signing certificate into the UEFI db of an OVMF variable store",
-		Long: `Write the certificates of --cert (PEM or DER; an image's <id>_<version>.crt) as the
-db of the OVMF variable store <ovmf-vars-file>, replacing what db held, and remove PK,
-KEK, dbx, dbt and dbr. What vm-manager does to a VM's variable store before every
-start of its QEMU: the guest
-kernel takes db onto its platform keyring and checks the image's dm-verity root
-hash signatures and its IPE policy against it, and an image with an IPE policy
-does not boot without it. Secure Boot stays off. ` + "`make -C images smoke-boot`" + ` uses it
+		Short: "Enroll an image's signing certificate as the Secure Boot keys of an OVMF variable store",
+		Long: `Write the first certificate of --cert (PEM or DER; an image's <id>_<version>.crt) as
+PK and KEK and all of them as db of the OVMF variable store <ovmf-vars-file>,
+replacing what the three held, and remove dbx, dbt, dbr, SecureBootEnable and
+CustomMode. What vm-manager does to a VM's variable store before every start of
+its QEMU: the firmware (firmware/README.md) starts with Secure Boot on and runs
+only the boot loader and UKI the image's key signed, and the guest kernel takes
+db onto its platform keyring and checks the image's dm-verity root hash
+signatures and its IPE policy against it. ` + "`make -C images smoke-boot`" + ` uses it
 for the NVRAM template it hands systemd-vmspawn.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -257,12 +258,12 @@ for the NVRAM template it hands systemd-vmspawn.`,
 			if err != nil {
 				return fmt.Errorf("--cert %s: %w", cert, err)
 			}
-			changes, err := uefivars.EnrollDB(args[0], certs...)
+			changes, err := uefivars.EnrollSecureBoot(args[0], uefivars.SecureBootKeys{PK: certs[0], KEK: certs[0], DB: certs})
 			if err != nil {
 				return err
 			}
 			for _, c := range certs {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "enrolled %q into db of %s\n", c.Subject.String(), args[0])
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "enrolled %q as the Secure Boot keys of %s\n", c.Subject.String(), args[0])
 			}
 			if len(changes) == 0 {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "the store already held it, nothing changed")

@@ -189,7 +189,9 @@ jobs:
           echo "nested KVM: $(cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null)"
 
       - name: Install QEMU, swtpm, OVMF and erofs-utils
-        # All four from the Ubuntu archive. internal/tpm passes swtpm's
+        # All four from the Ubuntu archive. VMs boot vm-manager's own
+        # firmware (the next step); Ubuntu's OVMF is TestAttestation's
+        # stand-in for firmware that is not vm-manager's. internal/tpm passes swtpm's
         # `terminate` ctrl option (0.8+) so an emulator ends with the QEMU it
         # served; 26.04 ships swtpm 0.10, so no PPA is needed. Its QEMU 10.2
         # runs with the io_uring main loop off: vm-manager denies the QEMU
@@ -214,6 +216,15 @@ jobs:
           systemctl --version | head -1
           ls -l /usr/share/OVMF/
           if [ "$SUITE" = full ]; then kubectl version --client; helm version --short; mkfs.erofs --version; fi
+
+      - name: Fetch the VM firmware
+        # The OVMF release of the EDK2 line the Dockerfile pins, what the
+        # container image ships (firmware/README.md), into firmware/build,
+        # where the tests look for it.
+        run: |
+          make firmware
+          cat firmware/build/firmware.json
+          sha256sum firmware/build/OVMF_CODE.fd firmware/build/OVMF_VARS.fd
 
       - name: Scratch space on the data disk
         run: |

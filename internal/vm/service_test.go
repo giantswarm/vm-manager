@@ -71,8 +71,6 @@ type harness struct {
 	attestor imds.Attestor
 	// detach is the Options.DetachOnClose of the next start.
 	detach bool
-	// firmware, when set, is the Options.Firmware of the next start.
-	firmware *qemu.Firmware
 	// logs, when set, receives the service log of the next start.
 	logs *logBuffer
 }
@@ -151,6 +149,21 @@ func (m *metricsRecorder) snapshot() (installs, boots []time.Duration, forgotten
 }
 
 // newHarness wires a vm.Service to fakes with one network "lan".
+// signedPolicy is the policy of the harness image: PCR 11 of both phases
+// and signed for Secure Boot, which every VM boots with.
+var signedPolicy = `{"pcr11":{"enter-initrd":"` + strings.Repeat("a", 64) + `","enter-initrd:leave-initrd:sysinit:ready":"` + strings.Repeat("a", 64) + `"},"secure_boot":true}`
+
+// testCertPEM is a fresh self-signed certificate, the image's.
+func testCertPEM(t *testing.T) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "image"}, NotBefore: time.Unix(0, 0), NotAfter: time.Unix(1<<31, 0)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	return newHarnessWith(t, nil)
@@ -170,9 +183,12 @@ func newHarnessWith(t *testing.T, prepare func(imageDir string, img *images.Imag
 		ID: "giantswarm-vm-base", Version: "0.1.0",
 		UKI:                filepath.Join(h.imageDir, "giantswarm-vm-base_0.1.0.efi"),
 		Disk:               filepath.Join(h.imageDir, "giantswarm-vm-base_0.1.0.raw"),
+		Certificate:        filepath.Join(h.imageDir, "giantswarm-vm-base_0.1.0.crt"),
+		Policy:             json.RawMessage(signedPolicy),
 		KubernetesVersions: []string{"1.32.0", "1.31.2"},
 		CNIVersions:        []string{"cilium-1.20.5", "cilium-1.19.4", "calico-3.31.0"},
 	}
+	require.NoError(t, os.WriteFile(img.Certificate, testCertPEM(t), 0o600))
 	if prepare != nil {
 		prepare(h.imageDir, &img)
 	}
@@ -201,7 +217,6 @@ func (h *harness) start() {
 		Vsock:            h.vsock,
 		Attestor:         h.attestor,
 		DetachOnClose:    h.detach,
-		Firmware:         h.firmware,
 		OVMFCode:         filepath.Join(h.imageDir, "OVMF_CODE.fd"),
 		OVMFVarsTemplate: filepath.Join(h.imageDir, "OVMF_VARS.fd"),
 		Region:           "host1",
@@ -1299,9 +1314,6 @@ func newSigner(t *testing.T) ssh.Signer {
 func TestOptionsDefaults(t *testing.T) {
 	_, err := vm.New(vm.Options{})
 	require.ErrorContains(t, err, "Attestor, Images, Networks, Notify, Runtime, StateDir, Storage, TPM")
-	code, vars := vm.FindOVMF()
-	assert.NotEmpty(t, code)
-	assert.NotEmpty(t, vars)
 }
 
 // vsock CIDs are host-global: when QEMU reports the guest CID in use by a VM
@@ -1339,25 +1351,19 @@ func TestCreateRetriesWhenTheVsockCIDIsTaken(t *testing.T) {
 
 // TestCreateKeepsTheImageCertificate: the VM keeps a copy of the image's
 // signing certificate, and every QEMU start of it, installer and installed
-// boot, asks the runtime to write it into the variable store as db
-// (qemu.Spec.UEFIDB), which the guest kernel trusts for the image's verity
-// signatures and IPE policy. A certificate that does not parse fails the
-// create and leaves nothing behind.
+// boot, asks the runtime to write it into the variable store as PK, KEK and
+// db (qemu.Spec.UEFIDB): the firmware runs only what it signed, and the
+// guest kernel trusts it for the image's verity signatures and IPE policy. A
+// certificate that does not parse fails the create and leaves nothing
+// behind.
 func TestCreateKeepsTheImageCertificate(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	h := newHarness(t)
+	img, err := h.imgs.Default()
 	require.NoError(t, err)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "image"}, NotBefore: time.Unix(0, 0), NotAfter: time.Unix(1<<31, 0)}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	certPEM, err := os.ReadFile(img.Certificate)
 	require.NoError(t, err)
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-
-	var certPath string
-	h := newHarnessWith(t, func(dir string, img *images.Image) {
-		img.Certificate = filepath.Join(dir, "giantswarm-vm-base_0.1.0.crt")
-		certPath = img.Certificate
-		require.NoError(t, os.WriteFile(img.Certificate, certPEM, 0o600))
-	})
 	v := h.create("node1")
+	assert.True(t, v.SecureBoot)
 	require.NotEmpty(t, v.Paths.UEFIDB)
 	assert.Equal(t, v.Paths.Dir, filepath.Dir(v.Paths.UEFIDB), "a copy in the VM's directory")
 	kept, err := os.ReadFile(v.Paths.UEFIDB)
@@ -1367,52 +1373,68 @@ func TestCreateKeepsTheImageCertificate(t *testing.T) {
 	assert.Equal(t, v.Paths.UEFIDB, h.install(v.ID).Spec().UEFIDB, "installed boot")
 
 	// The catalog's file changing later does not change the VM's trust.
-	require.NoError(t, os.WriteFile(certPath, []byte("another image"), 0o600))
+	require.NoError(t, os.WriteFile(img.Certificate, []byte("another image"), 0o600))
 	kept, err = os.ReadFile(v.Paths.UEFIDB)
 	require.NoError(t, err)
 	assert.Equal(t, certPEM, kept)
+
+	// A start after a restart of vm-manager enrolls the same copy.
+	h.restart()
+	got, err := h.svc.Get(v.ID)
+	require.NoError(t, err)
+	assert.Equal(t, v.Paths.UEFIDB, got.Paths.UEFIDB, "the record names the copy again after a restart")
+	_, err = h.svc.Start(h.ctx, v.ID)
+	require.NoError(t, err)
+	assert.Equal(t, v.Paths.UEFIDB, h.waitInstances(3).Spec().UEFIDB, "a boot after the restart")
 
 	_, err = h.svc.Create(h.ctx, h.spec("node2"))
 	require.ErrorContains(t, err, "certificate")
 	assert.Len(t, h.svc.List(), 1, "node2 left nothing behind")
 }
 
-// TestSecureBootFollowsTheImageAndTheFirmware: a VM of an image whose policy
-// says it signs its boot loader starts with Secure Boot (its certificate as
-// PK, KEK and db) on a firmware that enforces it, in setup mode on one that
-// does not; SMM follows the firmware alone.
-func TestSecureBootFollowsTheImageAndTheFirmware(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "image"}, NotBefore: time.Unix(0, 0), NotAfter: time.Unix(1<<31, 0)}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	require.NoError(t, err)
-	digest := strings.Repeat("a", 64)
-	h := newHarnessWith(t, func(dir string, img *images.Image) {
-		img.Certificate = filepath.Join(dir, "giantswarm-vm-base_0.1.0.crt")
-		require.NoError(t, os.WriteFile(img.Certificate, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
-		img.Policy = json.RawMessage(`{"pcr11":{"enter-initrd":"` + digest + `","enter-initrd:leave-initrd:sysinit:ready":"` + digest + `"},"secure_boot":true}`)
+// TestCreateNeedsAnImageSignedForSecureBoot: every VM boots with Secure
+// Boot, so create_vm refuses an image without a certificate or without
+// secure_boot in its policy, and a VM installed from such an image before
+// does not start.
+func TestCreateNeedsAnImageSignedForSecureBoot(t *testing.T) {
+	for name, prepare := range map[string]func(dir string, img *images.Image){
+		"no certificate": func(_ string, img *images.Image) { img.Certificate = "" },
+		"not signed": func(_ string, img *images.Image) {
+			img.Policy = json.RawMessage(strings.Replace(signedPolicy, `,"secure_boot":true`, "", 1))
+		},
+		"no policy": func(_ string, img *images.Image) { img.Policy = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarnessWith(t, prepare)
+			_, err := h.svc.Create(h.ctx, h.spec("node"))
+			require.ErrorIs(t, err, apierr.ErrInvalid)
+			assert.ErrorContains(t, err, "Secure Boot")
+			assert.Empty(t, h.svc.List())
+		})
+	}
+
+	t.Run("a VM installed from an image not signed for Secure Boot", func(t *testing.T) {
+		h := newHarness(t)
+		v := h.create("old")
+		h.install(v.ID)
+		_, err := h.svc.Stop(h.ctx, v.ID)
+		require.NoError(t, err)
+		record := filepath.Join(v.Paths.Dir, "vm.json")
+		data, err := os.ReadFile(record) // #nosec G304 -- the test's VM record
+		require.NoError(t, err)
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(data, &raw))
+		delete(raw, "secureBoot")
+		data, err = json.Marshal(raw)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(record, data, 0o600))
+		h.restart()
+		started := h.rt.Count()
+		_, err = h.svc.Start(h.ctx, v.ID)
+		require.ErrorIs(t, err, apierr.ErrInvalid)
+		assert.ErrorContains(t, err, "not signed for Secure Boot")
+		assert.Equal(t, started, h.rt.Count(), "no QEMU started")
 	})
-	h.firmware = &qemu.Firmware{SecureBoot: true, RequiresSMM: true}
-	h.restart()
-
-	v := h.create("signed")
-	assert.True(t, v.SecureBoot, "the image signs its boot loader")
-	installer := h.waitInstances(1).Spec()
-	assert.True(t, installer.SecureBoot, "installer boot")
-	assert.True(t, installer.SMM)
-	boot := h.install(v.ID).Spec()
-	assert.True(t, boot.SecureBoot, "installed boot")
-	assert.True(t, boot.SMM)
-
-	// The same VM on a firmware that does not enforce Secure Boot.
-	h.firmware = &qemu.Firmware{}
-	h.restart()
-	_, err = h.svc.Start(h.ctx, v.ID)
-	require.NoError(t, err)
-	next := h.rt.At(h.rt.Count() - 1).Spec()
-	assert.False(t, next.SecureBoot, "setup mode")
-	assert.False(t, next.SMM)
 }
 
 // TestGuestRebootStartsANewBoot: QEMU of the installed boot ends on the

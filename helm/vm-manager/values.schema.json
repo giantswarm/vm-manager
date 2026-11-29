@@ -717,19 +717,6 @@
                     "type": "string",
                     "description": "CIDR of the default network, created at startup when missing."
                 },
-                "ovmf": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "code": {
-                            "type": "string",
-                            "description": "OVMF firmware code image and variable store template; empty probes the known locations (the image ships Ubuntu's under /usr/share/OVMF)."
-                        },
-                        "vars": {
-                            "type": "string"
-                        }
-                    }
-                },
                 "stopTimeout": {
                     "type": "string",
                     "description": "Graceful power-down before SIGKILL, also on shutdown."

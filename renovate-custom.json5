@@ -4,21 +4,21 @@
   // giantswarm/renovate-presets.
   customManagers: [
     {
-      // An Ubuntu package the Dockerfile pins through an ARG, announced by the
+      // The OVMF firmware the Dockerfile's firmware stage fetches, a release of
+      // the Giant Swarm EDK2 line pinned by tag and digest, announced by the
       // comment above it:
-      //   # renovate: suite=resolute-updates depName=ovmf-generic
-      //   ARG OVMF_GENERIC_VERSION=2025.11-3ubuntu7.2
-      // The suite is the archive pocket that carries the package's newest
-      // build (updates also receives every security update).
+      //   # renovate: datasource=docker depName=gsoci.azurecr.io/giantswarm/edk2-ovmf
+      //   ARG EDK2_OVMF_IMAGE=gsoci.azurecr.io/giantswarm/edk2-ovmf:edk2-stable202611-gs.5@sha256:…
+      // Tag and digest are bumped together; firmware/fetch.sh refuses a
+      // digest whose manifest names another version. The line's tags are the
+      // EDK2 stable tag with a -gs.<n> suffix, compared as the patch level.
       customType: 'regex',
-      description: 'Ubuntu packages pinned through a Dockerfile ARG',
+      description: 'OVMF firmware of the Giant Swarm EDK2 line (Dockerfile firmware stage)',
       managerFilePatterns: ['/^Dockerfile$/'],
       matchStrings: [
-        '#\\s*renovate:\\s*suite=(?<suite>\\S+)\\s+depName=(?<depName>\\S+)\\s+ARG\\s+\\w+=(?<currentValue>\\S+)',
+        '#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)\\s+ARG\\s+EDK2_OVMF_IMAGE=[^:\\s]+:(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})',
       ],
-      datasourceTemplate: 'deb',
-      versioningTemplate: 'deb',
-      registryUrlTemplate: 'https://archive.ubuntu.com/ubuntu?suite={{suite}}&components=main&binaryArch=amd64',
+      versioningTemplate: 'regex:^edk2-stable(?<major>\\d{4})(?<minor>\\d{2})-gs\\.(?<patch>\\d+)$',
     },
     {
       // The CNI release a cni sysext is built from, one entry per CNI in
@@ -87,16 +87,16 @@
       enabled: false,
     },
     {
-      // ovmf-generic is the firmware every VM boots with and PCR 0 measures
-      // it: golden PCR values recorded under one build fail under the next.
-      // The subject is the release note, so it says so.
-      description: 'A new OVMF build invalidates recorded golden PCR values; its pull request and release note say so',
-      matchDatasources: ['deb'],
-      matchPackageNames: ['ovmf-generic'],
-      commitMessageTopic: 'OVMF',
+      // The OVMF firmware every VM boots with is built from this EDK2
+      // release, and PCR 0 measures it: golden PCR values recorded under one
+      // build fail under the next. The subject is the release note, so it
+      // says so.
+      description: 'A new EDK2 release invalidates recorded golden PCR values; its pull request and release note say so',
+      matchDepNames: ['tianocore/edk2'],
+      commitMessageTopic: 'OVMF firmware (EDK2)',
       commitMessageExtra: 'to {{{newVersion}}}, re-record golden PCRs',
       prBodyNotes: [
-        '**Firmware change: golden PCR values must be recorded again.** `ovmf-generic` is the OVMF build every VM boots with, and PCR 0 measures it. Golden values recorded under the current build fail every quote under this one (`golden mismatch: pcr 0`), and a VM created with attestation required never receives its user-data. After this release, record the values again for every image in use: README, section Attestation, "Recording golden values again".',
+        '**Firmware change: golden PCR values must be recorded again.** The OVMF firmware every VM boots with is built from this EDK2 release (`firmware/README.md`), and PCR 0 measures it. Golden values recorded under the current build fail every quote under this one (`golden mismatch: pcr 0`). The release records them for its own guest image; record them again for every other image in use: README, section Attestation, "Recording golden values again". Check that every patch in `firmware/patches` still applies, and drop the ones this release carries.',
       ],
     },
   ],

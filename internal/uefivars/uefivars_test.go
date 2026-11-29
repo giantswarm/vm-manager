@@ -134,92 +134,60 @@ func TestSignatureList(t *testing.T) {
 	assert.Equal(t, len(l), off)
 }
 
-func TestEnrollDB(t *testing.T) {
+// imageKeys are the keys vm-manager enrolls: the image certificate as PK,
+// KEK and db.
+func imageKeys(c *x509.Certificate) SecureBootKeys {
+	return SecureBootKeys{PK: c, KEK: c, DB: []*x509.Certificate{c}}
+}
+
+// TestEnrollSecureBootFile: the store keeps its mode and size, a store
+// already in that state is left in place, and the same certificate gives the
+// same store, which keeps PCR 7 the same for every VM of an image.
+func TestEnrollSecureBootFile(t *testing.T) {
 	dir := t.TempDir()
 	vars := filepath.Join(dir, "vars.fd")
 	require.NoError(t, os.WriteFile(vars, emptyStore(t), 0o600))
 	c := testCert(t, "image")
 
-	changes, err := EnrollDB(vars, c)
+	changes, err := EnrollSecureBoot(vars, imageKeys(c))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"db written"}, changes)
+	assert.Equal(t, []string{"PK written", "KEK written", "db written"}, changes)
 	st, err := os.Stat(vars)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o600), st.Mode().Perm(), "mode kept")
 	assert.Equal(t, int64(0x84000), st.Size(), "size kept")
 	data, err := os.ReadFile(vars) // #nosec G304 -- the test's temp file
 	require.NoError(t, err)
-	s, err := Parse(data)
-	require.NoError(t, err)
-	v, ok := s.Get("db", ImageSecurityDatabase)
-	require.True(t, ok)
-	assert.Equal(t, SignatureList(c), v.Data)
 
-	// Already in that state: nothing changes, the file is not rewritten.
 	before, err := os.Stat(vars)
 	require.NoError(t, err)
-	changes, err = EnrollDB(vars, c)
+	changes, err = EnrollSecureBoot(vars, imageKeys(c))
 	require.NoError(t, err)
 	assert.Empty(t, changes)
 	after, err := os.Stat(vars)
 	require.NoError(t, err)
 	assert.True(t, os.SameFile(before, after), "an unchanged store is left in place")
 
-	// Deterministic: the same certificate gives the same store, which keeps
-	// PCR 7 the same for every VM of an image.
 	other := filepath.Join(dir, "other.fd")
 	require.NoError(t, os.WriteFile(other, emptyStore(t), 0o600))
-	_, err = EnrollDB(other, c)
+	_, err = EnrollSecureBoot(other, imageKeys(c))
 	require.NoError(t, err)
 	otherData, err := os.ReadFile(other) // #nosec G304 -- the test's temp file
 	require.NoError(t, err)
 	assert.Equal(t, data, otherData)
 
-	_, err = EnrollDB(vars)
-	assert.Error(t, err, "no certificate")
-	_, err = EnrollDB(filepath.Join(dir, "missing.fd"), c)
+	_, err = EnrollSecureBoot(filepath.Join(dir, "missing.fd"), imageKeys(c))
 	assert.Error(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "junk.fd"), []byte("junk"), 0o600))
-	_, err = EnrollDB(filepath.Join(dir, "junk.fd"), c)
+	_, err = EnrollSecureBoot(filepath.Join(dir, "junk.fd"), imageKeys(c))
 	assert.Error(t, err)
 }
 
-// TestEnrollDBUndoesTheGuest: what a guest in setup mode may have written
-// (its own certificate in db, a PK, KEK or dbx) is gone after the next
-// enrollment, and db is the image's again.
-func TestEnrollDBUndoesTheGuest(t *testing.T) {
-	vars := filepath.Join(t.TempDir(), "vars.fd")
-	data := emptyStore(t)
-	img, guest := testCert(t, "image"), testCert(t, "guest")
-	s, err := Parse(data)
-	require.NoError(t, err)
-	require.NoError(t, s.Set("db", ImageSecurityDatabase, AttrDB, SignatureList(img, guest)))
-	require.NoError(t, s.Set("PK", GlobalVariable, AttrDB, SignatureList(guest)))
-	require.NoError(t, s.Set("KEK", GlobalVariable, AttrDB, SignatureList(guest)))
-	require.NoError(t, s.Set("dbx", ImageSecurityDatabase, AttrDB, SignatureList(img)))
-	require.NoError(t, s.Set("BootOrder", GlobalVariable, 0x7, []byte{1, 0}))
-	require.NoError(t, os.WriteFile(vars, s.Bytes(), 0o600))
-
-	changes, err := EnrollDB(vars, img)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"PK removed", "KEK removed", "dbx removed", "db replaced"}, changes)
-	got, err := os.ReadFile(vars) // #nosec G304 -- the test's temp file
-	require.NoError(t, err)
-	s, err = Parse(got)
-	require.NoError(t, err)
-	names := []string{}
-	for _, v := range s.Variables() {
-		names = append(names, v.Name)
-	}
-	assert.ElementsMatch(t, []string{"BootOrder", "db"}, names, "other variables stay")
-	db, _ := s.Get("db", ImageSecurityDatabase)
-	assert.Equal(t, SignatureList(img), db.Data)
-}
-
-// TestEnrollDBDuplicateRecords: a store with two live db records (the
-// image's first, another after it), or the image's in deleted transition, is
-// not taken as enrolled: every record goes and one plain db is written.
-func TestEnrollDBDuplicateRecords(t *testing.T) {
+// TestEnrollSecureBootDuplicateRecords: a store with two live db records
+// (the image's first, another after it), or the image's in deleted
+// transition, is not taken as enrolled: every record goes and one plain db
+// is written.
+func TestEnrollSecureBootDuplicateRecords(t *testing.T) {
 	img, guest := testCert(t, "image"), testCert(t, "guest")
 	for name, prepare := range map[string]func(t *testing.T, s *Store){
 		"two live records": func(t *testing.T, s *Store) {
@@ -240,9 +208,9 @@ func TestEnrollDBDuplicateRecords(t *testing.T) {
 			prepare(t, s)
 			vars := filepath.Join(t.TempDir(), "vars.fd")
 			require.NoError(t, os.WriteFile(vars, s.Bytes(), 0o600))
-			changes, err := EnrollDB(vars, img)
+			changes, err := EnrollSecureBoot(vars, imageKeys(img))
 			require.NoError(t, err)
-			assert.Equal(t, []string{"db replaced"}, changes)
+			assert.Equal(t, []string{"PK written", "KEK written", "db replaced"}, changes)
 			got, err := os.ReadFile(vars) // #nosec G304 -- the test's temp file
 			require.NoError(t, err)
 			s, err = Parse(got)
@@ -337,7 +305,7 @@ func TestParseCertificates(t *testing.T) {
 // TestEnrollSecureBoot: PK, KEK and db are the given certificates, and what
 // would keep OVMF in setup mode, Secure Boot off or db extended (a
 // SecureBootEnable of 0, CustomMode, dbx) is gone; a second run changes
-// nothing, and an EnrollDB afterwards returns the store to setup mode.
+// nothing, and a key the guest replaced is the given one again.
 func TestEnrollSecureBoot(t *testing.T) {
 	vars := filepath.Join(t.TempDir(), "vars.fd")
 	data := emptyStore(t)
@@ -383,10 +351,6 @@ func TestEnrollSecureBoot(t *testing.T) {
 	changes, err = EnrollSecureBoot(vars, keys)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"KEK replaced"}, changes)
-
-	changes, err = EnrollDB(vars, img)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"PK removed", "KEK removed"}, changes, "back to setup mode, db already in place")
 
 	for _, bad := range []SecureBootKeys{{KEK: exchange, DB: keys.DB}, {PK: platform, DB: keys.DB}, {PK: platform, KEK: exchange}} {
 		_, err := EnrollSecureBoot(vars, bad)

@@ -208,7 +208,7 @@ Phase B, installed boot (every boot from now on):
    line switch; a boot of vm-manager's that
    skips it reaches `READY=1` without a verified ready quote and is killed as well. Proven
    by `e2e/attestation_test.go`: verified quote, user-data applied by Ignition; a boot on
-   `OVMF_CODE.secboot.4m.fd` rejected with a golden mismatch on PCR 0 and 7 and killed;
+   a distribution's OVMF build rejected with a golden mismatch on PCR 0 and killed;
    and by `e2e/attestation_skipped_test.go` for the routes that skip the unit.
 6. Ignition (first boot only: `ignition.firstboot` on the cmdline) fetches the Ignition
    config from `/user-data` (`ignition-fetch.service`), runs its disks, mount and files
@@ -321,8 +321,8 @@ closed it; open follow-ups are scheduled in [plan.md](plan.md).
   the initrd; PCR 11 sees none of it. Now the image signs its UKI and systemd-boot with
   its key and says so in `policy.json` (`secure_boot`); vm-manager enrolls the image
   certificate as PK, KEK and db before every start (`uefivars.EnrollSecureBoot`) and boots
-  the Secure Boot build of OVMF with SMM when its QEMU firmware descriptor asks for it
-  (`qemu.ProbeFirmware`), so the stub ignores loader command lines. The installer puts no
+  every VM on its own OVMF build with SMM and Secure Boot (`firmware/README.md`), so the
+  stub ignores loader command lines; `create_vm` refuses an image without `secure_boot`. The installer puts no
   credential on the ESP (vm-manager passes them over SMBIOS on every boot) and the image
   turns off the pcrlock notification that would write one. Both stages quote PCR 12; the
   verifier replays the firmware event log and the userspace log's `os-separator` against
@@ -521,7 +521,7 @@ The e2e tests print these as `install_seconds=`, `boot_to_ready_seconds=`,
 
 ## Host prerequisites
 
-For `vm-manager serve`: qemu-system-x86_64, an OVMF build (edk2-ovmf), swtpm, systemd
+For `vm-manager serve`: qemu-system-x86_64, vm-manager's own OVMF build (`make firmware`), swtpm, systemd
 (`systemd-ssh-proxy` only for a person's own `ssh root@vsock/<cid>`), `/dev/kvm` and `/dev/vhost-vsock` accessible by the
 service user, optionally systemd 261's `io.systemd.StorageProvider` (plain files
 otherwise). For the image build: mkosi >= 27, erofs-utils, pefile, gnupg, util-linux

@@ -420,13 +420,14 @@ func TestVerifierPinsAK(t *testing.T) {
 	fp, otherFP := tpmquote.Fingerprint(&e.ak.Public), tpmquote.Fingerprint(&other.Public)
 	require.NotEqual(t, fp, otherFP)
 
-	// The guest is up, without a sysext; this test is about keys, so let
-	// both stages accept the ready phase path in PCR 11 (and the PCR 13 of
-	// an initrd).
+	// The guest is up, without Kubernetes (the os-separator alone in PCR
+	// 13, which an initrd may hold too); this test is about keys, so let
+	// both stages accept the ready phase path in PCR 11.
 	for _, phase := range []string{"leave-initrd", "sysinit", "ready"} {
 		e.sim.Extend(11, phase)
 	}
 	e.policy.PCR11[attest.PhaseInitrd] = e.policy.PCR11[attest.PhaseReady]
+	e.sim.Extend(13, attest.OSSeparator)
 
 	// Ready before any initrd quote: nothing is pinned yet, so nothing is trusted.
 	res := e.submit(e.request(e.ak, imds.StageReady))

@@ -80,16 +80,21 @@ func recordSuiteGolden() (cleanup func()) {
 }
 
 // recordGolden builds vm-manager into bin and runs `vm-manager image
-// golden` on the image in imageDir, its VMs below workDir, its output to
-// out.
+// golden` on the image in imageDir with vm-manager's own firmware
+// (firmwareFiles), its VMs below workDir, its output to out.
 func recordGolden(ctx context.Context, root, bin, imageDir, workDir string, out io.Writer) error {
 	build := exec.CommandContext(ctx, "go", "build", "-o", bin, ".") // #nosec G204 -- the go toolchain, output under the suite's dir
 	build.Dir = root
 	if b, err := build.CombinedOutput(); err != nil {
 		return fmt.Errorf("go build: %w: %s", err, b)
 	}
+	ovmfCode, ovmfVars, err := firmwareFiles(root)
+	if err != nil {
+		return err
+	}
 	started := time.Now()
-	cmd := exec.CommandContext(ctx, bin, "image", "golden", imageID, "--image-dir", imageDir, "--work-dir", workDir) // #nosec G204 -- the binary built above
+	cmd := exec.CommandContext(ctx, bin, "image", "golden", imageID, "--image-dir", imageDir, "--work-dir", workDir, // #nosec G204 -- the binary built above
+		"--ovmf-code", ovmfCode, "--ovmf-vars", ovmfVars)
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("vm-manager image golden: %w", err)

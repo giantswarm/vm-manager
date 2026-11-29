@@ -44,11 +44,11 @@ var noLoginUnits = []string{
 // and checks the guest offers no login and no shell (images/README.md, Image
 // content): every getty and the debug shell masked, emergency and rescue
 // mode without a shell, no getty or shell process. Root then appends
-// switchesOption to the loader entry, which a boot takes over the UKI's own
-// command line while Secure Boot is off, and reboots: the attestation units
-// still run, a quote is judged and rejected for the command line, and
-// vm-manager kills the boot; its console shows the initrd's attestation
-// unit started and no root shell.
+// switchesOption to the loader entry and reboots: systemd-stub ignores it
+// under Secure Boot, systemd-boot measures it, the attestation units run, a
+// quote is judged and rejected for the command line, and vm-manager kills
+// the boot; its console shows the initrd's attestation unit started and no
+// root shell.
 func TestGuestNoLogin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), noLoginTimeout)
 	defer cancel()

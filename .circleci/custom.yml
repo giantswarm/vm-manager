@@ -24,11 +24,12 @@
 # set a release built at the same time ships, and the golden boots below are
 # the release's own gate for whatever changed since.
 #
-# The golden values follow the container image (PCR 0 measures its pinned
-# ovmf-generic, PCR 2 its QEMU's virtio-net option ROM) and the guest image
-# (PCRs 4 and 13), so they are recorded after push-to-registries-release by
-# booting on that image itself, as its pods do (its vm-manager, QEMU 10.2,
-# swtpm and OVMF; vm-manager keeps QEMU off the io_uring main loop that
+# The golden values follow the container image (PCR 0 measures the OVMF
+# firmware of the EDK2 line it pins, firmware/README.md; PCR 2 its
+# QEMU's virtio-net option ROM) and the guest image (PCRs 4 and 13), so they
+# are recorded after push-to-registries-release by booting on that image
+# itself, as its pods do (its vm-manager, QEMU 10.2, swtpm and firmware;
+# vm-manager keeps QEMU off the io_uring main loop that
 # stalled the vTPM, giantswarm/vm-manager#84), on a machine with /dev/kvm:
 # CircleCI's android machine image (Ubuntu 24.04) is the one with nested
 # virtualization.

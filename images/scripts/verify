@@ -135,6 +135,7 @@ ok "/etc/systemd/import-pubring.pgp matches the dev key"
 #     installer forwards none and the pcrlock notification is off, so PCR 12
 #     holds nothing vm-manager cannot predict.
 cert="$build/$name.crt"
+command -v sbverify >/dev/null || fail "sbverify (sbsigntools) is not installed: scripts/install-build-deps"
 sbverify --cert "$cert" "$uki" >/dev/null 2>&1 || fail "the UKI is not signed with $cert"
 extract /usr/lib/systemd/boot/efi
 loader="$tmp/root/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed"

@@ -15,9 +15,9 @@
 //	make e2e                         # go test -tags e2e -count=1 -timeout 45m -v ./e2e/...
 //	VM_MANAGER_E2E_IMAGE_DIR=... make e2e
 //
-// They need /dev/kvm and /dev/vhost-vsock, qemu-system-x86_64, swtpm, the
-// OVMF firmware (Arch edk2-ovmf or Debian/Ubuntu ovmf, found the way
-// `vm-manager serve` finds it), sfdisk, and the image artifacts built by
+// They need /dev/kvm and /dev/vhost-vsock, qemu-system-x86_64, swtpm,
+// vm-manager's own firmware (`make firmware` fetches it into firmware/build,
+// or set $VM_MANAGER_E2E_FIRMWARE_DIR), sfdisk, and the image artifacts built by
 // `make -C images keys base` (giantswarm-vm-base_<v>.efi and .raw in
 // images/build, or in $VM_MANAGER_E2E_IMAGE_DIR). ssh into the guest is
 // dialed over AF_VSOCK from Go, so no ssh client or systemd-ssh-proxy is

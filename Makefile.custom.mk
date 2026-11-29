@@ -110,8 +110,16 @@ build-linux-amd64: ## Build the static linux/amd64 binary the Dockerfile expects
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X '$(MODULE)/pkg/project.version=$(or $(VERSION),dev)' -X '$(MODULE)/pkg/project.buildTimestamp=$(BUILDTIMESTAMP)' -X '$(MODULE)/pkg/project.gitSHA=$(GITSHA1)' $(DEV_SIGNING_LDFLAGS)" -o $(BINARY)-linux-amd64 .
 
 .PHONY: docker-build
-docker-build: build-linux-amd64 ## Build the container image locally (TAG=vm-manager:dev): the binary and the QEMU/swtpm/OVMF runtime.
+docker-build: build-linux-amd64 ## Build the container image locally (TAG=vm-manager:dev): the binary, QEMU, swtpm and the OVMF firmware of the EDK2 line the Dockerfile pins.
 	docker build --build-arg TARGETOS=linux --build-arg TARGETARCH=amd64 -t $(or $(TAG),vm-manager:dev) .
+
+# The firmware the container image ships, for a vm-manager or the e2e tests
+# running on this host (serve --ovmf-code/--ovmf-vars, VM_MANAGER_E2E_FIRMWARE_DIR):
+# the release the Dockerfile pins, fetched as its firmware stage does.
+# firmware/README.md says what it is.
+.PHONY: firmware
+firmware: ## Fetch the OVMF firmware VMs boot with, the release of the Giant Swarm EDK2 line the Dockerfile pins, into firmware/build/.
+	firmware/fetch.sh "$$(sed -n 's/^ARG EDK2_OVMF_IMAGE=//p' Dockerfile)" firmware/build
 
 .PHONY: guest-image
 guest-image: ## Build the guest image in a privileged archlinux container (hack/guest-image-build.sh) into images/build/; `make image` is the native Arch build.

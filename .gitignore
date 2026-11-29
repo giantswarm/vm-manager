@@ -5,6 +5,7 @@
 /images/*/mkosi.cache/
 /images/*/mkosi.builddir/
 /images/keys/
+/firmware/build/
 *.raw
 *.efi
 *.qcow2

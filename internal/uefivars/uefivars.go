@@ -1,23 +1,19 @@
 // Package uefivars edits the variable store of an OVMF (EDK2) firmware
 // volume, the file QEMU maps as the writable pflash next to the read-only
 // firmware code. vm-manager uses it for one thing: enrolling a guest image's
-// signing certificate into the VM's UEFI signature database (db), so that the
-// guest kernel loads it onto its platform keyring and verifies the image's
-// dm-verity root hash signatures and its IPE policy against it
-// (images/README.md, IPE). For an image that signs its boot loader and UKI,
-// EnrollSecureBoot also enrolls the certificate as PK and KEK: OVMF's Secure
-// Boot build then starts in user mode and runs only what db signs. EnrollDB
-// writes db alone: the firmware stays in setup mode and boots what it booted
-// before.
+// signing certificate as PK, KEK and db (EnrollSecureBoot). The firmware
+// vm-manager builds (firmware/README.md) then starts in user mode with Secure
+// Boot on and runs only the boot loader and UKI the image's key signed, and
+// the guest kernel loads db onto its platform keyring and verifies the
+// image's dm-verity root hash signatures and its IPE policy against it
+// (images/README.md, IPE).
 //
-// Setup mode authenticates no write to the Secure Boot variables, so root in
-// the guest can change db at runtime, and a reset of the same QEMU process
-// would boot with it; in user mode a change needs a signature of the PK's or
-// KEK's key, which for vm-manager's images is the image key the build
-// discards. Either way the enrollment is not a one-time step but the state
-// vm-manager writes before every start of a VM's QEMU (Spec.UEFIDB and
-// SecureBoot in internal/runtime/qemu), and a guest's reboot is a new QEMU
-// process: whatever the previous boot wrote is gone.
+// In user mode a change of the Secure Boot variables needs a signature of
+// the PK's or KEK's key, which for vm-manager's images is the image key the
+// build discards, and only the firmware's SMM code writes the store at all.
+// The enrollment is still not a one-time step but the state vm-manager
+// writes before every start of a VM's QEMU (Spec.UEFIDB in
+// internal/runtime/qemu), and a guest's reboot is a new QEMU process.
 //
 // The store is the authenticated-variable format of
 // MdeModulePkg/Include/Guid/VariableFormat.h: an EFI_FIRMWARE_VOLUME_HEADER
@@ -386,23 +382,6 @@ var (
 	}
 )
 
-// EnrollDB makes the variable store file at path hold the certificates as
-// db, with AttrDB, and none of PK, KEK, dbx, dbt and dbr: without a PK the
-// firmware stays in setup mode and boots what it booted before. It returns
-// what it changed ("db written", "db replaced", "PK removed", ...), nothing
-// for a store that already was in that state, which it leaves untouched;
-// otherwise the file is replaced (a temporary file renamed over it).
-func EnrollDB(path string, certs ...*x509.Certificate) ([]string, error) {
-	if len(certs) == 0 {
-		return nil, errors.New("enroll db: no certificate")
-	}
-	changes, err := enroll(path, map[variableID][]byte{db: SignatureList(certs...)}, append([]variableID{pk, kek}, revocations...))
-	if err != nil {
-		return nil, fmt.Errorf("enroll db: %w", err)
-	}
-	return changes, nil
-}
-
 // SecureBootKeys are the certificates EnrollSecureBoot writes: the platform
 // key, the key exchange key and the signature database.
 type SecureBootKeys struct {
@@ -416,8 +395,10 @@ type SecureBootKeys struct {
 // dbt, dbr, SecureBootEnable and CustomMode: OVMF's Secure Boot build then
 // starts in user mode with Secure Boot on and runs only images db signs. A
 // guest cannot change the three without a signature of PK's or KEK's key,
-// and vm-manager writes them again before every start. Changes are reported
-// and the file written as by EnrollDB.
+// and vm-manager writes them again before every start. It returns what it
+// changed ("PK written", "db replaced", "dbx removed", ...), nothing for a
+// store that already was in that state, which it leaves untouched;
+// otherwise the file is replaced (a temporary file renamed over it).
 func EnrollSecureBoot(path string, keys SecureBootKeys) ([]string, error) {
 	if keys.PK == nil || keys.KEK == nil || len(keys.DB) == 0 {
 		return nil, errors.New("enroll secure boot: PK, KEK and at least one db certificate are required")

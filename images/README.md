@@ -355,8 +355,8 @@ pipeline records them: `vm-manager image golden giantswarm-vm-base --image-dir <
 a reference VM on the firmware the server boots and writes the golden values and
 `golden_firmware`, the firmware build they belong to; vm-manager has no mode that accepts
 a PCR without one. A boot on other firmware is then refused (`e2e/attestation_test.go`
-proves this with a distribution's OVMF build: `golden mismatch` on PCR 0, the VM killed
-before user-data is released).
+proves this with a distribution's Secure Boot build of OVMF in place of vm-manager's own:
+`golden mismatch` on PCR 0, the VM killed before user-data is released).
 
 ## Persistent state
 
@@ -841,7 +841,7 @@ How it holds together:
 | Piece | Where | Does |
 |---|---|---|
 | Trust in the image's key | vm-manager | `create_vm` keeps a copy of the image's certificate (`<id>_<v>.crt`, which is `keys/verity.crt`) in the VM's directory, and every start of the VM's QEMU writes it into the VM's UEFI variable store as PK, KEK and db and removes dbx, dbt, dbr, `SecureBootEnable` and `CustomMode` (`internal/uefivars`, `qemu.Spec.UEFIDB` and `SecureBoot`): the firmware starts in user mode with Secure Boot on. The guest kernel loads db onto its `.platform` keyring, which Arch's kernel trusts for dm-verity root hash signatures and for IPE policies (`CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG_PLATFORM_KEYRING`, `CONFIG_IPE_POLICY_SIG_PLATFORM_KEYRING`). A VM keeps the certificate of the image it was created from |
-| Secure Boot | image, vm-manager | The UKI, the kernel in it and systemd-boot are signed with the image key (`SecureBoot=` in `mkosi.conf`), and `policy.json` says so (`"secure_boot": true`, written by `scripts/verify` after `sbverify`). vm-manager boots such an image on the Secure Boot build of OVMF (`OVMF_CODE_4M.secboot.fd`), with System Management Mode because its QEMU firmware descriptor says the build needs it: OVMF runs only what db signs, and systemd-stub ignores a command line a loader entry passes (the UKI has its own). An image without `secure_boot`, or a firmware that does not enforce Secure Boot, boots in setup mode with db alone |
+| Secure Boot | image, vm-manager | The UKI, the kernel in it and systemd-boot are signed with the image key (`SecureBoot=` in `mkosi.conf`), and `policy.json` says so (`"secure_boot": true`, written by `scripts/verify` after `sbverify`). Every VM boots vm-manager's own OVMF (`firmware/README.md`), with System Management Mode and the image certificate as PK, KEK and db: OVMF runs only what db signs, and systemd-stub ignores a command line a loader entry passes (the UKI has its own). `create_vm` refuses an image without `secure_boot` |
 | The trust anchor out of the guest's reach | vm-manager | Only SMM code writes the variable store (the pflash is secure), and PK, KEK and db change only with a signature of the image key, which the build discards; the store is rewritten before every QEMU start anyway, and the installed boot runs with `-no-reboot`: the guest's reboot ends QEMU (`SHUTDOWN` reason `guest-reset`) and vm-manager starts the next boot as a new process, instead of a reset that would boot from the store as the guest left it |
 | The ESP out of the boot | image, verifier | The ESP is writable for root, so nothing on it may change a boot unnoticed. The installed ESP carries the signed boot loader, the signed UKI and its Type #1 entry, and no credential or extension: the installer forwards none and `systemd-sysupdate-notify-pcrlock.socket` is off. The verifier rejects any command line in PCR 12 that vm-manager did not pass (systemd-boot measures an entry's `options` even where the stub ignores them), any credential or configuration extension archive in PCR 12, and at the initrd stage anything in PCR 13 beyond the os-separator (an extension image) |
 | IPE started | UKI command line | `lsm=` is the kernel's `CONFIG_LSM` (`landlock,lockdown,yama,integrity,bpf`) plus `ipe`: Arch builds IPE in but does not start it |
@@ -892,8 +892,9 @@ What the policy means for workloads and what it does not cover:
 
   The routes to executable memory that IPE's checks do not see are closed below.
 
-Local work: `make -C images smoke-boot` enrolls the certificate into the NVRAM template it
-hands systemd-vmspawn (`vm-manager image enroll <vars> --cert <crt>`, what vm-manager does before every QEMU start)
+Local work: `make -C images smoke-boot` enrolls the certificate as PK, KEK and db into the
+NVRAM template it hands systemd-vmspawn (`vm-manager image enroll <vars> --cert <crt>`, what
+vm-manager does before every QEMU start), boots vm-manager's own firmware with Secure Boot
 and asserts the policy active and enforcing; the e2e harness enrolls it the same way. Without
 the certificate the image does not boot (see Fail closed above).
 
@@ -1124,11 +1125,13 @@ the `modules-load`/`sysctl` ordering. That is what a smoke boot with the sysext 
 `/var/lib/extensions/` must watch for (see Deviations).
 
 `make smoke-boot` (`scripts/smoke-boot`): `systemd-vmspawn --image=build/smoke.raw
---firmware=uefi --secure-boot=no --efi-nvram-template=build/smoke-vars.fd --tpm=yes
---console=read-only --network-user-mode` (QEMU, OVMF, swtpm) on a throw-away sparse copy
-of the image grown to 8G. The NVRAM template is the host's OVMF variable template with
-`build/<id>_<v>.crt` in db (`go run .. image enroll`), as vm-manager writes it for every
-VM. Three boot credentials: a fixed `system.machine_id` and a
+--firmware=build/smoke-firmware.json --secure-boot=yes --efi-nvram-template=build/smoke-vars.fd
+--tpm=yes --console=read-only --network-user-mode` (QEMU, OVMF, swtpm) on a throw-away
+sparse copy of the image grown to 8G. The firmware is vm-manager's own build
+(`firmware/README.md`; `make firmware` in the repository root, or `SMOKE_FIRMWARE_DIR`),
+described to vmspawn as needing SMM and enforcing Secure Boot; the NVRAM template is its
+variable store with `build/<id>_<v>.crt` as PK, KEK and db (`go run .. image enroll`), as
+vm-manager writes it for every VM. Three boot credentials: a fixed `system.machine_id` and a
 `systemd.extra-unit.*`/`systemd.unit-dropin.*` pair that, after `systemctl
 is-system-running --wait`, prints the IPE policy's state to the console and powers the VM
 off. `timeout 180`, console in `build/smoke.log`, asserts the policy active and
