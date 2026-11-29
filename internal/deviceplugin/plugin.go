@@ -11,6 +11,13 @@
 // not the unit, a vm-manager pod is). It registers with the kubelet through
 // its registration socket and registers again whenever the kubelet removed
 // the plugin's socket, which it does when it restarts.
+//
+// Each instance serves a socket of its own name (SocketName with the
+// instance's name, the pod's), so a new plugin can register next to the old
+// one during a rollout: the kubelet moves the resource to the newer
+// registration, and the old plugin leaving no longer marks the devices
+// unhealthy, which would reject every pod admitted until the new one
+// registered.
 package deviceplugin
 
 import (
@@ -22,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,9 +42,9 @@ import (
 const (
 	// ResourceName is the extended resource a vm-manager pod requests.
 	ResourceName = "giantswarm.io/kvm"
-	// SocketName is the plugin's socket in the kubelet's device plugin
-	// directory.
-	SocketName = "vm-manager-kvm.sock"
+	// SocketName is the stem of the plugin's socket in the kubelet's device
+	// plugin directory: <stem>-<instance>.sock.
+	SocketName = "vm-manager-kvm"
 	// DefaultCount is how many pods of a node may hold the devices at once.
 	DefaultCount = 10
 	// DefaultCheckInterval paces the health and socket checks.
@@ -56,6 +64,9 @@ type Options struct {
 	// HostRoot is where the host's root is seen to check the devices exist
 	// ("/" when the plugin sees the host's /dev, a mount of it otherwise).
 	HostRoot string
+	// Instance names this plugin's socket (the pod's name); the hostname
+	// when empty.
+	Instance string
 	// Count is the number of devices advertised.
 	Count int
 	// CheckInterval paces health and socket checks.
@@ -94,7 +105,30 @@ func New(opts Options) *Plugin {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	if opts.Instance == "" {
+		opts.Instance, _ = os.Hostname()
+	}
 	return &Plugin{opts: opts, log: opts.Logger, changed: make(chan struct{})}
+}
+
+// Socket is the name of this instance's socket in the kubelet's directory.
+func (p *Plugin) Socket() string {
+	return socketName(p.opts.Instance)
+}
+
+// socketName is SocketName with the instance's name in it, reduced to the
+// characters a file name and the kubelet's endpoint take.
+func socketName(instance string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '.' {
+			return r
+		}
+		return '-'
+	}, instance)
+	if clean == "" {
+		return SocketName + ".sock"
+	}
+	return SocketName + "-" + clean + ".sock"
 }
 
 // Run serves and registers until ctx ends, starting over whenever the
@@ -119,7 +153,7 @@ func (p *Plugin) Run(ctx context.Context) error {
 // serveOnce serves the plugin socket, registers with the kubelet and
 // returns when the socket disappears (the kubelet restarted) or ctx ends.
 func (p *Plugin) serveOnce(ctx context.Context) error {
-	socket := filepath.Join(p.opts.Dir, SocketName)
+	socket := filepath.Join(p.opts.Dir, p.Socket())
 	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stale plugin socket: %w", err)
 	}
@@ -164,7 +198,7 @@ func (p *Plugin) register(ctx context.Context) error {
 	defer cancel()
 	_, err = pluginapi.NewRegistrationClient(conn).Register(rctx, &pluginapi.RegisterRequest{
 		Version:      pluginapi.Version,
-		Endpoint:     SocketName,
+		Endpoint:     p.Socket(),
 		ResourceName: ResourceName,
 		Options:      &pluginapi.DevicePluginOptions{},
 	})

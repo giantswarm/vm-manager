@@ -376,8 +376,9 @@ Two systems, one job each. **CircleCI** releases: the devctl-generated pipeline
 runs `make test` (go-build), builds and pushes the container image
 `gsoci.azurecr.io/giantswarm/vm-manager` and the chart to the giantswarm catalog — a dev
 image and dev chart on every branch, the release on every `v*` tag the Auto Release workflow
-cuts — and runs the chart's install smoke on a kind cluster (`execute-chart-tests`:
-[`.ats/main.yaml`](../.ats/main.yaml), `tests/ats/test_smoke.py`, `tests/test-values.yaml`).
+cuts. It runs no chart tests (`gen.ci.skipATS`): its kind cluster has no KVM, and the chart
+does not run without its device plugin. The install smoke runs on a KVM runner instead
+(`chart.yml`, job `smoke`).
 The repo-owned `guest-image` job in [`.circleci/custom.yml`](../.circleci/custom.yml) builds
 the guest image on the tag (mkosi in a privileged archlinux container on a machine executor,
 `hack/guest-image-build.sh`) and publishes it as the OCI artifact
@@ -403,7 +404,7 @@ automation. The tiers are those of [design.md](design.md) "Testing strategy".
 | `test.yml` | `ubuntu-latest` | every PR, push to main | `make test vet-e2e` (T0/T1, plus `go vet -tags e2e ./e2e/...` so the e2e package cannot rot unnoticed) and `make lint lint-e2e` |
 | `image.yml` | `archlinux:latest` container (`--privileged`) on `ubuntu-26.04` | PRs touching `images/**`, `cmd/vm-agent/**`, `internal/agent/**` or the workflow; push to main with the same paths; manual; called by `e2e.yml` | `make -C images` (all: keys, base image, every Kubernetes sysext of `KUBERNETES_VERSIONS`, verify; T2), sizes and the expected PCR 11 values in the job summary, `images/build/` (UKI, disk image, split partitions, `sysupdate/`, `policy.json`; not `base/`) as the **`guest-image`** artifact, 7 days (30 on main) |
 | `e2e.yml` | `ubuntu-26.04` (nested KVM) | every PR, push to main: **fast** subset; nightly 02:17 UTC and manual: **full** suite | T3: `go test -tags e2e` against the artifact, consoles and logs as the **`e2e-logs-<suite>`** artifact |
-| `chart.yml` | `ubuntu-latest` | every PR, push to main | `make helm-lint helm-verify`: the chart lints and the render assertions of `hack/verify-chart.sh` hold (unprivileged with its seven capabilities and the device request, no seccomp switch, the init container under `RuntimeDefault`, the device plugin's DaemonSet the only node paths, the guest-image init container and its reference, the state claim, OAuth from the identity contract, the MCPServer CR) |
+| `chart.yml` | `ubuntu-latest`; the smoke on `ubuntu-26.04` (nested KVM) | every PR, push to main | `make helm-lint helm-verify`: the chart lints and the render assertions of `hack/verify-chart.sh` hold (unprivileged with its seven capabilities and the device request, no seccomp switch, the init container under `RuntimeDefault`, the device plugin's DaemonSet the only node paths, the guest-image init container and its reference, the state claim, OAuth from the identity contract, the MCPServer CR); smoke: the chart installs on a kind cluster whose node has the runner's `/dev/kvm` and `/dev/vhost-vsock` (`tests/test-values.yaml`, the image built from the branch), the device plugin advertises `giantswarm.io/kvm`, the pod is Ready under its own seccomp filter, and an upgrade that rolls the plugin and the pod together rejects no pod |
 
 The image build runs in an Arch container because the image is Arch (mkosi 27, systemd 261,
 erofs-utils, ukify, systemd-measure) and the hosted Ubuntu runner has none of that at the needed

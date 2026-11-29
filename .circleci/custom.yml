@@ -37,7 +37,7 @@
 # (.build_version, go-build's vm-manager-linux-amd64), so the job itself does
 # not depend on the ref it runs for.
 # Tags only: branch builds keep the GitHub Actions image and KVM e2e workflows
-# (test-only), and the ATS smoke installs the chart with the fetch off.
+# (test-only); the chart's install smoke runs on a KVM runner (chart.yml).
 commands:
   # Install a pinned cosign into the machine image, which does not carry one:
   # the same cosign major the orb's architect executor signs with, so the

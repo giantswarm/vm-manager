@@ -48,12 +48,15 @@ plugin | grep -qx ' *- device-plugin' || fail "the DaemonSet does not run vm-man
 plugin | grep -q 'privileged: true' && fail "the device plugin must not be privileged"
 plugin | sed -n '/^ *drop:$/,+1p' | grep -q '^ *- ALL$' || fail "the device plugin keeps capabilities"
 plugin | grep -qx ' *app.kubernetes.io/name: vm-manager-device-plugin' || fail "the device plugin's pods must not carry the server's selector labels"
-if render --set devicePlugin.enabled=false | grep -q 'kind: DaemonSet'; then
-  fail "devicePlugin.enabled=false still renders the DaemonSet"
+# No way to run without the plugin: the chart refuses an off switch.
+if render --set devicePlugin.enabled=false >/dev/null 2>&1; then
+  fail "the chart still takes devicePlugin.enabled: the device plugin is not optional"
 fi
-if deployment --set devicePlugin.enabled=false | grep -q 'giantswarm.io/kvm'; then
-  fail "devicePlugin.enabled=false still requests the device"
-fi
+# A rollout keeps the resource healthy: the new plugin surges in, on a socket
+# named after its pod.
+plugin | grep -q '^ *maxSurge: 1$' || fail "the device plugin's rollout does not surge"
+plugin | grep -q '^ *maxUnavailable: 0$' || fail "the device plugin's rollout stops the old plugin before the new one serves"
+plugin | grep -A3 'name: VM_MANAGER_DEVICE_PLUGIN_INSTANCE' | grep -q 'fieldPath: metadata.name' || fail "the device plugin's socket is not named after its pod"
 # vm-manager filters itself always: no flag, and no value that turns it off.
 if args | grep -q -- '--seccomp-filter'; then
   fail "the server still takes a seccomp switch: its filter is unconditional"

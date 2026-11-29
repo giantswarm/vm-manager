@@ -123,4 +123,4 @@ helm-verify: ## Render assertions for the chart (hack/verify-chart.sh).
 # pre-commit hooks (helm-schema-vm-manager, helm-docs): `pre-commit run -a`.
 
 .PHONY: helm-test
-helm-test: helm-lint helm-verify ## Every offline chart check (what the chart workflow runs); the install smoke is the ATS job of the CircleCI pipeline.
+helm-test: helm-lint helm-verify ## Every offline chart check (the chart workflow's verify job); its smoke job installs the chart on a KVM runner.

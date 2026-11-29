@@ -1,4 +1,3 @@
-{{- if .Values.devicePlugin.enabled }}
 {{- /*
 The kubelet device plugin that hands /dev/kvm and /dev/vhost-vsock to the
 Deployment's unprivileged pod (internal/deviceplugin): a container gets a host
@@ -16,6 +15,16 @@ spec:
   selector:
     matchLabels:
       {{- include "vm-manager.devicePluginSelectorLabels" . | nindent 6 }}
+  {{- /*
+  The new plugin registers before the old one stops (a socket each, named
+  after the pod): the kubelet moves the resource to the newer registration,
+  and pods admitted during the rollout still get the devices.
+  */}}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   template:
     metadata:
       labels:
@@ -34,6 +43,12 @@ spec:
             - device-plugin
             - --host-root=/host
             - --count={{ .Values.devicePlugin.count }}
+          env:
+            {{- /* Names the plugin's socket, so two of a rollout do not share one. */}}
+            - name: VM_MANAGER_DEVICE_PLUGIN_INSTANCE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           {{- /* Root to write its socket into the kubelet's root-owned directory; no capability. */}}
           securityContext:
             runAsUser: 0
@@ -82,4 +97,3 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-{{- end }}
