@@ -8,6 +8,12 @@
 # halt it is for the initrd's security units. Root reaches a running node
 # through exec_vm alone (sshd on AF_VSOCK, README.md).
 set -euo pipefail
+# Arch's systemd package enables getty@.service as it installs, with its
+# autovt@.service alias: disable it first, or the mask of the alias fails on
+# the existing link.
+if [ -e "$BUILDROOT/usr/lib/systemd/system/getty@.service" ]; then
+        systemctl --root="$BUILDROOT" disable getty@.service
+fi
 systemctl --root="$BUILDROOT" mask \
         debug-shell.service \
         getty@.service autovt@.service serial-getty@.service \
