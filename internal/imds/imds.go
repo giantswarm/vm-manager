@@ -127,6 +127,21 @@ type ReportSink interface {
 	StoreReport(ctx context.Context, vmID string, report json.RawMessage) error
 }
 
+// Reasons a /report upload is refused before it reaches the ReportSink.
+const (
+	// ReportTooLarge is a body beyond MaxReportBody.
+	ReportTooLarge = "too_large"
+	// ReportInvalid is a body that is not JSON.
+	ReportInvalid = "invalid"
+)
+
+// ReportRejecter is implemented by a ReportSink that counts the uploads the
+// handler refused (ReportTooLarge, ReportInvalid), so a guest's excess shows
+// up in its metrics instead of vanishing.
+type ReportRejecter interface {
+	RejectReport(ctx context.Context, vmID, reason string)
+}
+
 // ArtifactSource backs /sysupdate/<component>/<name>. Open returns
 // fs.ErrNotExist (or fs.ErrInvalid) for anything that is not a regular file
 // the guest may fetch; the handler turns that into 404.

@@ -22,8 +22,12 @@ const (
 	applicationJSON = "application/json"
 	octetStream     = "application/octet-stream"
 
-	// maxJSONBody bounds /attest/quote (event logs) and /report uploads.
+	// maxJSONBody bounds /attest/quote (event logs).
 	maxJSONBody = 8 << 20
+	// MaxReportBody bounds one /report upload of a guest; a systemd-report
+	// of a node is tens of KiB. A larger one is refused with 413 and counted
+	// (ReportRejecter).
+	MaxReportBody = 1 << 20
 
 	// userDataGatedBody is the one-line reason sent with the 503 while
 	// /user-data is locked. Ignition discards it; it is for people with curl.
@@ -276,12 +280,19 @@ func (q QuoteRequest) validate() error {
 }
 
 func (s *server) report(w http.ResponseWriter, r *http.Request, inst Instance) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBody))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxReportBody))
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			s.rejectReport(r.Context(), inst.ID, ReportTooLarge)
+			writeText(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("report exceeds %d bytes", MaxReportBody))
+			return
+		}
 		writeText(w, http.StatusBadRequest, "report not read: "+err.Error())
 		return
 	}
 	if !json.Valid(raw) {
+		s.rejectReport(r.Context(), inst.ID, ReportInvalid)
 		writeText(w, http.StatusBadRequest, "report is not valid JSON")
 		return
 	}
@@ -318,6 +329,14 @@ func (s *server) sysupdate(w http.ResponseWriter, r *http.Request, inst Instance
 	if _, err := io.Copy(w, f); err != nil {
 		s.Log.DebugContext(r.Context(), "imds artifact copy", "vm", inst.ID, "file", name, "err", err)
 	}
+}
+
+// rejectReport counts a refused upload when the sink counts them.
+func (s *server) rejectReport(ctx context.Context, vmID, reason string) {
+	if c, ok := s.Reports.(ReportRejecter); ok {
+		c.RejectReport(ctx, vmID, reason)
+	}
+	s.Log.DebugContext(ctx, "imds report refused", "vm", vmID, "reason", reason)
 }
 
 // statusFor maps a dependency error to the sentinel table in internal/apierr.

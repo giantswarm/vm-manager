@@ -5,15 +5,20 @@ import (
 	"encoding/json"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/giantswarm/vm-manager/internal/imds"
 )
 
 const guestPrefix = "vm_guest_"
 
-// DefaultMaxGuestSeries is the per-VM series cap when Options leaves it 0.
+// DefaultMaxGuestSeries is the per-VM series cap when Options leaves it 0,
+// and its ceiling: a guest's reports are tenant data in the platform's
+// metrics, so the cap can be lowered, never raised.
 const DefaultMaxGuestSeries = 1000
 
 // SampleSize is how many report entries GuestMetrics.Sample carries.
@@ -24,9 +29,39 @@ const (
 	dropLimit       = "limit"
 	dropUnsupported = "unsupported"
 	dropDuplicate   = "duplicate"
+	// dropReserved is a guest family whose name is one of the collector's
+	// own series (reservedNames): a guest never writes those.
+	dropReserved = "reserved"
 )
 
-var dropReasons = []string{dropLimit, dropUnsupported, dropDuplicate}
+var dropReasons = []string{dropLimit, dropUnsupported, dropDuplicate, dropReserved}
+
+// rejectReasons are the reasons of vm_guest_reports_rejected_total, the
+// uploads the IMDS refused before they reached the collector.
+var rejectReasons = []string{imds.ReportTooLarge, imds.ReportInvalid}
+
+// Names of the collector's own series about the guests' reports. A guest
+// family that maps to one of them is dropped (dropReserved): it would share
+// a family with vm-manager's bookkeeping, which carries the vm label alone,
+// and replace or break it for every VM.
+const (
+	nameReportAge      = guestPrefix + "report_age_seconds"
+	nameReportSeries   = guestPrefix + "report_series"
+	nameSeriesDropped  = guestPrefix + "report_series_dropped_total"
+	nameReports        = guestPrefix + "reports_total"
+	nameReportsRefused = guestPrefix + "reports_rejected_total"
+)
+
+// reservedNames holds those names, and each counter's family name without
+// its _total suffix, under which OpenMetrics exposes it.
+var reservedNames = func() map[string]bool {
+	m := make(map[string]bool)
+	for _, n := range []string{nameReportAge, nameReportSeries, nameSeriesDropped, nameReports, nameReportsRefused} {
+		m[n] = true
+		m[strings.TrimSuffix(n, "_total")] = true
+	}
+	return m
+}()
 
 // guestReport is the parsed state of one VM's last upload. It is immutable
 // once stored; the cumulative counters are carried over from the previous
@@ -51,10 +86,13 @@ type guestCollector struct {
 	now func() time.Time
 	log *slog.Logger
 
-	ageDesc, seriesDesc, droppedDesc, uploadsDesc *prometheus.Desc
+	ageDesc, seriesDesc, droppedDesc, uploadsDesc, rejectedDesc *prometheus.Desc
 
 	mu  sync.Mutex
 	vms map[string]*guestReport
+	// rejected counts the refused uploads per VM and reason; it lives apart
+	// from vms so a VM that never got an upload through is counted too.
+	rejected map[string]map[string]int
 }
 
 func newGuestCollector(max int, now func() time.Time, log *slog.Logger) *guestCollector {
@@ -63,16 +101,20 @@ func newGuestCollector(max int, now func() time.Time, log *slog.Logger) *guestCo
 		max: max,
 		now: now,
 		log: log,
-		ageDesc: prometheus.NewDesc(guestPrefix+"report_age_seconds",
+		ageDesc: prometheus.NewDesc(nameReportAge,
 			"Seconds since the VM's last systemd-report upload was received.", vmLabel, nil),
-		seriesDesc: prometheus.NewDesc(guestPrefix+"report_series",
+		seriesDesc: prometheus.NewDesc(nameReportSeries,
 			"Series exported from the VM's last systemd-report upload.", vmLabel, nil),
-		droppedDesc: prometheus.NewDesc(guestPrefix+"report_series_dropped_total",
-			"Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate.",
+		droppedDesc: prometheus.NewDesc(nameSeriesDropped,
+			"Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate, reserved (a name of vm-manager's own series).",
 			[]string{labelVM, "reason"}, nil),
-		uploadsDesc: prometheus.NewDesc(guestPrefix+"reports_total",
+		uploadsDesc: prometheus.NewDesc(nameReports,
 			"systemd-report uploads received from the VM.", vmLabel, nil),
-		vms: make(map[string]*guestReport),
+		rejectedDesc: prometheus.NewDesc(nameReportsRefused,
+			"systemd-report uploads the IMDS refused, by reason: too_large (over the per-upload limit), invalid (not JSON).",
+			[]string{labelVM, "reason"}, nil),
+		vms:      make(map[string]*guestReport),
+		rejected: make(map[string]map[string]int),
 	}
 }
 
@@ -99,6 +141,9 @@ func (g *guestCollector) store(vmID string, raw json.RawMessage) error {
 		switch {
 		case !ok:
 			rep.dropped[dropUnsupported]++
+			continue
+		case reservedNames[s.name]:
+			rep.dropped[dropReserved]++
 			continue
 		case len(rep.series) >= g.max:
 			rep.dropped[dropLimit]++
@@ -131,10 +176,21 @@ func (g *guestCollector) store(vmID string, raw json.RawMessage) error {
 	return nil
 }
 
+// reject counts an upload the IMDS refused.
+func (g *guestCollector) reject(vmID, reason string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.rejected[vmID] == nil {
+		g.rejected[vmID] = make(map[string]int)
+	}
+	g.rejected[vmID][reason]++
+}
+
 func (g *guestCollector) forget(vmID string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.vms, vmID)
+	delete(g.rejected, vmID)
 }
 
 // report returns the VM's last report, nil when none.
@@ -144,8 +200,8 @@ func (g *guestCollector) report(vmID string) *guestReport {
 	return g.vms[vmID]
 }
 
-// snapshot copies the map so Collect works without the lock.
-func (g *guestCollector) snapshot() (ids []string, reports map[string]*guestReport) {
+// snapshot copies the maps so Collect works without the lock.
+func (g *guestCollector) snapshot() (ids []string, reports map[string]*guestReport, rejected map[string]map[string]int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	reports = make(map[string]*guestReport, len(g.vms))
@@ -154,7 +210,14 @@ func (g *guestCollector) snapshot() (ids []string, reports map[string]*guestRepo
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	return ids, reports
+	rejected = make(map[string]map[string]int, len(g.rejected))
+	for id, byReason := range g.rejected {
+		rejected[id] = make(map[string]int, len(byReason))
+		for k, v := range byReason {
+			rejected[id][k] = v
+		}
+	}
+	return ids, reports, rejected
 }
 
 // Describe sends nothing: the collector is unchecked because the guest
@@ -178,8 +241,18 @@ type familyItem struct {
 }
 
 func (g *guestCollector) Collect(ch chan<- prometheus.Metric) {
-	ids, reports := g.snapshot()
+	ids, reports, rejected := g.snapshot()
 	now := g.now()
+	rejectedIDs := make([]string, 0, len(rejected))
+	for id := range rejected {
+		rejectedIDs = append(rejectedIDs, id)
+	}
+	sort.Strings(rejectedIDs)
+	for _, id := range rejectedIDs {
+		for _, reason := range rejectReasons {
+			ch <- prometheus.MustNewConstMetric(g.rejectedDesc, prometheus.CounterValue, float64(rejected[id][reason]), id, reason)
+		}
+	}
 	families := make(map[string]*family)
 	for _, id := range ids {
 		rep := reports[id]
@@ -240,6 +313,9 @@ func (g *guestCollector) Collect(ch chan<- prometheus.Metric) {
 func (r *Registry) StoreReport(_ context.Context, vmID string, report json.RawMessage) error {
 	return r.guest.store(vmID, report)
 }
+
+// RejectReport counts an upload the IMDS refused (imds.ReportRejecter).
+func (r *Registry) RejectReport(_ context.Context, vmID, reason string) { r.guest.reject(vmID, reason) }
 
 // ForgetVM drops the guest series and counters of a deleted VM.
 func (r *Registry) ForgetVM(vmID string) { r.guest.forget(vmID) }

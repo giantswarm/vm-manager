@@ -379,10 +379,12 @@ Guest side, every entry of the guest's last `systemd-report upload` becomes a se
 `io.systemd.Manager.UnitActiveState` for `systemd-networkd.service` is
 `vm_guest_io_systemd_manager_unit_active_state_info{vm,object="systemd-networkd.service",value="active"} 1`,
 `io.systemd.Manager.NRestarts` is `vm_guest_io_systemd_manager_nrestarts_total{vm,object}`,
-the entry's `fields` are labels. Each upload replaces the previous one; at most
-`--metrics-guest-series-limit` series (default 1000) are kept per VM, the rest are counted
-in `vm_guest_report_series_dropped_total{vm,reason}`; `vm_guest_report_age_seconds` says how
-stale a guest's data is. `get_vm_metrics` is the per-VM summary of both sides;
+the entry's `fields` are labels. Each upload replaces the previous one; an upload is at most
+1 MiB (larger ones are refused and counted in `vm_guest_reports_rejected_total{vm,reason}`), at
+most 1000 series are kept per VM (`--metrics-guest-series-limit` lowers it, nothing raises it),
+the rest are counted in `vm_guest_report_series_dropped_total{vm,reason}`, and a guest cannot
+write vm-manager's own series or another VM's `vm` label ([docs/guest-metrics.md](docs/guest-metrics.md));
+`vm_guest_report_age_seconds` says how stale a guest's data is. `get_vm_metrics` is the per-VM summary of both sides;
 `GET /api/v1/vms/{id}/report` is the raw upload. `internal/metrics` documents the mapping
 and the cardinality policy.
 
@@ -440,7 +442,7 @@ Every flag has an environment fallback named in `vm-manager serve --help`; flags
 | `--notify-port` | `VM_MANAGER_NOTIFY_PORT` | `0` (kernel picks) | vsock port for the guests' `READY=1` |
 | `--attestation` | `VM_MANAGER_ATTESTATION` | `verify` | `verify` or `noop` |
 | `--attestation-learn-golden` | `VM_MANAGER_ATTESTATION_LEARN_GOLDEN` | `false` | bring-up only, see [Attestation](#attestation) |
-| `--metrics-enabled`, `--metrics-guest-series-limit` | `VM_MANAGER_METRICS_ENABLED`, `VM_MANAGER_METRICS_GUEST_SERIES_LIMIT` | `true`, `1000` | see [Metrics](#metrics) |
+| `--metrics-enabled`, `--metrics-guest-series-limit` | `VM_MANAGER_METRICS_ENABLED`, `VM_MANAGER_METRICS_GUEST_SERIES_LIMIT` | `true`, `1000` (also the maximum) | see [Metrics](#metrics) |
 | `--enable-oauth`, `--oauth-base-url`, `--oauth-provider`, `--oauth-trusted-audiences`, `--sso-allow-private-ip-jwks-hosts`, `--allow-public-client-registration` | `VM_MANAGER_OAUTH_ENABLED`, `VM_MANAGER_OAUTH_BASE_URL`, `VM_MANAGER_OAUTH_PROVIDER`, `OAUTH_TRUSTED_AUDIENCES`, `SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS`, `VM_MANAGER_OAUTH_ALLOW_PUBLIC_REGISTRATION` | off, —, `dex`, —, —, `false` | see [Identity](#identity) |
 | `--dex-issuer-url`, `--dex-client-id`, `--dex-client-secret`, `--dex-ca-file` | `DEX_ISSUER_URL`, `DEX_CLIENT_ID`, `DEX_CLIENT_SECRET`, `DEX_CA_FILE` | — | the Dex provider; `--allow-private-oauth-urls` (`VM_MANAGER_OAUTH_ALLOW_PRIVATE_URLS`) is deprecated and has no effect |
 | `--google-client-id`, `--google-client-secret` | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | — | the Google provider |

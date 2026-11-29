@@ -145,6 +145,7 @@ type Timer interface {
 // *metrics.Registry implements it; the service in turn is its Source.
 type Metrics interface {
 	imds.ReportSink
+	imds.ReportRejecter
 	ObserveInstall(d time.Duration)
 	ObserveBootToReady(d time.Duration)
 	ForgetVM(id string)
@@ -154,6 +155,7 @@ type Metrics interface {
 type noMetrics struct{}
 
 func (noMetrics) StoreReport(context.Context, string, json.RawMessage) error { return nil }
+func (noMetrics) RejectReport(context.Context, string, string)               {}
 func (noMetrics) ObserveInstall(time.Duration)                               {}
 func (noMetrics) ObserveBootToReady(time.Duration)                           {}
 func (noMetrics) ForgetVM(string)                                            {}

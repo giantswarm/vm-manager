@@ -34,14 +34,21 @@
 // A report replaces the previous one of that VM wholesale, so a family that
 // disappears from the guest disappears from the exposition. Every VM also
 // gets vm_guest_report_age_seconds, vm_guest_report_series,
-// vm_guest_reports_total and vm_guest_report_series_dropped_total.
+// vm_guest_reports_total and vm_guest_report_series_dropped_total, and a VM
+// whose uploads the IMDS refused vm_guest_reports_rejected_total (reason
+// too_large beyond imds.MaxReportBody, invalid for a body that is not JSON).
+// Those names are vm-manager's: a guest family that maps to one of them (or
+// to a counter's name without _total) is dropped with reason reserved, and
+// a field named vm, object or value becomes field_<name>, so the vm label is
+// always the reporting VM's.
 //
 // # Cardinality policy
 //
 // The guest decides what it reports, so the host bounds it: at most
 // Options.MaxGuestSeries series per VM are kept from one report (the first
-// ones in report order; DefaultMaxGuestSeries is 1000), the rest are counted
-// in vm_guest_report_series_dropped_total{reason="limit"}. Entries whose value
+// ones in report order; DefaultMaxGuestSeries, 1000, is the default and the
+// ceiling), the rest are counted in
+// vm_guest_report_series_dropped_total{reason="limit"}. Entries whose value
 // cannot be represented (null, arrays, objects) and duplicate series within
 // one report are dropped and counted with reason unsupported and duplicate.
 // Series of a deleted VM are removed with Registry.ForgetVM.

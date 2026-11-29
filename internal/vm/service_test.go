@@ -102,6 +102,13 @@ type metricsRecorder struct {
 	boots     []time.Duration
 	forgotten []string
 	reports   map[string]json.RawMessage
+	rejected  []string
+}
+
+func (m *metricsRecorder) RejectReport(_ context.Context, id, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rejected = append(m.rejected, id+"/"+reason)
 }
 
 func (m *metricsRecorder) StoreReport(_ context.Context, id string, raw json.RawMessage) error {

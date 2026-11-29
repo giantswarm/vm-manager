@@ -129,7 +129,7 @@ environment variable named next to it; flags win over the environment.`,
 	f.Uint32Var(&o.vmUIDBase, "vm-uid-base", envUint32("VM_MANAGER_VM_UID_BASE", vm.DefaultUIDBase), "First of the user ids the QEMU and swtpm of each VM run as when vm-manager runs as root, one per VM; the next 2^24 ids above that range are the networks' groups. Two vm-managers on one host need different bases (VM_MANAGER_VM_UID_BASE)")
 	f.BoolVar(&o.detachVMs, "detach-vms-on-exit", envBool("VM_MANAGER_DETACH_VMS_ON_EXIT", true), "Leave running VMs to the next vm-manager on shutdown instead of stopping them; effective with the systemd launcher only, which the next start reattaches to (VM_MANAGER_DETACH_VMS_ON_EXIT)")
 	f.BoolVar(&o.metricsEnabled, "metrics-enabled", envBool("VM_MANAGER_METRICS_ENABLED", true), "Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz: per-VM host metrics and the guests' systemd-report families (VM_MANAGER_METRICS_ENABLED)")
-	f.IntVar(&o.metricsGuestSeriesLimit, "metrics-guest-series-limit", envInt("VM_MANAGER_METRICS_GUEST_SERIES_LIMIT", metrics.DefaultMaxGuestSeries), "Series kept per VM from one systemd-report upload; the rest are counted in vm_guest_report_series_dropped_total (VM_MANAGER_METRICS_GUEST_SERIES_LIMIT)")
+	f.IntVar(&o.metricsGuestSeriesLimit, "metrics-guest-series-limit", envInt("VM_MANAGER_METRICS_GUEST_SERIES_LIMIT", metrics.DefaultMaxGuestSeries), "Series kept per VM from one systemd-report upload, at most the default; the rest are counted in vm_guest_report_series_dropped_total (VM_MANAGER_METRICS_GUEST_SERIES_LIMIT)")
 	f.StringVar(&o.attestation, "attestation", envOr("VM_MANAGER_ATTESTATION", attestationVerify), "How guest TPM quotes are judged: verify checks signature, nonce, PCR digest, PCR 11 against the image's policy.json and PCRs 0, 2-4, 6, 7 (13 at ready) against its golden values, pinning the attestation key per VM; noop accepts any quote with a valid nonce and does not enforce user-data gating (VM_MANAGER_ATTESTATION)")
 	f.BoolVar(&o.learnGolden, "attestation-learn-golden", envBool("VM_MANAGER_ATTESTATION_LEARN_GOLDEN", false), "With --attestation=verify, accept golden PCRs that have no value in the image policy and record the observed values on the VM's attestation for `vm-manager image golden`; bring-up of a new image or firmware only: boot one VM with it, run `vm-manager image golden`, restart without (VM_MANAGER_ATTESTATION_LEARN_GOLDEN)")
 	f.BoolVar(&o.oauthEnabled, "enable-oauth", envBool("VM_MANAGER_OAUTH_ENABLED", false), "Require an OAuth 2.1 bearer token on the MCP endpoint and the REST API, validated against the platform IdP (mcp-oauth); the caller's identity travels with every request (VM_MANAGER_OAUTH_ENABLED)")
@@ -180,8 +180,8 @@ func (o *serveOptions) complete() error {
 	if o.metricsGuestSeriesLimit == 0 {
 		o.metricsGuestSeriesLimit = metrics.DefaultMaxGuestSeries
 	}
-	if o.metricsGuestSeriesLimit < 1 {
-		return fmt.Errorf("--metrics-guest-series-limit: %d must be at least 1", o.metricsGuestSeriesLimit)
+	if o.metricsGuestSeriesLimit < 1 || o.metricsGuestSeriesLimit > metrics.DefaultMaxGuestSeries {
+		return fmt.Errorf("--metrics-guest-series-limit: %d must be 1..%d: the guests' series are tenant data, so the limit can be lowered, never raised", o.metricsGuestSeriesLimit, metrics.DefaultMaxGuestSeries)
 	}
 	if o.attestation == "" {
 		o.attestation = attestationVerify

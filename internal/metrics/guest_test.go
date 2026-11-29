@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/giantswarm/vm-manager/internal/imds"
 )
 
 var t0 = time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)
@@ -97,10 +99,11 @@ vm_guest_report_age_seconds{vm="vm1"} 30
 # HELP vm_guest_report_series Series exported from the VM's last systemd-report upload.
 # TYPE vm_guest_report_series gauge
 vm_guest_report_series{vm="vm1"} 137
-# HELP vm_guest_report_series_dropped_total Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate.
+# HELP vm_guest_report_series_dropped_total Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate, reserved (a name of vm-manager's own series).
 # TYPE vm_guest_report_series_dropped_total counter
 vm_guest_report_series_dropped_total{reason="duplicate",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="limit",vm="vm1"} 0
+vm_guest_report_series_dropped_total{reason="reserved",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="unsupported",vm="vm1"} 0
 # HELP vm_guest_reports_total systemd-report uploads received from the VM.
 # TYPE vm_guest_reports_total counter
@@ -130,10 +133,11 @@ func TestGuestCardinalityCap(t *testing.T) {
 # HELP vm_guest_report_series Series exported from the VM's last systemd-report upload.
 # TYPE vm_guest_report_series gauge
 vm_guest_report_series{vm="vm1"} 10
-# HELP vm_guest_report_series_dropped_total Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate.
+# HELP vm_guest_report_series_dropped_total Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate, reserved (a name of vm-manager's own series).
 # TYPE vm_guest_report_series_dropped_total counter
 vm_guest_report_series_dropped_total{reason="duplicate",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="limit",vm="vm1"} 254
+vm_guest_report_series_dropped_total{reason="reserved",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="unsupported",vm="vm1"} 0
 # HELP vm_guest_reports_total systemd-report uploads received from the VM.
 # TYPE vm_guest_reports_total counter
@@ -167,7 +171,7 @@ func TestGuestUnsupportedDuplicateAndForget(t *testing.T) {
 	for _, m := range fams["vm_guest_report_series_dropped_total"].GetMetric() {
 		dropped[labelsOf(m)["reason"]] = m.GetCounter().GetValue()
 	}
-	assert.Equal(t, map[string]float64{"duplicate": 1, "unsupported": 2, "limit": 0}, dropped)
+	assert.Equal(t, map[string]float64{"duplicate": 1, "unsupported": 2, "limit": 0, "reserved": 0}, dropped)
 
 	require.Error(t, r.StoreReport(context.Background(), "vm1", json.RawMessage(`nope`)), "an unparseable upload is reported")
 	assert.Len(t, gather(t, r)["vm_guest_org_example_gauge"].GetMetric(), 1, "and keeps the previous report")
@@ -192,4 +196,63 @@ func TestGuestLabelUnionAcrossVMs(t *testing.T) {
 	}
 	assert.Equal(t, map[string]string{"vm": "vm1", "object": "", "a": "x", "b": ""}, byVM["vm1"])
 	assert.Equal(t, map[string]string{"vm": "vm2", "object": "", "a": "", "b": "y"}, byVM["vm2"])
+}
+
+// TestGuestCannotWriteOwnSeries: a guest family that maps to one of
+// vm-manager's own series about the reports is dropped and counted, so the
+// bookkeeping of every VM stays intact and only carries the vm label; no
+// guest name leaves the vm_guest_ prefix, and a field named like the vm
+// label becomes a label of its own.
+func TestGuestCannotWriteOwnSeries(t *testing.T) {
+	r, _ := newTestRegistry(t, Options{})
+	report := `{"metrics":[
+		{"name":"report.age.seconds","value":1e9},
+		{"name":"Report.Series","value":7},
+		{"name":"report.series.dropped","value":3,"fields":{"reason":"limit"}},
+		{"name":"reports","value":5},
+		{"name":"reports.rejected","value":5,"fields":{"reason":"too_large"}},
+		{"name":"vm.manager.vms","value":42,"fields":{"vm":"other","state":"ready"}}
+	]}`
+	require.NoError(t, r.StoreReport(context.Background(), "vm1", json.RawMessage(report)))
+	r.RejectReport(context.Background(), "vm1", imds.ReportTooLarge)
+	r.RejectReport(context.Background(), "vm2", imds.ReportInvalid)
+	fams := gather(t, r)
+
+	for _, name := range []string{"vm_guest_report_age_seconds", "vm_guest_report_series", "vm_guest_reports_total"} {
+		for _, m := range fams[name].GetMetric() {
+			assert.Equal(t, []string{"vm"}, labelNames(m), "%s keeps vm-manager's own shape", name)
+		}
+	}
+	assert.Equal(t, float64(1), fams["vm_guest_reports_total"].GetMetric()[0].GetCounter().GetValue(), "the guest's 5 did not replace the upload count")
+	dropped := map[string]float64{}
+	for _, m := range fams["vm_guest_report_series_dropped_total"].GetMetric() {
+		dropped[labelsOf(m)["reason"]] = m.GetCounter().GetValue()
+	}
+	assert.Equal(t, float64(5), dropped["reserved"], "the five reserved names are dropped and counted")
+
+	g := fams["vm_guest_vm_manager_vms"]
+	require.NotNil(t, g, "a vm_manager-like name stays under the guest prefix")
+	require.Len(t, g.GetMetric(), 1)
+	assert.Equal(t, "vm1", labelsOf(g.GetMetric()[0])["vm"], "the vm label is the reporting VM's")
+	assert.Equal(t, "other", labelsOf(g.GetMetric()[0])["field_vm"])
+	assert.Nil(t, fams["vm_manager_vms"], "the guest's vm.manager.vms is no vm_manager_ series")
+
+	rejected := map[string]float64{}
+	for _, m := range fams["vm_guest_reports_rejected_total"].GetMetric() {
+		rejected[labelsOf(m)["vm"]+"/"+labelsOf(m)["reason"]] = m.GetCounter().GetValue()
+	}
+	assert.Equal(t, map[string]float64{"vm1/too_large": 1, "vm1/invalid": 0, "vm2/too_large": 0, "vm2/invalid": 1}, rejected,
+		"refused uploads are counted per VM, also for a VM without a stored report")
+	r.ForgetVM("vm2")
+	for _, m := range gather(t, r)["vm_guest_reports_rejected_total"].GetMetric() {
+		assert.NotEqual(t, "vm2", labelsOf(m)["vm"], "a deleted VM's refusals go with it")
+	}
+}
+
+func labelNames(m *dto.Metric) []string {
+	var out []string
+	for _, l := range m.GetLabel() {
+		out = append(out, l.GetName())
+	}
+	return out
 }
