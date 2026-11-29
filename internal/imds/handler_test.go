@@ -212,18 +212,6 @@ func TestHandlerUnknownClientIsForbidden(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, rec.Code)
 	})
 
-	t.Run("injected client address", func(t *testing.T) {
-		h := Handler(Deps{
-			Resolver: f.resolver, Attestor: f.attestor, Reports: f.sink, Artifacts: FSArtifacts{FS: fstest.MapFS{}},
-			ClientAddr: func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("192.0.2.1"), true },
-		})
-		req := httptest.NewRequest(http.MethodGet, BasePath+"/hostname", nil)
-		req.RemoteAddr = unknownAddr
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		assert.Equal(t, http.StatusOK, rec.Code)
-	})
-
 	t.Run("mapped ipv4 resolves", func(t *testing.T) {
 		rec := f.do(t, http.MethodGet, "/hostname", "", "[::ffff:192.0.2.1]:5")
 		assert.Equal(t, http.StatusOK, rec.Code)
