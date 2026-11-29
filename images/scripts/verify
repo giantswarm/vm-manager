@@ -288,11 +288,11 @@ ok "exec memory: proc_mem.force_override=never, ptrace_scope=3, MemoryDenyWriteE
 
 # 6d''. The running kernel (README.md, Container confinement): lockdown on the
 # UKI cmdline, kernel pointers hidden by the root's sysctl drop-in.
-/usr/bin/grep -qw -- lockdown=integrity "$tmp/ukify.txt" || fail "UKI cmdline lacks lockdown=integrity"
+/usr/bin/grep -qw -- lockdown=confidentiality "$tmp/ukify.txt" || fail "UKI cmdline lacks lockdown=confidentiality"
 extract /usr/lib/sysctl.d
 /usr/bin/grep -qx 'kernel.kptr_restrict = 1' "$tmp/root/usr/lib/sysctl.d/60-vm-manager.conf" 2>/dev/null \
         || fail "sysctl.d/60-vm-manager.conf does not set kernel.kptr_restrict = 1"
-ok "kernel: lockdown=integrity, kernel.kptr_restrict = 1"
+ok "kernel: lockdown=confidentiality, kernel.kptr_restrict = 1"
 
 # 6e. Layer keyring (README.md, Layer certificates): the UKI cmdline requires
 # signed dm-verity devices, leaves the .dm-verity keyring unsealed for the

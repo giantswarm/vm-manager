@@ -16,13 +16,16 @@ const nobody = "setpriv --reuid=65534 --regid=65534 --clear-groups "
 
 // assertKernelLockdown checks the settings that keep the running kernel out
 // of root's and the pods' reach (images/README.md, Container confinement):
-// lockdown at integrity, so that root cannot open /dev/port, and kernel
-// pointers that read as zeros to a process without CAP_SYSLOG.
+// lockdown at confidentiality, so that root can neither open /dev/port,
+// which writes to the hardware, nor /proc/kcore, which reads kernel memory,
+// and kernel pointers that read as zeros to a process without CAP_SYSLOG.
 func assertKernelLockdown(ctx context.Context, t *testing.T, g *guest) {
 	t.Helper()
-	assert.Equal(t, "none [integrity] confidentiality", g.sh(ctx, "cat /sys/kernel/security/lockdown"), "lockdown mode")
+	assert.Equal(t, "none integrity [confidentiality]", g.sh(ctx, "cat /sys/kernel/security/lockdown"), "lockdown mode")
 	port := g.sh(ctx, "head -c1 /dev/port 2>&1 >/dev/null || true")
 	assert.Contains(t, port, "Operation not permitted", "root opens /dev/port")
+	kcore := g.sh(ctx, "head -c1 /proc/kcore 2>&1 >/dev/null || true")
+	assert.Contains(t, kcore, "Operation not permitted", "root reads /proc/kcore")
 
 	assert.Equal(t, "1", g.sh(ctx, "cat /proc/sys/kernel/kptr_restrict"), "kernel.kptr_restrict")
 	// /proc/net/unix prints each socket's address with %pK.
@@ -31,5 +34,5 @@ func assertKernelLockdown(ctx context.Context, t *testing.T, g *guest) {
 	for _, a := range addrs {
 		assert.Equal(t, "0000000000000000", a, "a %%pK address read without CAP_SYSLOG")
 	}
-	t.Logf("lockdown integrity: /dev/port %q; /proc/net/unix without CAP_SYSLOG: %v", port, addrs)
+	t.Logf("lockdown confidentiality: /dev/port %q, /proc/kcore %q; /proc/net/unix without CAP_SYSLOG: %v", port, kcore, addrs)
 }
