@@ -32,6 +32,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -193,6 +194,14 @@ func startLayerRegistry(t *testing.T, dir string) *layerRegistry {
 	r.caPEM = string(caPEM)
 	r.ca = filepath.Join(dir, "registry-ca.pem")
 	require.NoError(t, os.WriteFile(r.ca, caPEM, 0o600))
+	// HTTP/1.1 only: go-containerregistry's registry holds one lock while a
+	// blob PUT reads its body, so over HTTP/2 the uploads oras.Copy runs at
+	// once share one connection, the PUTs waiting for the lock leave their
+	// data unread in its flow-control window, and the PUT holding the lock
+	// never receives the rest of a large layer. HTTP/1.1 gives each upload a
+	// connection of its own.
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
 	srv := &http.Server{
 		Handler: referrersAPI(ggcrregistry.New(
 			ggcrregistry.WithBlobHandler(ggcrregistry.NewDiskBlobHandler(blobs)),
@@ -200,6 +209,7 @@ func startLayerRegistry(t *testing.T, dir string) *layerRegistry {
 			ggcrregistry.Logger(log.New(io.Discard, "", 0)))),
 		ReadHeaderTimeout: 30 * time.Second,
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		Protocols:         &protocols,
 	}
 	go func() { _ = srv.ServeTLS(ln, "", "") }()
 	t.Cleanup(func() { _ = srv.Close() })
@@ -352,7 +362,7 @@ func (r *layerRegistry) mirrorSigned(ctx context.Context, t *testing.T, refs []s
 		require.NoError(t, err)
 		tag := src.Reference.Reference
 		dst := r.repository(t, path)
-		desc, err := oras.Copy(ctx, src, tag, dst, tag, opts)
+		desc, err := copyImage(ctx, src, dst, tag, opts)
 		require.NoError(t, err, "copy %s", ref)
 		signed := r.sign(ctx, t, path, key)
 		all[ref] = signed
@@ -360,6 +370,44 @@ func (r *layerRegistry) mirrorSigned(ctx context.Context, t *testing.T, refs []s
 	}
 	t.Logf("layer registry: %d images mirrored and signed in %.1fs; layer_registry_seconds=%.1f", len(refs), time.Since(started).Seconds(), time.Since(started).Seconds())
 	return all
+}
+
+// mirrorCopyTimeout bounds one image's copy into the registry. A whole
+// mirror takes well under a minute, so a copy that runs this long is stuck.
+const mirrorCopyTimeout = 5 * time.Minute
+
+// copyImage copies tag from src to dst within mirrorCopyTimeout. A copy that
+// does not finish in time names the blobs it was still copying.
+func copyImage(ctx context.Context, src oras.ReadOnlyTarget, dst oras.Target, tag string, opts oras.CopyOptions) (ocispec.Descriptor, error) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, mirrorCopyTimeout)
+	defer cancel()
+	var mu sync.Mutex
+	inFlight := map[digest.Digest]ocispec.Descriptor{}
+	opts.PreCopy = func(_ context.Context, d ocispec.Descriptor) error {
+		mu.Lock()
+		defer mu.Unlock()
+		inFlight[d.Digest] = d
+		return nil
+	}
+	opts.PostCopy = func(_ context.Context, d ocispec.Descriptor) error {
+		mu.Lock()
+		defer mu.Unlock()
+		delete(inFlight, d.Digest)
+		return nil
+	}
+	desc, err := oras.Copy(ctx, src, tag, dst, tag, opts)
+	if err == nil || ctx.Err() == nil {
+		return desc, err
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	blobs := make([]string, 0, len(inFlight))
+	for _, d := range inFlight {
+		blobs = append(blobs, fmt.Sprintf("%s %s (%d bytes)", d.MediaType, d.Digest, d.Size))
+	}
+	slices.Sort(blobs)
+	return desc, fmt.Errorf("not copied after %s, still copying [%s]: %w", time.Since(started).Round(time.Second), strings.Join(blobs, "; "), err)
 }
 
 // sign signs path's single platform manifest with key.
