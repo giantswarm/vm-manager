@@ -175,7 +175,7 @@ cache, `make images verify` (everything, warm) ~30 s.
 - Kernel command line: `KernelCommandLine=` of [mkosi.conf](mkosi.conf), where a comment
   explains each flag (the IMDS import, Ignition, `lsm=` with IPE, the verity and module
   signature switches, `kexec_load_disabled`, `proc_mem.force_override=never`, Yama's
-  `ptrace_scope=3`, `lockdown=integrity`), plus `roothash=<hash>` added by mkosi.
+  `ptrace_scope=3`, `lockdown=confidentiality`), plus `roothash=<hash>` added by mkosi.
 - `sysctl.d/60-vm-manager.conf`: `kernel.kptr_restrict = 1`, see
   [Container confinement](#container-confinement).
 - `systemd-modules-load.service.d/` and `systemd-sysctl.service.d/vm-manager.conf`:
@@ -923,7 +923,7 @@ What confines a container on a node, and what applies to privileged containers t
 | seccomp | RuntimeDefault for every container without a profile of its own; `seccompProfile: Unconfined` opts out | the kubelet's `seccompDefault: true` (`kubelet.conf.d/10-vm-manager.conf`, [Kubernetes sysext](#kubernetes-sysext)) | none |
 | Masked and read-only paths | `/proc/kcore`, `/proc/keys`, `/sys/firmware` and others masked; `/proc/sys`, `/proc/sysrq-trigger` and `/sys` read-only | containerd's CRI defaults, runc | none |
 | Executable code | only files of signed dm-verity devices execute, no anonymous executable memory, and none of the [routes around IPE's memory checks](#routes-around-ipes-memory-checks) | IPE; `MemoryDenyWriteExecute=` and `LockPersonality=`, inherited from `containerd.service`; `proc_mem.force_override=never`, Yama's `ptrace_scope=3` | the same |
-| The running kernel | `lockdown=integrity`: no `/dev/mem`, `/dev/kmem` or `/dev/port`, no MSR writes, `ioperm`/`iopl`, debugfs writes, `bpf_probe_write_user`, unsafe module parameters, ACPI table overrides or hibernation, root included; BPF, kprobes and perf stay, which Cilium and node monitoring use. Only signed modules load, kexec is off ([Layer certificates](#layer-certificates)) | UKI command line | the same |
+| The running kernel | `lockdown=confidentiality`, root included: nothing changes the running kernel or CPU state (no `/dev/mem`, `/dev/kmem` or `/dev/port`, MSR writes, `ioperm`/`iopl`, debugfs writes, `bpf_probe_write_user`, unsafe module parameters, ACPI table overrides or hibernation) and nothing reads kernel memory (no `/proc/kcore`, kprobes, `bpf_probe_read_kernel`, perf samples of kernel registers, tracefs, kernel debugger reads or xfrm keys). Cilium's datapath, its BPF programs and maps, needs none of these. Only signed modules load, kexec is off ([Layer certificates](#layer-certificates)) | UKI command line | the same |
 | Kernel addresses | `kernel.kptr_restrict = 1`: `%pK` addresses (`/proc/net/unix`, `/proc/modules`, kallsyms) read as zeros without `CAP_SYSLOG`, so no pod learns the kernel's layout to defeat KASLR; root keeps them | `sysctl.d/60-vm-manager.conf` | addresses for those with `CAP_SYSLOG` |
 | Mandatory access control | none, see below | | |
 
