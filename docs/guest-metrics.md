@@ -25,7 +25,9 @@ contract for that path; `internal/metrics` documents the mapping in detail.
   to a counter's family name without `_total`, is dropped and counted with `reason="reserved"`.
 - **Speak for another VM.** The `vm` label is the id of the VM whose connection the upload came
   through (the IMDS identifies the caller by its port on the network). A field named `vm`,
-  `object` or `value` becomes `field_vm`, `field_object` or `field_value`.
+  `object` or `value` becomes `field_vm`, `field_object` or `field_value`. A series carries only
+  its own entry's labels, so one guest's fields never appear on another VM's series of the same
+  family.
 - **Grow without bound.**
   - One upload is at most 8 MiB: a Kubernetes node's report passes 1 MiB at boot and grows with
     its pods. A larger one is refused with 413 and counted in

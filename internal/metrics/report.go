@@ -150,16 +150,21 @@ type series struct {
 	value  float64
 }
 
-// key identifies the series within one report for duplicate detection.
-func (s series) key() string {
+// labelNames returns the series' label names, sorted.
+func (s series) labelNames() []string {
 	keys := make([]string, 0, len(s.labels))
 	for k := range s.labels {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	return keys
+}
+
+// key identifies the series within one report for duplicate detection.
+func (s series) key() string {
 	var b strings.Builder
 	b.WriteString(s.name)
-	for _, k := range keys {
+	for _, k := range s.labelNames() {
 		b.WriteByte(0)
 		b.WriteString(k)
 		b.WriteByte('=')

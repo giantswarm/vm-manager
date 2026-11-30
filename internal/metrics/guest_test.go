@@ -219,19 +219,30 @@ func TestGuestUnsupportedDuplicateAndForget(t *testing.T) {
 	}
 }
 
-func TestGuestLabelUnionAcrossVMs(t *testing.T) {
+// TestGuestLabelsStayPerSeries: every series keeps its own labels, so one
+// guest's fields never reach another VM's series of the same family, and two
+// series of one VM that differ only by an empty field both gather.
+func TestGuestLabelsStayPerSeries(t *testing.T) {
 	r, _ := newTestRegistry(t, Options{})
 	require.NoError(t, r.StoreReport(context.Background(), "vm1", json.RawMessage(`{"metrics":[{"name":"org.example.G","value":1,"fields":{"a":"x"}}]}`)))
-	require.NoError(t, r.StoreReport(context.Background(), "vm2", json.RawMessage(`{"metrics":[{"name":"org.example.G","value":2,"fields":{"b":"y"}}]}`)))
+	require.NoError(t, r.StoreReport(context.Background(), "vm2", json.RawMessage(`{"metrics":[
+		{"name":"org.example.G","value":2,"fields":{"b":"y"}},
+		{"name":"org.example.G","object":"o","value":3},
+		{"name":"org.example.G","object":"o","value":4,"fields":{"c":""}}
+	]}`)))
 	fams := gather(t, r)
 	g := fams["vm_guest_org_example_g"]
-	require.Len(t, g.GetMetric(), 2, "different field sets for one family still gather")
-	byVM := map[string]map[string]string{}
+	require.Len(t, g.GetMetric(), 4, "different field sets for one family still gather")
+	var got []map[string]string
 	for _, m := range g.GetMetric() {
-		byVM[labelsOf(m)["vm"]] = labelsOf(m)
+		got = append(got, labelsOf(m))
 	}
-	assert.Equal(t, map[string]string{"vm": "vm1", "object": "", "a": "x", "b": ""}, byVM["vm1"])
-	assert.Equal(t, map[string]string{"vm": "vm2", "object": "", "a": "", "b": "y"}, byVM["vm2"])
+	assert.ElementsMatch(t, []map[string]string{
+		{"vm": "vm1", "object": "", "a": "x"},
+		{"vm": "vm2", "object": "", "b": "y"},
+		{"vm": "vm2", "object": "o"},
+		{"vm": "vm2", "object": "o", "c": ""},
+	}, got)
 }
 
 // TestGuestCannotWriteOwnSeries: a guest family that maps to one of

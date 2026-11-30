@@ -245,15 +245,15 @@ func (g *guestCollector) snapshot() (ids []string, reports map[string]*guestRepo
 // families are only known at collect time.
 func (g *guestCollector) Describe(chan<- *prometheus.Desc) {}
 
-// family groups the series of one metric name across VMs; the label set is
-// the union of their labels so the exposition stays consistent when guests
-// report different fields.
+// family groups the series of one metric name across VMs, which share its
+// help and type. Each series keeps its own labels: padding every series with
+// the labels of all others would let one guest's fields add (empty) labels
+// to every other VM's series of that family.
 type family struct {
-	name   string
-	help   string
-	kind   kind
-	labels map[string]struct{}
-	items  []familyItem
+	name  string
+	help  string
+	kind  kind
+	items []familyItem
 }
 
 type familyItem struct {
@@ -286,11 +286,8 @@ func (g *guestCollector) Collect(ch chan<- prometheus.Metric) {
 		for _, s := range rep.series {
 			f := families[s.name]
 			if f == nil {
-				f = &family{name: s.name, help: "Guest systemd-report family " + s.family + ".", kind: s.kind, labels: make(map[string]struct{})}
+				f = &family{name: s.name, help: "Guest systemd-report family " + s.family + ".", kind: s.kind}
 				families[s.name] = f
-			}
-			for k := range s.labels {
-				f.labels[k] = struct{}{}
 			}
 			f.items = append(f.items, familyItem{vm: id, s: s})
 		}
@@ -303,21 +300,25 @@ func (g *guestCollector) Collect(ch chan<- prometheus.Metric) {
 	sort.Strings(names)
 	for _, name := range names {
 		f := families[name]
-		keys := make([]string, 0, len(f.labels))
-		for k := range f.labels {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		desc := prometheus.NewDesc(name, f.help, append([]string{labelVM}, keys...), nil)
 		valueType := prometheus.GaugeValue
 		if f.kind == kindCounter {
 			valueType = prometheus.CounterValue
 		}
-		values := make([]string, len(keys)+1)
+		// One Desc per label set of the family; a guest's series mostly
+		// share one.
+		descs := make(map[string]*prometheus.Desc)
 		for _, it := range f.items {
-			values[0] = it.vm
-			for i, k := range keys {
-				values[i+1] = it.s.labels[k]
+			keys := it.s.labelNames()
+			set := strings.Join(keys, "\x00")
+			desc := descs[set]
+			if desc == nil {
+				desc = prometheus.NewDesc(name, f.help, append([]string{labelVM}, keys...), nil)
+				descs[set] = desc
+			}
+			values := make([]string, 0, len(keys)+1)
+			values = append(values, it.vm)
+			for _, k := range keys {
+				values = append(values, it.s.labels[k])
 			}
 			m, err := prometheus.NewConstMetric(desc, valueType, it.s.value, values...)
 			if err != nil {
