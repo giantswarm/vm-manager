@@ -330,17 +330,67 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "enabled": {
-                    "type": "boolean",
-                    "description": "Create a Kubernetes NetworkPolicy for the pod."
+                "egressPeers": {
+                    "type": "array",
+                    "description": "In-cluster destinations vm-manager reaches besides DNS: an identity provider or a registry served from the cluster, each `{namespace, matchLabels (optional), ports}`. The guests reach them too. An OTLP collector named by observability.otel.endpoint as a Service is admitted without an entry here.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "matchLabels": {
+                                "type": "object",
+                                "additionalProperties": {
+                                    "type": "string"
+                                }
+                            },
+                            "namespace": {
+                                "type": "string",
+                                "minLength": 1
+                            },
+                            "ports": {
+                                "type": "array",
+                                "items": {
+                                    "type": "integer",
+                                    "maximum": 65535,
+                                    "minimum": 1
+                                },
+                                "minItems": 1
+                            }
+                        }
+                    }
                 },
-                "guestEgress": {
-                    "type": "boolean",
-                    "description": "The guests' traffic leaves the pod: the networks are userspace NAT (gvisor-tap-vsock) and a VM reaches whatever the pod reaches, so the policy admits every egress destination. False limits egress to DNS and the identity provider — VMs then have no network beyond their own."
+                "excludedCIDRs": {
+                    "type": "array",
+                    "description": "The cluster's own networks outside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 and 100.64.0.0/10 (a node, pod or Service CIDR in public address space): excepted from the guests' egress as the fixed ranges are.",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/(?:3[0-2]|[12][0-9]|[1-9])$"
+                    }
                 },
                 "ingressNamespaces": {
                     "type": "array",
-                    "description": "Namespaces allowed to reach the API (label kubernetes.io/metadata.name). Empty allows ingress from the release namespace only."
+                    "description": "Namespaces whose every pod may call the API (label kubernetes.io/metadata.name).",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "ingressPods": {
+                    "type": "array",
+                    "description": "Callers of the API in the release namespace, each a pod label map (matchLabels). The default admits muster, which serves vm-manager's tools.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "string"
+                        }
+                    }
+                },
+                "privateCIDRs": {
+                    "type": "array",
+                    "description": "Private destinations outside the cluster the pod, and so the guests, may reach on every port: a VPC-peered registry, a lab's registry container. IPv4 CIDRs inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10 (public addresses are admitted already); never a cluster CIDR. The render refuses one that overlaps 169.254.0.0/16 or 168.63.129.16.",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/(?:3[0-2]|[12][0-9]|[1-9])$"
+                    }
                 }
             }
         },
@@ -591,6 +641,31 @@
                     "type": "object",
                     "description": "Labels on the ServiceMonitor, beside the chart's own. The Giant Swarm observability platform routes a scrape to a Mimir tenant by `observability.giantswarm.io/tenant`; a monitor without it writes to no tenant.",
                     "additionalProperties": true
+                },
+                "scrapers": {
+                    "type": "array",
+                    "description": "The collectors that scrape the monitor, each `{namespace, matchLabels}`: while it is rendered, the NetworkPolicy admits them on the API port. The default is the Giant Swarm observability platform's alloy-metrics.",
+                    "items": {
+                        "type": "object",
+                        "required": [
+                            "namespace",
+                            "matchLabels"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                            "matchLabels": {
+                                "type": "object",
+                                "additionalProperties": {
+                                    "type": "string"
+                                },
+                                "minProperties": 1
+                            },
+                            "namespace": {
+                                "type": "string",
+                                "minLength": 1
+                            }
+                        }
+                    }
                 }
             }
         },
