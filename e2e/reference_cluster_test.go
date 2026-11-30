@@ -110,7 +110,9 @@ plugins:
 	restrictedNamespace = "restricted-check"
 	baselineLabel       = "pod-security.kubernetes.io/enforce=baseline"
 	referenceSecret     = "reference-cluster-check"
-	csrWithin           = 2 * time.Minute
+	// csrWithin is how long a node's serving CSRs take to appear and its
+	// kubelet to serve the signed certificate.
+	csrWithin = 4 * time.Minute
 )
 
 // controlPlaneFiles are the API server's authentication, audit policy,
@@ -163,44 +165,63 @@ func parseCSR(t *testing.T, request string) *x509.CertificateRequest {
 	return req
 }
 
-// approveServingCSR approves the kubelet serving certificate the node asked
-// for (serverTLSBootstrap): only a kubernetes.io/kubelet-serving request by
-// system:node:<node> whose subject alternative names are the node's name and
-// address. The approval is what a cluster's CSR approver does; kube-controller-
-// manager signs it with the cluster CA, which the API server checks kubelets
-// against (--kubelet-certificate-authority).
+// approveServingCSR approves the kubelet serving certificates the node asked
+// for (serverTLSBootstrap) until its kubelet serves one of the cluster CA:
+// every pending kubernetes.io/kubelet-serving request by system:node:<node>
+// whose subject alternative names are the node's name and address. kubeadm
+// restarts the kubelet in its kubelet-finalize phase, so a node can leave the
+// request of its first kubelet process pending next to the one its kubelet
+// waits for; each is checked and approved on its own, as a cluster's CSR
+// approver does. kube-controller-manager signs them with the cluster CA, which
+// the API server checks kubelets against (--kubelet-certificate-authority).
 func approveServingCSR(ctx context.Context, t *testing.T, cp, node *guest, name, ip string) {
 	t.Helper()
+	kubelet := "https://" + ip + ":10250/healthz"
+	approved := 0
 	deadline := time.Now().Add(csrWithin)
 	for {
-		var list csrList
-		raw := cp.sh(ctx, kubectlInGuest+" get csr -o json")
-		require.NoError(t, json.Unmarshal([]byte(raw), &list))
-		for _, csr := range list.Items {
-			if csr.Spec.SignerName != "kubernetes.io/kubelet-serving" || csr.Spec.Username != "system:node:"+name || len(csr.Status.Conditions) > 0 {
-				continue
-			}
-			req := parseCSR(t, csr.Spec.Request)
-			require.Equal(t, "system:node:"+name, req.Subject.CommonName, "CSR %s of %s names the node as its subject", csr.Metadata.Name, name)
-			require.Equal(t, []string{name}, req.DNSNames, "CSR %s of %s names the node and no other host", csr.Metadata.Name, name)
-			require.Len(t, req.IPAddresses, 1, "CSR %s of %s names one address", csr.Metadata.Name, name)
-			require.Equal(t, ip, req.IPAddresses[0].String(), "CSR %s of %s names the node's address", csr.Metadata.Name, name)
-			require.Empty(t, req.URIs, "CSR %s of %s names no URI", csr.Metadata.Name, name)
-			require.Empty(t, req.EmailAddresses, "CSR %s of %s names no email address", csr.Metadata.Name, name)
-			cp.sh(ctx, kubectlInGuest+" certificate approve "+csr.Metadata.Name)
-			t.Logf("approved kubelet serving CSR %s of %s: DNS %v, IP %v", csr.Metadata.Name, name, req.DNSNames, req.IPAddresses)
-			// The kubelet fetches the certificate and serves with it.
-			require.Eventually(t, func() bool {
-				res, err := node.run(ctx, "curl -s -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt https://"+ip+":10250/healthz")
-				return err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) == "401"
-			}, csrWithin, clusterPollEvery, "the kubelet of %s serves a certificate of the cluster CA", name)
+		approved += approvePendingServingCSRs(ctx, t, cp, name, ip)
+		// The kubelet fetches its signed certificate and serves with it; its
+		// healthz refuses a request without credentials.
+		res, err := node.run(ctx, "curl -s --max-time 10 -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt "+kubelet)
+		if err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) == "401" && approved > 0 {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no pending kubelet serving CSR of %s within %s:\n%s", name, csrWithin, cp.sh(ctx, kubectlInGuest+" get csr"))
+			t.Fatalf("the kubelet of %s serves no certificate of the cluster CA within %s after %d approved serving CSRs:\n%s\n%s\n%s",
+				name, csrWithin, approved,
+				cp.sh(ctx, kubectlInGuest+" get csr"),
+				node.sh(ctx, "curl -sv --max-time 10 -o /dev/null --cacert /etc/kubernetes/pki/ca.crt "+kubelet+" 2>&1 | tail -n 15 || true"),
+				node.sh(ctx, "journalctl -u kubelet --no-pager | grep -i -E 'certificate|csr' | tail -n 20 || true"))
 		}
 		time.Sleep(clusterPollEvery)
 	}
+}
+
+// approvePendingServingCSRs approves each pending kubelet serving request of
+// the node after checking its requester, subject and names, and returns how
+// many it approved.
+func approvePendingServingCSRs(ctx context.Context, t *testing.T, cp *guest, name, ip string) int {
+	t.Helper()
+	var list csrList
+	require.NoError(t, json.Unmarshal([]byte(cp.sh(ctx, kubectlInGuest+" get csr -o json")), &list))
+	approved := 0
+	for _, csr := range list.Items {
+		if csr.Spec.SignerName != "kubernetes.io/kubelet-serving" || csr.Spec.Username != "system:node:"+name || len(csr.Status.Conditions) > 0 {
+			continue
+		}
+		req := parseCSR(t, csr.Spec.Request)
+		require.Equal(t, "system:node:"+name, req.Subject.CommonName, "CSR %s of %s names the node as its subject", csr.Metadata.Name, name)
+		require.Equal(t, []string{name}, req.DNSNames, "CSR %s of %s names the node and no other host", csr.Metadata.Name, name)
+		require.Len(t, req.IPAddresses, 1, "CSR %s of %s names one address", csr.Metadata.Name, name)
+		require.Equal(t, ip, req.IPAddresses[0].String(), "CSR %s of %s names the node's address", csr.Metadata.Name, name)
+		require.Empty(t, req.URIs, "CSR %s of %s names no URI", csr.Metadata.Name, name)
+		require.Empty(t, req.EmailAddresses, "CSR %s of %s names no email address", csr.Metadata.Name, name)
+		cp.sh(ctx, kubectlInGuest+" certificate approve "+csr.Metadata.Name)
+		t.Logf("approved kubelet serving CSR %s of %s: DNS %v, IP %v", csr.Metadata.Name, name, req.DNSNames, req.IPAddresses)
+		approved++
+	}
+	return approved
 }
 
 // lowerDefaultToBaseline labels the default namespace baseline before the
@@ -218,7 +239,7 @@ func lowerDefaultToBaseline(ctx context.Context, t *testing.T, cp *guest) {
 func assertReferenceCluster(ctx context.Context, t *testing.T, cp *guest, cpIP string) {
 	t.Helper()
 	anonymous := func(path string) string {
-		return cp.sh(ctx, "curl -s -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt 'https://"+cpIP+":6443"+path+"'")
+		return cp.sh(ctx, "curl -s --max-time 10 -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt 'https://"+cpIP+":6443"+path+"'")
 	}
 	for _, path := range []string{"/version", "/api", "/apis", "/metrics", "/livez/ping", "/readyz/etcd", "/healthz/log", "/openid/v1/jwks"} {
 		assert.Equal(t, "401", anonymous(path), "an anonymous GET %s", path)

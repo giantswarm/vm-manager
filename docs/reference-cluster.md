@@ -41,9 +41,11 @@ verify, and no seccomp profile, to prove the kubelet's `seccompDefault`).
 | RuntimeDefault seccomp for every container | `seccompDefault: true`, shipped by the guest image's Kubernetes sysext (`kubelet.conf.d`) | `e2e/exec_routes_test.go` |
 
 kube-controller-manager signs kubelet serving certificates but does not approve their requests. The e2e
-approves each node's request after checking that its requester is `system:node:<name>` and that its
-subject alternative names are the node's name and address. A cluster template runs an approver that checks
-the same, before nodes serve `kubectl logs`, `exec` and metrics.
+approves each pending request of a node after checking that its requester is `system:node:<name>` and that
+its subject alternative names are the node's name and address. A node can have two: kubeadm restarts the
+kubelet in its `kubelet-finalize` phase, and the request of the first kubelet process stays pending next to
+the one the restarted kubelet waits for. A cluster template runs an approver that checks every request the
+same way, before nodes serve `kubectl logs`, `exec` and metrics.
 
 ## Network
 
