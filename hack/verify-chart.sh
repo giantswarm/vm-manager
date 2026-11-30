@@ -23,7 +23,7 @@ DEX=(--set oauth.enabled=true --set global.domain=example.test
 # mounted from the node, its own seccomp filter, the process launcher, the
 # state and image directories.
 got=$(args)
-for flag in '--launcher=process' '--seccomp-filter=true' '--state-dir=/var/lib/vm-manager' '--image-dir=/var/lib/vm-manager/images' '--listen=:8080' '--attestation=verify'; do
+for flag in '--launcher=process' '--state-dir=/var/lib/vm-manager' '--image-dir=/var/lib/vm-manager/images' '--listen=:8080' '--attestation=verify'; do
   echo "$got" | grep -qx -- "$flag" || fail "default render lacks $flag, got: $got"
 done
 server_sc() { deployment "$@" | sed -n '/^ *- name: vm-manager$/,$p' | sed -n '/^ *securityContext:$/,/^ *image:/p'; }
@@ -54,9 +54,16 @@ fi
 if deployment --set devicePlugin.enabled=false | grep -q 'giantswarm.io/kvm'; then
   fail "devicePlugin.enabled=false still requests the device"
 fi
-if args --set seccompFilter=false | grep -q -- '--seccomp-filter'; then
-  fail "seccompFilter=false still passes --seccomp-filter"
+# vm-manager filters itself always: no flag, and no value that turns it off.
+if args | grep -q -- '--seccomp-filter'; then
+  fail "the server still takes a seccomp switch: its filter is unconditional"
 fi
+if render --set seccompFilter=false >/dev/null 2>&1; then
+  fail "the chart still takes seccompFilter: there is no way to run without the filter"
+fi
+# The init container needs no vsock: the runtime's own seccomp profile.
+init_sc() { deployment "$@" | sed -n '/^ *- name: guest-image$/,/^ *containers:$/p' | sed -n '/^ *securityContext:$/,/^ *resources:/p'; }
+init_sc | grep -q '^ *type: RuntimeDefault$' || fail "the guest-image init container runs without the runtime's seccomp profile"
 deployment | grep -q '^ *type: Recreate$' || fail "the Deployment must roll with Recreate"
 deployment | grep -q 'automountServiceAccountToken: false' || fail "the ServiceAccount token must not be mounted"
 

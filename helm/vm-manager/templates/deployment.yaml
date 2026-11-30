@@ -73,7 +73,7 @@ spec:
               value: /etc/vm-manager/registry
             {{- end }}
           securityContext:
-            {{- /* Root like the server that reads what it writes; nothing else. */}}
+            {{- /* Root like the server that reads what it writes; nothing else, under the runtime's own seccomp profile (it needs no vsock). */}}
             runAsUser: 0
             runAsGroup: 0
             allowPrivilegeEscalation: false
@@ -81,6 +81,8 @@ spec:
             capabilities:
               drop:
                 - ALL
+            seccompProfile:
+              type: RuntimeDefault
           resources:
             {{- toYaml .Values.guestImage.resources | nindent 12 }}
           volumeMounts:
@@ -107,10 +109,6 @@ spec:
             records and disks survive on a persistent state claim).
             */}}
             - --launcher=process
-            {{- if .Values.seccompFilter }}
-            {{- /* The container runs Unconfined (securityContext): vm-manager puts the runtime's default set plus AF_VSOCK on itself and its children. */}}
-            - --seccomp-filter=true
-            {{- end }}
             - --state-dir={{ include "vm-manager.stateDir" . }}
             - --image-dir={{ include "vm-manager.imageDir" . }}
             - --mcp-path={{ .Values.mcp.path }}

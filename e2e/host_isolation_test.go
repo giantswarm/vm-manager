@@ -40,7 +40,7 @@ const (
 // name, volumes and image: the chart's security context. The two device
 // nodes are what the device plugin allocates (internal/deviceplugin), the
 // capabilities and Unconfined with no_new_privs the container's
-// securityContext; vm-manager filters itself (--seccomp-filter).
+// securityContext; vm-manager filters itself, always.
 var isolationRunFlags = []string{
 	"--device", "/dev/kvm", "--device", "/dev/vhost-vsock",
 	"--cap-drop", "ALL",
@@ -248,7 +248,6 @@ func runContainer(ctx context.Context, t *testing.T, ref, imageDir string) *cont
 		"--image-dir", isolationImageDir,
 		"--stop-timeout", stopTimeout.String(),
 		flagLearnGolden,
-		"--seccomp-filter",
 	)
 	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput() // #nosec G204 -- arguments built above
 	require.NoError(t, err, "docker run: %s", out)

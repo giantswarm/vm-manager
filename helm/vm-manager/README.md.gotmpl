@@ -8,7 +8,7 @@ compatibility fallback; see the [OAuth registration guide](../../docs/oauth-clie
 vm-manager as a platform pod: the Deployment runs unprivileged on a KVM node,
 `/dev/kvm` and `/dev/vhost-vsock` handed to it by vm-manager's own kubelet
 device plugin (a DaemonSet of the chart, `devicePlugin`), seven capabilities
-and its own seccomp filter (`seccompFilter`), QEMU and swtpm as its children
+and its own seccomp filter, always installed, QEMU and swtpm as its children
 (`--launcher process`) each VM's under a user of its own, the state directory on
 an optional claim and the guest image fetched into it at pod start
 (`guestImage`). Its Pod Security exceptions are listed in docs/install.md. With `oauth.enabled` it is an OAuth 2.1 resource server
