@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/stretchr/testify/assert"
@@ -95,15 +94,12 @@ func (r *layerRegistry) pushExecRoutes(ctx context.Context, t *testing.T, key la
 	layer, err := tarballLayer(buf.Bytes())
 	require.NoError(t, err)
 
-	sandbox, err := name.ParseReference(r.host+"/"+strings.TrimPrefix(sandboxImage, gsoci+"/"), name.Insecure)
-	require.NoError(t, err)
-	base, err := remote.Image(sandbox, remote.WithContext(ctx))
+	base, err := remote.Image(r.reference(t, strings.TrimPrefix(sandboxImage, gsoci+"/")), r.remoteOptions(ctx)...)
 	require.NoError(t, err, "the mirrored sandbox image")
 	img, err := mutate.AppendLayers(base, layer)
 	require.NoError(t, err)
-	ref, err := name.ParseReference(r.host+"/"+workloadRepository+":"+execRoutesTag, name.Insecure)
-	require.NoError(t, err)
-	require.NoError(t, remote.Write(ref, img, remote.WithContext(ctx)), "push %s", ref)
+	ref := r.reference(t, workloadRepository+":"+execRoutesTag)
+	require.NoError(t, remote.Write(ref, img, r.remoteOptions(ctx)...), "push %s", ref)
 	r.sign(ctx, t, workloadRepository+":"+execRoutesTag, key)
 	image := gsociRepository + "/vm-manager-e2e:" + execRoutesTag
 	t.Logf("exec routes probe: %s, signed by %s", image, key)

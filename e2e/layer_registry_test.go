@@ -176,6 +176,9 @@ type layerRegistry struct {
 	// vm-manager's library and to the nodes' containerd alike.
 	caPEM string
 	ca    string
+	// transport trusts the test CA alone: go-containerregistry's reads and
+	// pushes reach the registry over HTTPS with its certificate verified.
+	transport *http.Transport
 }
 
 // startLayerRegistry serves a registry with its blobs under dir for the rest
@@ -194,6 +197,10 @@ func startLayerRegistry(t *testing.T, dir string) *layerRegistry {
 	r.caPEM = string(caPEM)
 	r.ca = filepath.Join(dir, "registry-ca.pem")
 	require.NoError(t, os.WriteFile(r.ca, caPEM, 0o600))
+	pool := x509.NewCertPool()
+	require.True(t, pool.AppendCertsFromPEM(caPEM), "the test CA's PEM")
+	r.transport = http.DefaultTransport.(*http.Transport).Clone()
+	r.transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	// HTTP/1.1 only: go-containerregistry's registry holds one lock while a
 	// blob PUT reads its body, so over HTTP/2 the uploads oras.Copy runs at
 	// once share one connection, the PUTs waiting for the lock leave their
@@ -337,6 +344,21 @@ func referrersAPI(next http.Handler) http.Handler {
 		}
 		_, _ = w.Write(out)
 	})
+}
+
+// reference parses path (<repository>[:<tag>]) in the registry for
+// go-containerregistry, which reaches it with remoteOptions.
+func (r *layerRegistry) reference(t *testing.T, path string) name.Reference {
+	t.Helper()
+	ref, err := name.ParseReference(r.host + "/" + path)
+	require.NoError(t, err)
+	return ref
+}
+
+// remoteOptions are go-containerregistry's options for the registry: HTTPS
+// with the test CA, never plain HTTP.
+func (r *layerRegistry) remoteOptions(ctx context.Context) []remote.Option {
+	return []remote.Option{remote.WithContext(ctx), remote.WithTransport(r.transport)}
 }
 
 // repository opens path (<repository>[:<tag>]) in the registry.
@@ -494,9 +516,7 @@ type sharedLayer struct {
 //     key, on top of untrusted-key, signed with the untrusted key.
 func (r *layerRegistry) buildWorkloads(ctx context.Context, t *testing.T, sandboxSigned layersign.Signed, giantSwarm, installation, untrusted layerKey) workloads {
 	t.Helper()
-	sandbox, err := name.ParseReference(r.host+"/"+strings.TrimPrefix(sandboxImage, gsoci+"/"), name.Insecure)
-	require.NoError(t, err)
-	base, err := remote.Image(sandbox, remote.WithContext(ctx))
+	base, err := remote.Image(r.reference(t, strings.TrimPrefix(sandboxImage, gsoci+"/")), r.remoteOptions(ctx)...)
 	require.NoError(t, err, "the mirrored sandbox image")
 	w := workloads{
 		signed:   map[string]string{},
@@ -635,9 +655,8 @@ func (r *layerRegistry) pushWorkload(ctx context.Context, t *testing.T, base v1.
 		img, err = mutate.Config(img, *c)
 		require.NoError(t, err)
 	}
-	ref, err := name.ParseReference(r.host+"/"+workloadRepository+":"+tag, name.Insecure)
-	require.NoError(t, err)
-	require.NoError(t, remote.Write(ref, img, remote.WithContext(ctx)), "push %s", ref)
+	ref := r.reference(t, workloadRepository+":"+tag)
+	require.NoError(t, remote.Write(ref, img, r.remoteOptions(ctx)...), "push %s", ref)
 	return img
 }
 
