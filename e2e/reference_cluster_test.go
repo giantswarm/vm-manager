@@ -20,10 +20,26 @@ import (
 // files Ignition writes on the control plane, which kubeadm mounts into the
 // API server (kubeadmInitConfig's extraVolumes).
 const (
-	auditPolicyPath      = "/etc/kubernetes/audit/policy.yaml"
-	auditLogPath         = "/var/log/kubernetes/audit/audit.log"
-	encryptionConfigPath = "/etc/kubernetes/encryption/config.yaml"
-	admissionConfigPath  = "/etc/kubernetes/admission/config.yaml"
+	authenticationConfigPath = "/etc/kubernetes/authentication/config.yaml"
+	auditPolicyPath          = "/etc/kubernetes/audit/policy.yaml"
+	auditLogPath             = "/var/log/kubernetes/audit/audit.log"
+	encryptionConfigPath     = "/etc/kubernetes/encryption/config.yaml"
+	admissionConfigPath      = "/etc/kubernetes/admission/config.yaml"
+
+	// authenticationConfig authenticates a request without credentials
+	// only on the three health endpoints, matched by exact path: the
+	// kubelet's probes of the API server (kubeadm's /livez startup and
+	// liveness, /readyz readiness) carry none. Every other path answers 401
+	// to it; --anonymous-auth=false would fail those probes too.
+	authenticationConfig = `apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+anonymous:
+  enabled: true
+  conditions:
+  - path: /livez
+  - path: /readyz
+  - path: /healthz
+`
 
 	// auditPolicy records who did what to which object, never a body of a
 	// Secret, ConfigMap or token review, and the bodies of other writes.
@@ -95,8 +111,8 @@ plugins:
 	csrWithin           = 2 * time.Minute
 )
 
-// controlPlaneFiles are the API server's audit policy, encryption and
-// admission configuration, written by Ignition before kubeadm init, with a
+// controlPlaneFiles are the API server's authentication, audit policy,
+// encryption and admission configuration, written by Ignition before kubeadm init, with a
 // fresh secretbox key.
 func controlPlaneFiles(t *testing.T) []map[string]any {
 	t.Helper()
@@ -104,6 +120,7 @@ func controlPlaneFiles(t *testing.T) []map[string]any {
 	_, err := rand.Read(key)
 	require.NoError(t, err)
 	return []map[string]any{
+		ignitionFile(authenticationConfigPath, 0o600, authenticationConfig),
 		ignitionFile(auditPolicyPath, 0o600, auditPolicy),
 		ignitionFile(encryptionConfigPath, 0o600, fmt.Sprintf(encryptionConfig, base64.StdEncoding.EncodeToString(key))),
 		ignitionFile(admissionConfigPath, 0o600, admissionConfig),
@@ -173,14 +190,20 @@ func lowerDefaultToBaseline(ctx context.Context, t *testing.T, cp *guest) {
 }
 
 // assertReferenceCluster checks the reference cluster's settings on the
-// running cluster: anonymous requests refused, Pod Security restricted
+// running cluster: anonymous requests refused but on the three health
+// endpoints, Pod Security restricted
 // enforced, a Secret encrypted in etcd and audited without its value, and
 // kubelets serving certificates of the cluster CA, verified by the API server.
 func assertReferenceCluster(ctx context.Context, t *testing.T, cp *guest, cpIP string) {
 	t.Helper()
-	for _, path := range []string{"/version", "/api", "/apis"} {
-		code := cp.sh(ctx, "curl -s -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt https://"+cpIP+":6443"+path)
-		assert.Equal(t, "401", code, "an anonymous GET %s", path)
+	anonymous := func(path string) string {
+		return cp.sh(ctx, "curl -s -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt 'https://"+cpIP+":6443"+path+"'")
+	}
+	for _, path := range []string{"/version", "/api", "/apis", "/metrics", "/livez/ping", "/readyz/etcd", "/healthz/log", "/openid/v1/jwks"} {
+		assert.Equal(t, "401", anonymous(path), "an anonymous GET %s", path)
+	}
+	for _, path := range []string{"/livez", "/readyz", "/healthz"} {
+		assert.Equal(t, "200", anonymous(path), "an anonymous GET %s, as the kubelet probes it", path)
 	}
 
 	cp.sh(ctx, kubectlInGuest+" create namespace "+restrictedNamespace)

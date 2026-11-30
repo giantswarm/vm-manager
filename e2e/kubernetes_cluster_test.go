@@ -98,7 +98,8 @@ const (
 // providerID as a kubelet flag and the systemd cgroup driver containerd.toml
 // is configured for. The API server and kubelet settings beyond kubeadm's
 // defaults are the reference cluster's (docs/reference-cluster.md,
-// e2e/reference_cluster_test.go): no anonymous requests, an audit log,
+// e2e/reference_cluster_test.go): anonymous requests only to the health
+// endpoints the kubelet probes, an audit log,
 // Secrets encrypted in etcd, Pod Security admission, kubelet serving
 // certificates of the cluster CA that the API server verifies.
 const kubeadmInitConfig = `apiVersion: kubeadm.k8s.io/v1beta4
@@ -120,8 +121,8 @@ apiServer:
   - 127.0.0.1
   - localhost
   extraArgs:
-  - name: anonymous-auth
-    value: "false"
+  - name: authentication-config
+    value: ` + authenticationConfigPath + `
   - name: audit-policy-file
     value: ` + auditPolicyPath + `
   - name: audit-log-path
@@ -133,6 +134,11 @@ apiServer:
   - name: kubelet-certificate-authority
     value: /etc/kubernetes/pki/ca.crt
   extraVolumes:
+  - name: authentication
+    hostPath: /etc/kubernetes/authentication
+    mountPath: /etc/kubernetes/authentication
+    readOnly: true
+    pathType: DirectoryOrCreate
   - name: audit-policy
     hostPath: /etc/kubernetes/audit
     mountPath: /etc/kubernetes/audit
