@@ -396,15 +396,49 @@ func blockUevents(ctx context.Context, t *testing.T, g *guest, name string, do f
 // on the node backs a running container: its EROFS mount is a lower layer of
 // a container's overlay. Creating a container opens each layer's device to
 // read the image's /etc/passwd and /etc/group, and must close it again.
+//
+// The kubelet keeps creating and removing containers while the check runs
+// (restarts, the refused pods' retries), and a device exists unmounted for a
+// moment while containerd sets a layer up or tears it down. So one listing
+// is not the verdict: a device is a leftover only while it stays without a
+// container for layerLeftoverWindow.
 func assertLayerDevices(ctx context.Context, t *testing.T, g *guest) {
 	t.Helper()
+	var devices, leftover []string
+	deadline := time.Now().Add(layerLeftoverWindow)
+	for {
+		devices, leftover = layerDevices(ctx, g)
+		if len(leftover) == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	for _, line := range leftover {
+		name := strings.Fields(strings.TrimPrefix(line, "leftover "))[0]
+		name = strings.TrimSuffix(name, ":")
+		t.Logf("%s, still after %s:\n%s", line, layerLeftoverWindow, g.sh(ctx, "dmsetup info "+name+"; "+
+			"journalctl -b -o short-monotonic -u containerd.service --no-pager | grep -F "+strings.TrimPrefix(name, "containerd-erofs-")+" | tail -n 20"))
+	}
+	assert.Empty(t, leftover, "containerd-erofs dm-verity devices that back no running container")
+	assert.NotEmpty(t, devices, "the running containers' layers are containerd-erofs dm-verity devices")
+	t.Logf("layer devices on the node: %d, each the lower layer of a running container", len(devices))
+}
+
+// layerLeftoverWindow is how long a containerd-erofs device may be without a
+// container before assertLayerDevices calls it a leftover: a layer's set-up
+// or tear-down takes well under a second.
+const layerLeftoverWindow = time.Minute
+
+// layerDevices lists the node's containerd-erofs-* dm-verity devices: those
+// that are the lower layer of a container's overlay, and the leftovers, with
+// why.
+func layerDevices(ctx context.Context, g *guest) (devices, leftover []string) {
 	// The image has no awk: shell, grep and coreutils only.
 	out := g.sh(ctx, `dmsetup ls --target verity | while read -r name _; do case "$name" in containerd-erofs-*) `+
 		`m=$(findmnt -rn -t erofs -o SOURCE,TARGET | grep "^/dev/mapper/$name " | head -n 1 | cut -d' ' -f2); `+
 		`if [ -z "$m" ]; then echo "leftover $name: not mounted"; `+
 		`elif findmnt -rn -t overlay -o OPTIONS | grep -qF "$m"; then echo "device $name: $m"; `+
 		`else echo "leftover $name: $m is in no container's overlay"; fi;; esac; done`)
-	var devices, leftover []string
 	for _, line := range strings.Split(out, "\n") {
 		switch {
 		case strings.HasPrefix(line, "device "):
@@ -413,9 +447,7 @@ func assertLayerDevices(ctx context.Context, t *testing.T, g *guest) {
 			leftover = append(leftover, line)
 		}
 	}
-	assert.Empty(t, leftover, "containerd-erofs dm-verity devices that back no running container")
-	assert.NotEmpty(t, devices, "the running containers' layers are containerd-erofs dm-verity devices")
-	t.Logf("layer devices on the node: %d, each the lower layer of a running container", len(devices))
+	return devices, leftover
 }
 
 // assertLayerOnlyExecutes takes a file of the running giant-swarm pod's own
