@@ -347,6 +347,14 @@ serviceMonitor:
   # `observability.giantswarm.io/tenant`; a monitor without it writes to no
   # tenant.
   labels: {}  # @schema additionalProperties: true
+  # -- The collectors that scrape the monitor, each `{namespace,
+  # matchLabels}`: while it is rendered, the NetworkPolicy admits them on the
+  # API port. The default is the Giant Swarm observability platform's
+  # alloy-metrics.
+  scrapers:  # @schema item: object; itemRequired: [namespace, matchLabels]; itemProperties: {"namespace": {"type": "string", "minLength": 1}, "matchLabels": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string"}}}; itemAdditionalProperties: false
+    - namespace: kube-system
+      matchLabels:
+        app.kubernetes.io/instance: alloy-metrics
 
 # -- Container resources. The VMs are QEMU processes inside this container,
 # so a memory limit bounds the sum of their memory too; none by default.

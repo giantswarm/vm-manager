@@ -96,6 +96,7 @@ chart installs it as `components.vm-manager`.
 | serviceMonitor.enabled | bool | `false` | Render a ServiceMonitor for `GET /metrics` (`vm_manager_*` and `vm_guest_*`). Also needs `metrics.enabled`; the meta chart turns this on once the tenant label is set. |
 | serviceMonitor.interval | string | `""` | Scrape interval; empty uses the Prometheus Operator default. |
 | serviceMonitor.labels | object | `{}` | Labels on the ServiceMonitor, beside the chart's own. The Giant Swarm observability platform routes a scrape to a Mimir tenant by `observability.giantswarm.io/tenant`; a monitor without it writes to no tenant. |
+| serviceMonitor.scrapers | list | `[{"matchLabels":{"app.kubernetes.io/instance":"alloy-metrics"},"namespace":"kube-system"}]` | The collectors that scrape the monitor, each `{namespace, matchLabels}`: while it is rendered, the NetworkPolicy admits them on the API port. The default is the Giant Swarm observability platform's alloy-metrics. |
 | resources | object | `{"requests":{"cpu":"250m","memory":"512Mi"}}` | Container resources. The VMs are QEMU processes inside this container, so a memory limit bounds the sum of their memory too; none by default. |
 | logging.verbose | bool | `false` | Enable debug logging. |
 | observability.otel.endpoint | string | `""` | OTLP collector the server exports its traces to (`OTEL_EXPORTER_OTLP_ENDPOINT`), e.g. `http://otlp-gateway.kube-system.svc:4317` for gRPC. Empty exports nothing; the W3C propagator still honours an inbound `traceparent`. |

@@ -18,10 +18,16 @@ spec:
     - Ingress
     - Egress
   {{- $np := .Values.networkPolicy }}
-  {{- if or $np.ingressPods $np.ingressNamespaces }}
+  {{- $scrapers := list }}
+  {{- if and .Values.metrics.enabled .Values.serviceMonitor.enabled }}
+  {{- $scrapers = .Values.serviceMonitor.scrapers }}
+  {{- end }}
+  {{- if or $np.ingressPods $np.ingressNamespaces $scrapers }}
   ingress:
-    # The API's callers (networkPolicy.ingressPods, ingressNamespaces). The
-    # kubelet's probes come from the node, which no policy blocks.
+    # The API's callers (networkPolicy.ingressPods, ingressNamespaces) and,
+    # while the ServiceMonitor is rendered, its scrapers
+    # (serviceMonitor.scrapers). The kubelet's probes come from the node,
+    # which no policy blocks.
     - from:
         {{- range $np.ingressPods }}
         - podSelector:
@@ -32,6 +38,14 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+        {{- range $scrapers }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .matchLabels | nindent 14 }}
         {{- end }}
       ports:
         - protocol: TCP

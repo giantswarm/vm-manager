@@ -382,9 +382,10 @@ What the chart renders, and why:
 - The **NetworkPolicy** is always rendered, and it is the guests' policy too: their traffic
   leaves through the pod's network (userspace NAT), so a VM reaches what the pod may reach.
   - Ingress: the API port for the callers in `networkPolicy.ingressPods` (pod label maps in
-    the release namespace; default muster) and `networkPolicy.ingressNamespaces`. Name the
-    namespace of a Prometheus that scrapes the ServiceMonitor there. The kubelet's probes
-    come from the node, which no policy blocks.
+    the release namespace; default muster) and `networkPolicy.ingressNamespaces`, and while
+    the ServiceMonitor is rendered its collectors in `serviceMonitor.scrapers` (`{namespace,
+    matchLabels}`; default the observability platform's `alloy-metrics` in `kube-system`).
+    The kubelet's probes come from the node, which no policy blocks.
   - Egress: DNS in `kube-system`, an in-cluster OTLP collector named by
     `observability.otel.endpoint`, the in-cluster peers of `networkPolicy.egressPeers` (an
     identity provider served from the cluster, as the agentlab's Dex is: `{namespace,

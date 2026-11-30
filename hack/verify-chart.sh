@@ -236,6 +236,19 @@ sm=$(render --set serviceMonitor.enabled=true --set-json 'serviceMonitor.labels=
 echo "$sm" | grep -q '^ *observability.giantswarm.io/tenant: giantswarm$' || fail "serviceMonitor.labels is not rendered on the ServiceMonitor"
 echo "$sm" | grep -q '^ *- port: http$' || fail "the ServiceMonitor does not scrape the http port"
 echo "$sm" | grep -q '^ *path: /metrics$' || fail "the ServiceMonitor does not scrape /metrics"
+# Its scrapers reach the API port while it is rendered, and only then: the
+# observability platform's alloy-metrics by default, no namespace wholesale.
+scrape=$(policy --set serviceMonitor.enabled=true)
+grep -A8 'kubernetes.io/metadata.name: kube-system$' <<<"$scrape" | grep -q '^ *app.kubernetes.io/instance: alloy-metrics$' \
+  || fail "the rendered ServiceMonitor's default scraper, alloy-metrics in kube-system, is not admitted"
+grep -q 'alloy-metrics' <<<"$np" && fail "a scraper is admitted while no ServiceMonitor is rendered"
+grep -q 'alloy-metrics' <<<"$(policy --set serviceMonitor.enabled=true --set metrics.enabled=false)" \
+  && fail "a scraper is admitted while metrics are off"
+own=$(policy --set serviceMonitor.enabled=true --set-json 'serviceMonitor.scrapers=[{"namespace":"monitoring","matchLabels":{"app.kubernetes.io/name":"prometheus"}}]')
+grep -A8 'kubernetes.io/metadata.name: monitoring$' <<<"$own" | grep -q '^ *app.kubernetes.io/name: prometheus$' || fail "serviceMonitor.scrapers renders no namespace and pod"
+if policy --set serviceMonitor.enabled=true --set-json 'serviceMonitor.scrapers=[{"namespace":"monitoring"}]' >/dev/null 2>&1; then
+  fail "a scraper without matchLabels, a whole namespace, renders"
+fi
 
 # The helm.sh/chart label is a valid label value (at most 63 characters,
 # alphanumeric at both ends) for any chart version: the cut of a long dev
