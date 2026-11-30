@@ -26,13 +26,14 @@ Documentation=https://github.com/giantswarm/vm-manager/blob/main/images/README.m
 DefaultDependencies=no
 ConditionPathExists=/etc/initrd-release
 # Same gates as vm-kubernetes.service: the installer boot (vm.install-target
-# credential) has nothing to attest, systemd.imds=no means no IMDS. The
-# firmware condition is the SMBIOS vendor vm-manager sets (-smbios type=1,
-# manufacturer=GiantSwarm, the key of the IMDS hwdb record too): a boot of
-# the image elsewhere (make smoke-boot, mkosi vm) skips the unit instead of
-# waiting --timeout for an IMDS nobody serves.
+# credential) has nothing to attest. The firmware condition is the SMBIOS
+# vendor vm-manager sets (-smbios type=1, manufacturer=GiantSwarm, the key of
+# the IMDS hwdb record too): a boot of the image elsewhere (make smoke-boot,
+# mkosi vm, the e2e tests that drive QEMU directly) skips the unit instead of
+# waiting --timeout for an IMDS nobody serves. Nothing in the guest can change
+# the vendor, and no kernel command line switch skips the unit: a boot that
+# does not attest earns no user-data.
 ConditionCredential=!vm.install-target
-ConditionKernelCommandLine=!systemd.imds=no
 ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)
 After=basic.target
 Wants=network-online.target

@@ -14,7 +14,7 @@
 # systemd-vmspawn probes for io_uring support and falls back.
 set -euo pipefail
 
-build="${1:?build dir}" id="${2:?image id}" version="${3:?version}" profile="${4:-}"
+build="${1:?build dir}" id="${2:?image id}" version="${3:?version}"
 name="${id}_${version}"
 img="$build/$name.raw"
 disk="$build/smoke.raw"
@@ -78,7 +78,7 @@ args=(
         --load-credential=systemd.unit-dropin.multi-user.target:"$creds/systemd.unit-dropin.multi-user.target"
 )
 
-echo "smoke-boot: systemd-vmspawn ${args[*]} (timeout ${timeout}s, log $log, profile '${profile:-default}')"
+echo "smoke-boot: systemd-vmspawn ${args[*]} (timeout ${timeout}s, log $log)"
 set +e
 timeout --foreground "$timeout" systemd-vmspawn "${args[@]}" </dev/null 2>&1 | tee "$log" | tail -n 40
 rc=${PIPESTATUS[0]}
@@ -91,8 +91,6 @@ if ! /usr/bin/grep -q "smoke-boot: ipe policy giantswarm-vm active=1 enforce=1" 
 fi
 if /usr/bin/grep -q "Reached target.*Multi-User System" "$log"; then
         echo "smoke-boot: OK, multi-user.target reached (vmspawn exit $rc)"
-elif [[ -n "$profile" ]] && /usr/bin/grep -q "login:" "$log"; then
-        echo "smoke-boot: OK, login prompt reached (vmspawn exit $rc)"
 else
         echo "smoke-boot: FAILED, no multi-user target in $log (vmspawn exit $rc)" >&2
         exit 1
