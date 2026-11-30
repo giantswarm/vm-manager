@@ -287,46 +287,12 @@ podAnnotations: {}  # @schema additionalProperties: true
 # -- Labels on the pod.
 podLabels: {}  # @schema additionalProperties: true
 
-# -- Pod security context.
-podSecurityContext: {}  # @schema additionalProperties: true
-
-# -- Container security context: unprivileged. /dev/kvm and /dev/vhost-vsock
-# come from the device plugin (devicePlugin), nothing is mounted from the
-# node. Root with seven capabilities and nothing else: vm-manager starts the
-# QEMU and swtpm of each VM as a user of their own (SETUID, SETGID, SETPCAP to
-# empty their capability sets), hands them their files (CHOWN, FOWNER), reads
-# and removes what those users own (DAC_OVERRIDE) and stops their processes
-# (KILL). Unconfined, because the runtime's default seccomp profile refuses
-# AF_VSOCK, which the guests' READY=1 and ssh need: vm-manager always installs
-# that default set plus AF_VSOCK on itself, and on every process it starts,
-# before it serves, and refuses to start when that filter is not in force or
-# vsock is refused. No bridges, no tap devices, no CAP_NET_ADMIN: the networks
-# are userspace.
-securityContext:  # @schema additionalProperties: true
-  privileged: false
-  runAsUser: 0
-  runAsGroup: 0
-  allowPrivilegeEscalation: false
-  capabilities:
-    drop:
-      - ALL
-    add:
-      - CHOWN
-      - DAC_OVERRIDE
-      - FOWNER
-      - KILL
-      - SETGID
-      - SETUID
-      - SETPCAP
-  seccompProfile:
-    type: Unconfined
-
 # `vm-manager device-plugin` always runs as a DaemonSet on the nodes the
 # Deployment may run on (nodeSelector, affinity, tolerations): a kubelet device
 # plugin advertising the extended resource giantswarm.io/kvm while the node
 # has /dev/kvm and /dev/vhost-vsock, which the Deployment always requests. It
-# mounts the kubelet's device plugin directory and the two device nodes (for
-# its health check) from the node and runs as root without any capability. A
+# mounts the kubelet's device plugin directory from the node, reads the
+# devices' health from sysfs, and runs as root without any capability. A
 # rollout starts the new plugin before the old one stops, each on a socket of
 # its own, so the resource stays healthy for pods admitted meanwhile.
 devicePlugin:

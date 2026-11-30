@@ -47,6 +47,8 @@ var isolationRunFlags = []string{
 	"--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "KILL",
 	"--cap-add", "SETGID", "--cap-add", "SETUID", "--cap-add", "SETPCAP",
 	"--security-opt", "seccomp=unconfined", "--security-opt", "no-new-privileges",
+	// readOnlyRootFilesystem, with /tmp the chart's emptyDir.
+	"--read-only", "--tmpfs", "/tmp",
 }
 
 // isolationCapBnd is the bounding set of those capabilities: CHOWN 0,

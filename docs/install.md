@@ -304,7 +304,7 @@ What the chart renders, and why:
   --state-dir /var/lib/vm-manager --image-dir /var/lib/vm-manager/images`,
   **unprivileged**: root with seven capabilities (CHOWN, DAC_OVERRIDE, FOWNER, KILL,
   SETUID, SETGID, SETPCAP: starting each VM's processes as their own user and handing
-  them their files), `allowPrivilegeEscalation: false`, seccomp `Unconfined` with
+  them their files), `allowPrivilegeEscalation: false`, a read-only root, seccomp `Unconfined` with
   vm-manager's own filter on itself and every process it starts — the container runtime's
   default set plus `AF_VSOCK`, which that set refuses and the guests' READY=1 and ssh need;
   vm-manager always installs it, with no way to turn it off, and refuses to start when it
@@ -316,8 +316,9 @@ What the chart renders, and why:
   `affinity`, `tolerations`): a kubelet device plugin that advertises
   `giantswarm.io/kvm` while the node has `/dev/kvm` and `/dev/vhost-vsock`, and hands both
   to the pod that requests it, admitted by the device cgroup. The chart's only node paths:
-  the kubelet's `/var/lib/kubelet/device-plugins` and the two device nodes (seen for its
-  health check, never opened), as root without any capability. It is not optional, and
+  the kubelet's `/var/lib/kubelet/device-plugins` (the devices' health comes from
+  `/sys/class/misc`, which every container sees), as root without any capability. It
+  hands exactly those two devices, with no flag for others. It is not optional, and
   the Deployment always requests one `giantswarm.io/kvm`. A rollout starts the new plugin
   before the old one stops (`maxSurge: 1`, `maxUnavailable: 0`), each on a socket named
   after its pod, so the kubelet moves the resource to the new registration and never
@@ -406,7 +407,7 @@ carries its components' exceptions):
 | Deployment `vm-manager` | `run-as-non-root` (`require-run-as-nonroot`), `run-as-non-root-user` (`require-run-as-non-root-user`) | root, to start each VM's QEMU and swtpm as a user of their own |
 | Deployment `vm-manager` | `adding-capabilities-strict` (`disallow-capabilities-strict`) | the seven capabilities above, all within the baseline standard |
 | Deployment `vm-manager` | `check-seccomp` (`restrict-seccomp`), `check-seccomp-strict` (`restrict-seccomp-strict`) | `Unconfined`, which the baseline standard refuses too: vm-manager installs the default set plus `AF_VSOCK` itself |
-| DaemonSet `vm-manager-device-plugin` | `host-path` (`disallow-host-path`), `restricted-volumes` (`restrict-volume-types`) | the kubelet's device plugin directory and the two device nodes |
+| DaemonSet `vm-manager-device-plugin` | `host-path` (`disallow-host-path`), `restricted-volumes` (`restrict-volume-types`) | the kubelet's device plugin directory, its one host path |
 | DaemonSet `vm-manager-device-plugin` | `run-as-non-root` (`require-run-as-nonroot`), `run-as-non-root-user` (`require-run-as-non-root-user`) | its socket in the kubelet's root-owned directory |
 
 Match them by the pods' `app.kubernetes.io/name` (`vm-manager`,
