@@ -289,7 +289,7 @@ podLabels: {}  # @schema additionalProperties: true
 # `vm-manager device-plugin` always runs as a DaemonSet on the nodes the
 # Deployment may run on (nodeSelector, affinity, tolerations): a kubelet device
 # plugin advertising the extended resource giantswarm.io/kvm while the node
-# has /dev/kvm and /dev/vhost-vsock, which the Deployment always requests. It
+# has /dev/kvm, which the Deployment always requests. It
 # mounts the kubelet's device plugin directory from the node, reads the
 # devices' health from sysfs, and runs as root without any capability. A
 # rollout starts the new plugin before the old one stops, each on a socket of

@@ -126,7 +126,7 @@ func TestRuntimeStart(t *testing.T) {
 	})
 	t.Run("invalid spec starts nothing", func(t *testing.T) {
 		h := newHarness(t, Options{})
-		h.spec.VsockCID = 1
+		h.spec.MemoryMiB = 0
 		_, err := h.rt.Start(ctx, h.spec)
 		assert.ErrorIs(t, err, apierr.ErrInvalid)
 		assert.Empty(t, h.exec.Started())
@@ -148,7 +148,7 @@ func TestRuntimeStart(t *testing.T) {
 	t.Run("qemu exits before QMP answers", func(t *testing.T) {
 		h := newHarness(t, Options{})
 		h.exec.Hook = func(cmd proc.Cmd, p *proc.FakeProcess) error {
-			_, _ = cmd.Stderr.Write([]byte("qemu-system-x86_64: -device vhost-vsock-pci,id=vsock0,guest-cid=4001: vhost-vsock: unable to set guest cid: Address already in use\n"))
+			_, _ = cmd.Stderr.Write([]byte("qemu-system-x86_64: QMP socket: Address already in use\n"))
 			p.Exit(1)
 			return nil
 		}

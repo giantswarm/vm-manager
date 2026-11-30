@@ -1,5 +1,4 @@
-// Package deviceplugin is the kubelet device plugin that hands /dev/kvm and
-// /dev/vhost-vsock to an unprivileged vm-manager pod (`vm-manager
+// Package deviceplugin is the kubelet device plugin that hands /dev/kvm to an unprivileged vm-manager pod (`vm-manager
 // device-plugin`, a DaemonSet of the chart on the KVM nodes). A container
 // does not get a host device by mounting it: the device cgroup refuses the
 // open unless the runtime was told to admit it, which is what the kubelet
@@ -53,12 +52,11 @@ const (
 	DefaultCheckInterval = 5 * time.Second
 )
 
-// DefaultSysClassMisc lists the kernel's misc devices, /dev/kvm and
-// /dev/vhost-vsock among them.
+// DefaultSysClassMisc lists the kernel's misc devices, /dev/kvm among them.
 const DefaultSysClassMisc = "/sys/class/misc"
 
 // DefaultDevices are the nodes every vm-manager needs.
-var DefaultDevices = []string{"/dev/kvm", "/dev/vhost-vsock"}
+var DefaultDevices = []string{"/dev/kvm"}
 
 // Options configure a Plugin.
 type Options struct {

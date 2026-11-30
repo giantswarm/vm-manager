@@ -1,5 +1,5 @@
 {{- /*
-The kubelet device plugin that hands /dev/kvm and /dev/vhost-vsock to the
+The kubelet device plugin that hands /dev/kvm to the
 Deployment's unprivileged pod (internal/deviceplugin): a container gets a host
 device through the device cgroup only for devices the kubelet allocated. On
 the nodes the Deployment may run on.

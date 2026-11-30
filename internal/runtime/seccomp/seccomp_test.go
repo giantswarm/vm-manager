@@ -114,7 +114,7 @@ func TestRuntimeDefault(t *testing.T) {
 		"ioctl, QEMU's KVM_RUN":            {x86(unix.SYS_IOCTL, 12, 0xae80), allow},
 		"socket AF_INET":                   {x86(unix.SYS_SOCKET, unix.AF_INET), allow},
 		"socket AF_UNIX":                   {x86(unix.SYS_SOCKET, unix.AF_UNIX), allow},
-		"socket AF_VSOCK, the addition":    {x86(unix.SYS_SOCKET, unix.AF_VSOCK), allow},
+		"socket AF_VSOCK":                  {x86(unix.SYS_SOCKET, unix.AF_VSOCK), eperm},
 		"socket AF_ALG":                    {x86(unix.SYS_SOCKET, unix.AF_ALG), eperm},
 		"socket AF_VSOCK in the high word": {x86(unix.SYS_SOCKET, 1<<32|unix.AF_VSOCK), eperm},
 		"keyctl":                           {x86(unix.SYS_KEYCTL), eperm},
@@ -197,9 +197,6 @@ func TestInstallHelper(t *testing.T) {
 		t.Skip("helper process for TestInstall")
 	}
 	_, prog := runtimeDefault(t)
-	// Whether vsock is refused already, by a filter of the environment (a CI
-	// container under its runtime's default profile refuses it).
-	fmt.Println("vsock refused before:", vsockRefused())
 	fmt.Println("keyctl before:", probe())
 	require.NoError(t, Install(prog))
 	fmt.Println("check:", Check())
@@ -213,13 +210,6 @@ func TestInstallHelper(t *testing.T) {
 		done <- probe()
 	}()
 	fmt.Println("other thread keyctl:", <-done)
-	fmt.Println("vsock check:", CheckVsock())
-	// A filter around vm-manager that refuses vsock, as the container
-	// runtime's default profile does: CheckVsock names it.
-	refuse, err := Compile([]Rule{{Nr: unix.SYS_SOCKET, Conds: []Cond{{Arg: 0, Op: OpEqual, Value: unix.AF_VSOCK}}, Action: ActionErrno(unix.EPERM)}}, ActionAllow)
-	require.NoError(t, err)
-	require.NoError(t, Install(refuse))
-	fmt.Println("vsock check under a refusing filter:", errors.Is(CheckVsock(), ErrVsockRefused))
 	status, _ := os.ReadFile("/proc/self/status")
 	for _, line := range strings.Split(string(status), "\n") {
 		if strings.HasPrefix(line, "Seccomp:") {
@@ -238,18 +228,10 @@ func TestInstall(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
 	assert.Contains(t, string(out), "check: <nil>", "keyctl is refused once the filter is in")
-	before := strings.Contains(string(out), "vsock refused before: true")
-	if before {
-		t.Log("this environment refuses AF_VSOCK already: the filter is only shown to add no refusal")
-	}
-	assert.Contains(t, string(out), fmt.Sprintf("vsock refused after: %v", before), "AF_VSOCK is the addition: the filter refuses it no more than the environment does")
+	assert.Contains(t, string(out), "vsock refused after: true")
 	assert.Contains(t, string(out), "alg: operation not permitted")
 	assert.Contains(t, string(out), "other thread keyctl: operation not permitted")
 	assert.Contains(t, string(out), "Seccomp: 2")
-	assert.Contains(t, string(out), "vsock check under a refusing filter: true", "a filter around vm-manager that refuses vsock is named")
-	if !before {
-		assert.Contains(t, string(out), "vsock check: <nil>", "vm-manager's own filter leaves vsock open")
-	}
 	if strings.Contains(string(out), "keyctl before: <nil>") {
 		t.Log("keyctl answered before the filter and is refused after it")
 	} else {

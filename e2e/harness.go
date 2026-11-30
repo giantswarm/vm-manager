@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	mathrand "math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mdlayher/vsock"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
 
@@ -84,7 +82,7 @@ type Image struct {
 }
 
 // Harness is the per-test VM stack: the state directory, the ssh key, the
-// vsock CID, the notify listener and the factories for swtpm and QEMU. One
+// vsock backend and the factories for swtpm and QEMU. One
 // Harness runs one VM at a time, in as many phases as the test needs; the
 // TPM state, OVMF variables, target disk and machine ID carry over between
 // them, which is what the two-phase install relies on.
@@ -96,8 +94,6 @@ type Harness struct {
 	Dir string
 	// Image is what boots.
 	Image Image
-	// CID is the guest's vsock context id, shared by every phase.
-	CID uint32
 	// MachineID seeds /etc/machine-id in both phases (the var partition
 	// UUID is derived from it).
 	MachineID string
@@ -115,10 +111,9 @@ type Harness struct {
 	OVMFVars string
 	// Target is the raw target disk.
 	Target string
-	// Notify receives READY=1 from the guest; Ready is its subscription
-	// for CID.
-	Notify *qemu.NotifyListener
-	Ready  <-chan qemu.Notification
+	// Ready receives notifications from this phase of the guest.
+	backend qemu.VsockInstance
+	Ready   <-chan qemu.Notification
 	// Journal receives the guest's journal; each phase's goes to
 	// <name>-journal.log next to its console.
 	Journal *GuestJournal
@@ -147,7 +142,6 @@ func New(t *testing.T) *Harness {
 		log:       log,
 		Dir:       dir,
 		Image:     image,
-		CID:       allocateCID(),
 		MachineID: randomHex(16),
 		OVMFCode:  ovmfCode,
 		OVMFVars:  filepath.Join(dir, "OVMF_VARS.fd"),
@@ -166,18 +160,13 @@ func New(t *testing.T) *Harness {
 	require.NoError(t, target.Truncate(targetSize))
 	require.NoError(t, target.Close())
 
-	nl, err := qemu.ListenNotify(0, log)
-	require.NoError(t, err, "vsock notify listener (is /dev/vhost-vsock usable?)")
-	t.Cleanup(func() { _ = nl.Close() })
-	h.Notify = nl
-	h.Ready = nl.Subscribe(h.CID)
-
-	j, err := listenJournal(h.CID, log)
+	require.NoError(t, os.Mkdir(h.runDir(), 0o700))
+	j, err := listenJournal(h.runDir(), log)
 	require.NoError(t, err, "vsock journal listener")
 	t.Cleanup(func() { _ = j.Close() })
 	h.Journal = j
 
-	t.Logf("e2e state dir %s, vsock cid %d, machine id %s, image %s %s", dir, h.CID, h.MachineID, image.Version, image.Dir)
+	t.Logf("e2e state dir %s, machine id %s, image %s %s", dir, h.MachineID, image.Version, image.Dir)
 	return h
 }
 
@@ -186,14 +175,12 @@ func New(t *testing.T) *Harness {
 // template) the host has: what `vm-manager serve` picks by default too.
 func requireHost(t *testing.T) (ovmfCode, ovmfVars string) {
 	t.Helper()
-	for _, dev := range []string{"/dev/kvm", "/dev/vhost-vsock"} {
-		f, err := os.OpenFile(dev, os.O_RDWR, 0) // #nosec G304 -- fixed device paths
-		if err != nil {
-			t.Skipf("e2e: %v", err)
-		}
-		_ = f.Close()
+	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("e2e: %v", err)
 	}
-	for _, bin := range []string{qemu.DefaultBinary, tpm.DefaultBinary, "sfdisk"} {
+	_ = f.Close()
+	for _, bin := range []string{qemu.DefaultBinary, qemu.VsockBinary, tpm.DefaultBinary, "sfdisk"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Skipf("e2e: %s not installed", bin)
 		}
@@ -286,11 +273,7 @@ func stateDir(t *testing.T) string {
 	return dir
 }
 
-// allocateCID picks a vsock CID well above the range vmspawn and other
-// tools derive from machine names; QEMU refuses one that is in use.
-func allocateCID() uint32 {
-	return 0x100000 + mathrand.Uint32N(0x7000_0000) // #nosec G404 -- an id, not a secret
-}
+func (h *Harness) runDir() string { return filepath.Join(h.Dir, "run") }
 
 func randomHex(n int) string {
 	b := make([]byte, n)
@@ -350,7 +333,7 @@ func (h *Harness) Spec(phase qemu.Phase, tp *tpm.Instance, name string) qemu.Spe
 		Target:    h.Target,
 		Netdevs:   []qemu.Netdev{{ID: "net0", Backend: "user", MAC: "52:54:00:e2:e0:01"}},
 		Credentials: map[string]string{
-			qemu.CredentialNotifySocket: h.Notify.Credential(),
+			qemu.CredentialNotifySocket: qemu.NotifyCredential(),
 			qemu.CredentialMachineID:    h.MachineID,
 		},
 		// User networking has no IMDS at 169.254.169.254, and the image's
@@ -360,7 +343,6 @@ func (h *Harness) Spec(phase qemu.Phase, tp *tpm.Instance, name string) qemu.Spe
 		// Until the network e2e serves a real IMDS, the IMDS logic is
 		// switched off (systemd-imds-generator(8) systemd.imds=).
 		KernelCmdlineExtra: kernelCmdlineExtra,
-		VsockCID:           h.CID,
 		TPMSocket:          tp.SocketPath(),
 		OVMFCode:           h.OVMFCode,
 		OVMFVars:           h.OVMFVars,
@@ -369,7 +351,7 @@ func (h *Harness) Spec(phase qemu.Phase, tp *tpm.Instance, name string) qemu.Spe
 		// policy needs (images/README.md, IPE).
 		UEFIDB:    h.Image.Certificate,
 		SerialLog: filepath.Join(h.Dir, name+".log"),
-		QMPSocket: filepath.Join(h.Dir, name+".qmp"),
+		QMPSocket: filepath.Join(h.runDir(), "qmp.sock"),
 	}
 	spec.Credentials[credentialJournalForward] = h.Journal.Credential()
 	for _, unit := range journalDebugUnits {
@@ -384,20 +366,18 @@ func (h *Harness) Spec(phase qemu.Phase, tp *tpm.Instance, name string) qemu.Spe
 	return spec
 }
 
-// Start launches QEMU for spec and registers a kill for cleanup. Ready
-// notifications left over from an earlier phase are discarded first so a
-// READY=1 the installer boot sent cannot be mistaken for the installed
-// system's.
+// Start gives this QEMU run its own backend and notification channel, so
+// an installer's READY cannot be mistaken for the installed system's.
 func (h *Harness) Start(ctx context.Context, spec qemu.Spec) *qemu.Instance {
 	h.t.Helper()
-	for drained := false; !drained; {
-		select {
-		case n := <-h.Ready:
-			h.t.Logf("discarding stale notification %v", n.Fields)
-		default:
-			drained = true
-		}
+	if h.backend != nil {
+		require.NoError(h.t, h.backend.Stop())
 	}
+	backend, err := (qemu.VsockDevice{Exec: proc.OSExec{}, Logger: h.log}).Start(ctx, qemu.VsockConfig{ID: spec.ID, RunDir: h.runDir()})
+	require.NoError(h.t, err)
+	h.t.Cleanup(func() { _ = backend.Stop() })
+	h.backend = backend
+	h.Ready = backend.Messages()
 	h.Journal.SetPath(journalPath(spec.SerialLog))
 	inst, err := h.rt.Start(ctx, spec)
 	require.NoError(h.t, err)
@@ -431,10 +411,10 @@ func (h *Harness) WaitExit(inst *qemu.Instance, within time.Duration) proc.ExitS
 func (h *Harness) noteNotification(n qemu.Notification) {
 	h.t.Helper()
 	if n.Ready() {
-		h.t.Logf("guest cid %d port %d: READY=1 %v", n.CID, n.Port, n.Fields)
+		h.t.Logf("guest READY=1 %v", n.Fields)
 		return
 	}
-	h.log.Debug("guest notification", "cid", n.CID, "port", n.Port, "fields", n.Fields)
+	h.log.Debug("guest notification", "fields", n.Fields)
 }
 
 // WaitReady returns the first READY=1 from the guest, failing the test with
@@ -492,7 +472,7 @@ func tail(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// SSH runs command as root in the guest over AF_VSOCK (the guest's
+// SSH runs command as root through the private vsock backend (the guest's
 // systemd-ssh-generator binds sshd to vsock port 22) and returns stdout;
 // stderr is part of the error. The connection is dialed from Go, so the host
 // needs neither an ssh client nor systemd-ssh-proxy (systemd 256+), which
@@ -525,9 +505,10 @@ func (h *Harness) SSH(ctx context.Context, command string) (string, error) {
 // host key is not checked: the guest generates it on first boot and vsock
 // addresses only this VM.
 func (h *Harness) dialSSH(ctx context.Context) (*ssh.Client, error) {
-	conn, err := vsock.Dial(h.CID, sshPort, nil)
+	path := qemu.VsockPath(h.runDir())
+	conn, err := qemu.DialVsock(ctx, path, sshPort, nil)
 	if err != nil {
-		return nil, fmt.Errorf("vsock cid %d port %d: %w", h.CID, sshPort, err)
+		return nil, fmt.Errorf("vsock %s port %d: %w", path, sshPort, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -538,7 +519,7 @@ func (h *Harness) dialSSH(ctx context.Context) (*ssh.Client, error) {
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // #nosec G106 -- a throw-away test VM reached over vsock, see above
 		Timeout:         sshConnectTimeout,
 	}
-	sshConn, chans, reqs, err := ssh.NewClientConn(conn, fmt.Sprintf("vsock/%d", h.CID), cfg)
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, path, cfg)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("ssh handshake: %w", err)

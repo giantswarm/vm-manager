@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
 	"github.com/giantswarm/vm-manager/internal/tpm"
 )
@@ -36,7 +37,7 @@ func firmwareVM(t *testing.T, ctx context.Context) (*qemu.Instance, *tpm.Instanc
 	} else {
 		_ = f.Close()
 	}
-	for _, bin := range []string{qemu.DefaultBinary, tpm.DefaultBinary} {
+	for _, bin := range []string{qemu.DefaultBinary, qemu.VsockBinary, tpm.DefaultBinary} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Skipf("%s not installed", bin)
 		}
@@ -61,12 +62,11 @@ func firmwareVM(t *testing.T, ctx context.Context) (*qemu.Instance, *tpm.Instanc
 	require.NoError(t, os.Truncate(target, 64<<20))
 
 	creds := map[string]string{qemu.CredentialMachineID: "0123456789abcdef0123456789abcdef"}
-	if nl, err := qemu.ListenNotify(0, log); err == nil {
-		t.Cleanup(func() { _ = nl.Close() })
-		creds[qemu.CredentialNotifySocket] = nl.Credential()
-	} else {
-		t.Logf("vsock notify listener unavailable, credential omitted: %v", err)
-	}
+	runDir := filepath.Join(dir, "run")
+	backend, err := (qemu.VsockDevice{Exec: proc.OSExec{}, Logger: log}).Start(ctx, qemu.VsockConfig{ID: "integration", RunDir: runDir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = backend.Stop() })
+	creds[qemu.CredentialNotifySocket] = qemu.NotifyCredential()
 	spec := qemu.Spec{
 		ID:          "integration",
 		Phase:       qemu.PhaseBoot,
@@ -75,12 +75,11 @@ func firmwareVM(t *testing.T, ctx context.Context) (*qemu.Instance, *tpm.Instanc
 		Target:      target,
 		Netdevs:     []qemu.Netdev{{ID: "net0", Backend: "user", MAC: "52:54:00:12:34:56"}},
 		Credentials: creds,
-		VsockCID:    uint32(0x10000 + os.Getpid()%0x10000), // #nosec G115 -- bounded well inside MinCID..MaxCID
 		TPMSocket:   tp.SocketPath(),
 		OVMFCode:    ovmfCode,
 		OVMFVars:    filepath.Join(dir, "OVMF_VARS.fd"),
 		SerialLog:   filepath.Join(dir, "serial.log"),
-		QMPSocket:   filepath.Join(dir, "qmp.sock"),
+		QMPSocket:   filepath.Join(runDir, "qmp.sock"),
 	}
 	inst, err := qemu.New(qemu.Options{Logger: log, OVMFVarsTemplate: ovmfVars}).Start(ctx, spec)
 	require.NoError(t, err)

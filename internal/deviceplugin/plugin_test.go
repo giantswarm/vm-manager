@@ -73,8 +73,8 @@ func TestPlugin(t *testing.T) {
 	kubelet := startKubelet(t, dir)
 	// A misc device directory of the test's stands in for the kernel's: the
 	// second device decides the health.
-	misc := fakeMisc(t, "kvm", "vhost-vsock")
-	p := New(Options{Dir: dir, Devices: []string{"/dev/kvm", "/dev/vhost-vsock"}, SysClassMisc: misc, Count: 3, CheckInterval: 20 * time.Millisecond, Instance: "pod-a",
+	misc := fakeMisc(t, "kvm")
+	p := New(Options{Dir: dir, Devices: []string{"/dev/kvm"}, SysClassMisc: misc, Count: 3, CheckInterval: 20 * time.Millisecond, Instance: "pod-a",
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -107,11 +107,11 @@ func TestPlugin(t *testing.T) {
 	for _, s := range alloc.GetContainerResponses()[0].GetDevices() {
 		specs = append(specs, s.GetHostPath()+"->"+s.GetContainerPath()+":"+s.GetPermissions())
 	}
-	assert.Equal(t, []string{"/dev/kvm->/dev/kvm:rw", "/dev/vhost-vsock->/dev/vhost-vsock:rw"}, specs, "every device node, read-write, at its host path")
+	assert.Equal(t, []string{"/dev/kvm->/dev/kvm:rw"}, specs, "every device node, read-write, at its host path")
 
 	// A device the kernel no longer has (its module unloaded) makes every
 	// device unhealthy.
-	require.NoError(t, os.RemoveAll(filepath.Join(misc, "vhost-vsock")))
+	require.NoError(t, os.RemoveAll(filepath.Join(misc, "kvm")))
 	next, err := stream.Recv()
 	require.NoError(t, err)
 	for _, d := range next.GetDevices() {
@@ -136,10 +136,10 @@ func fakeMisc(t *testing.T, names ...string) string {
 }
 
 func TestDevicesPresent(t *testing.T) {
-	devices := []string{"/dev/kvm", "/dev/vhost-vsock"}
-	assert.True(t, New(Options{Devices: devices, SysClassMisc: fakeMisc(t, "kvm", "vhost-vsock")}).devicesPresent())
-	assert.False(t, New(Options{Devices: devices, SysClassMisc: fakeMisc(t, "kvm")}).devicesPresent(), "a device the kernel lacks")
-	empty := fakeMisc(t, "kvm", "vhost-vsock")
+	devices := []string{"/dev/kvm"}
+	assert.True(t, New(Options{Devices: devices, SysClassMisc: fakeMisc(t, "kvm")}).devicesPresent())
+	assert.False(t, New(Options{Devices: devices, SysClassMisc: fakeMisc(t)}).devicesPresent(), "a device the kernel lacks")
+	empty := fakeMisc(t, "kvm")
 	require.NoError(t, os.WriteFile(filepath.Join(empty, "kvm", "dev"), nil, 0o600))
 	assert.False(t, New(Options{Devices: devices, SysClassMisc: empty}).devicesPresent(), "a dev attribute without major:minor")
 	if _, err := os.Stat("/sys/class/misc"); err == nil {

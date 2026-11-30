@@ -31,7 +31,7 @@ func TestDetachOnCloseAndReattach(t *testing.T) {
 
 	v := h.create("node")
 	boot := h.install(v.ID)
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 	require.NotNil(t, v.Processes, "a running VM records its processes")
 	assert.Equal(t, proc.UnitName(v.ID, "qemu"), v.Processes.QEMU.Unit)
 	assert.Equal(t, proc.UnitName(v.ID, "swtpm"), v.Processes.TPM.Unit)
@@ -71,7 +71,7 @@ func TestDetachOnCloseAndReattach(t *testing.T) {
 
 	// A notification still reaches the reattached VM, and an exit after
 	// the reattach is handled like any other: swtpm stopped, state settled.
-	require.Eventually(t, func() bool { return h.notify.Notify(v.CID, map[string]string{"STATUS": "after restart"}) }, waitAtMost, waitEvery)
+	require.Eventually(t, func() bool { return h.notify.Notify(v.ID, map[string]string{"STATUS": "after restart"}) }, waitAtMost, waitEvery)
 	require.Eventually(t, func() bool { g, _ := h.svc.Get(v.ID); return g.Status == "after restart" }, waitAtMost, waitEvery)
 	attached.Exit(0)
 	after = h.waitState(v.ID, vm.StateStopped)
@@ -84,7 +84,7 @@ func TestDetachOnCloseAndReattach(t *testing.T) {
 	_, err = h.svc.Start(h.ctx, v.ID)
 	require.NoError(t, err)
 	h.waitInstances(4)
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 	h.rt.SetAttachable(v.Processes.QEMU.PID)
 	h.tpm.AttachErr = proc.ErrGone
 	h.restart()
@@ -105,7 +105,7 @@ func TestLoadWithoutReattachableProcesses(t *testing.T) {
 	h.restart()
 	v := h.create("node")
 	h.install(v.ID)
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 
 	// The launcher's processes did not survive (or were plain children):
 	// the VM is stopped with the reason, the volume closed, Start works.
@@ -131,7 +131,7 @@ func TestLoadReattachResumesStop(t *testing.T) {
 	h.restart()
 	v := h.create("node")
 	h.install(v.ID)
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 
 	// A stop interrupted by the restart: the record says stopping. The
 	// resumed stop may settle the VM before Load is done with it, so what
@@ -164,7 +164,7 @@ func TestLoadReattachResumesStop(t *testing.T) {
 	_, err := h.svc.Start(h.ctx, v.ID)
 	require.NoError(t, err)
 	h.waitInstances(4)
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 	h.rt.SetOnAttach(func(i *vmtest.Instance) { i.Exit(0) })
 	logs = restartStopping(v)
 	after = h.waitState(v.ID, vm.StateStopped)

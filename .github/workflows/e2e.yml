@@ -2,7 +2,7 @@ name: e2e
 
 # T3 of docs/design.md "Testing strategy": the KVM boot tests of e2e/ on a
 # hosted ubuntu-26.04 runner (nested virtualization: /dev/kvm is there, the
-# udev rule below opens it; vhost_vsock is a module).
+# udev rule below opens it).
 #
 #   pull_request, push main   fast subset (~10 min): TestInstallBoot and
 #                             TestInstallBootSystemdBoot, TestNetworkIMDS, TestPersistentEtc,
@@ -170,15 +170,29 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Enable KVM and vhost-vsock for the runner user
+      - name: Read the vsock backend version
+        id: vsock
+        run: sed -n 's/^ARG VHOST_DEVICE_VSOCK_VERSION=/version=/p' Dockerfile >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vsock-cache
+        with:
+          path: ~/.cargo/bin/vhost-device-vsock
+          key: vhost-device-vsock-${{ runner.os }}-${{ runner.arch }}-${{ steps.vsock.outputs.version }}
+      - name: Install the vsock backend
+        if: steps.vsock-cache.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ steps.vsock.outputs.version }}
+        run: cargo install vhost-device-vsock --version "$VERSION" --locked
+
+      - name: Enable KVM for the runner user
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-          sudo modprobe vhost_vsock
-          sudo chmod 0666 /dev/kvm /dev/vhost-vsock
-          ls -l /dev/kvm /dev/vhost-vsock
-          test -w /dev/kvm && test -w /dev/vhost-vsock
+          sudo chmod 0666 /dev/kvm
+          ls -l /dev/kvm
+          test -w /dev/kvm
           echo "cpus: $(nproc), kvm-capable: $(grep -c -E 'vmx|svm' /proc/cpuinfo)"
           free -h
           # The kernel decides which Landlock rights confine the VM
@@ -282,7 +296,7 @@ jobs:
         run: |
           args=(-tags e2e -count=1 -timeout 60m -v)
           if [ "$SUITE" = fast ]; then
-            args+=(-run 'TestInstallBoot|TestNetworkIMDS|TestPersistentEtc|TestKubernetesSysext|TestIPE|TestHostIsolation|TestSeccompVsockRefused')
+            args+=(-run 'TestInstallBoot|TestNetworkIMDS|TestPersistentEtc|TestKubernetesSysext|TestIPE|TestHostIsolation|TestSeccompRuntimeDefault')
           fi
           go test "${args[@]}" ./e2e/... 2>&1 | tee "$E2E_ROOT/e2e.log"
 

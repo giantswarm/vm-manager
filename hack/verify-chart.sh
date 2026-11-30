@@ -29,7 +29,8 @@ done
 server_sc() { deployment "$@" | sed -n '/^ *- name: vm-manager$/,$p' | sed -n '/^ *securityContext:$/,/^ *image:/p'; }
 server_sc | grep -q '^ *privileged: false$' || fail "the server container must not be privileged"
 server_sc | grep -q '^ *allowPrivilegeEscalation: false$' || fail "the server container must not escalate privileges"
-server_sc | grep -q '^ *type: Unconfined$' || fail "the server container runs Unconfined under its own filter"
+server_sc | grep -q '^ *type: RuntimeDefault$' || fail "the server container needs RuntimeDefault"
+if render | grep 'Unconfined' >/dev/null; then fail "render contains Unconfined"; fi
 [ "$(server_sc | sed -n '/^ *add:$/,/^ *drop:$/p' | grep -c '^ *- [A-Z_]*$')" = 7 ] || fail "the server container adds exactly its seven capabilities"
 server_sc | sed -n '/^ *drop:$/,+1p' | grep -q '^ *- ALL$' || fail "the server container drops every other capability"
 server_sc | grep -q '^ *readOnlyRootFilesystem: true$' || fail "the server container writes its root filesystem"
@@ -52,7 +53,7 @@ plugin() { render --show-only templates/daemonset-device-plugin.yaml "$@"; }
 [ "$(plugin | grep -c '^ *path: ')" = 1 ] || fail "the device plugin mounts more than the kubelet's directory"
 plugin | grep -qx ' *path: /var/lib/kubelet/device-plugins' || fail "the device plugin does not mount the kubelet's directory"
 plugin | grep -qx ' *- device-plugin' || fail "the DaemonSet does not run vm-manager device-plugin"
-plugin | grep -q -- '--host-root\|--device' && fail "the device plugin takes a host root or device list: it hands /dev/kvm and /dev/vhost-vsock alone"
+plugin | grep -q -- '--host-root\|--device' && fail "the device plugin takes a host root or device list: it hands /dev/kvm alone"
 plugin | grep -q 'privileged: true' && fail "the device plugin must not be privileged"
 plugin | sed -n '/^ *drop:$/,+1p' | grep -q '^ *- ALL$' || fail "the device plugin keeps capabilities"
 plugin | grep -qx ' *app.kubernetes.io/name: vm-manager-device-plugin' || fail "the device plugin's pods must not carry the server's selector labels"
@@ -72,7 +73,7 @@ fi
 if render --set seccompFilter=false >/dev/null 2>&1; then
   fail "the chart still takes seccompFilter: there is no way to run without the filter"
 fi
-# The init container needs no vsock: the runtime's own seccomp profile.
+# The init container uses the runtime's own seccomp profile.
 init_sc() { deployment "$@" | sed -n '/^ *- name: guest-image$/,/^ *containers:$/p' | sed -n '/^ *securityContext:$/,/^ *resources:/p'; }
 init_sc | grep -q '^ *type: RuntimeDefault$' || fail "the guest-image init container runs without the runtime's seccomp profile"
 deployment | grep -q '^ *type: Recreate$' || fail "the Deployment must roll with Recreate"

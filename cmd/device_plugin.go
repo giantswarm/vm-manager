@@ -16,7 +16,7 @@ func newDevicePluginCmd() *cobra.Command {
 	opts := deviceplugin.Options{}
 	cmd := &cobra.Command{
 		Use:   "device-plugin",
-		Short: "Hand /dev/kvm and /dev/vhost-vsock to unprivileged pods as a kubelet device plugin",
+		Short: "Hand /dev/kvm to unprivileged pods as a kubelet device plugin",
 		Long: `Serve the kubelet device plugin API and advertise the extended resource ` + deviceplugin.ResourceName + `
 while the device nodes exist on the host. A pod that requests it gets every device node
 read-write at its host path, admitted by the device cgroup: what lets the vm-manager pod run

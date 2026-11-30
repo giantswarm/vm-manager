@@ -245,7 +245,7 @@ func TestUserDataConsumed(t *testing.T) {
 		c := h.imdsClient(testNetwork, v.IP)
 		code, _ := c.get("/user-data")
 		require.Equal(t, http.StatusOK, code, "released as the installed boot starts")
-		v = h.ready(v.ID, v.CID)
+		v = h.ready(v.ID)
 		require.NotNil(t, v.UserDataConsumedAt)
 		assertConsumed(t, h, v, c)
 	})
@@ -254,7 +254,7 @@ func TestUserDataConsumed(t *testing.T) {
 		h := newHarness(t)
 		v := h.create("older")
 		h.install(v.ID)
-		v = h.ready(v.ID, v.CID)
+		v = h.ready(v.ID)
 		require.NoError(t, h.svc.Close(h.ctx))
 		// What an earlier vm-manager left: a booted VM with its user-data.
 		v.UserDataConsumedAt = nil

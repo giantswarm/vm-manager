@@ -20,7 +20,7 @@ type Profile struct {
 
 // RuntimeDefault is the container runtime's default set for a process with
 // caps (CAP_* names: rules the profile reserves for other capabilities are
-// left out) on the running kernel, plus socket(AF_VSOCK). Names the x86-64
+// left out) on the running kernel. Names the x86-64
 // table lacks belong to other ABIs and are skipped.
 func RuntimeDefault(caps []string) (Profile, error) {
 	spec := &specs.Spec{Process: &specs.Process{Capabilities: &specs.LinuxCapabilities{Bounding: caps, Effective: caps, Permitted: caps}}}
@@ -56,7 +56,6 @@ func RuntimeDefault(caps []string) (Profile, error) {
 			named[uint32(nr)] = true                                                   // #nosec G115 -- syscall numbers
 		}
 	}
-	p.Rules = append(p.Rules, Rule{Nr: unix.SYS_SOCKET, Conds: []Cond{{Arg: 0, Op: OpEqual, Value: unix.AF_VSOCK}}, Action: ActionAllow})
 	p.Syscalls = len(named)
 	return p, nil
 }

@@ -98,7 +98,7 @@ func TestPolicyForKernelCmdlineExtra(t *testing.T) {
 	b := h.install(v.ID)
 	assert.Equal(t, "ignition.firstboot", b.Spec().KernelCmdlineExtra)
 	assert.Equal(t, "ignition.firstboot", extra(), "what the first installed boot passed")
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 	assert.True(t, v.Booted)
 	assert.Equal(t, "ignition.firstboot", extra(), "a quote after READY=1 is still one of the first boot")
 	assert.Equal(t, "ignition.firstboot", v.KernelCmdlineExtra, "get_vm shows it")

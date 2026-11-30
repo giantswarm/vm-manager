@@ -11,9 +11,21 @@ import (
 	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 )
 
-// Devices are the device nodes every QEMU opens: -accel kvm and the
-// vhost-vsock-pci device.
-var Devices = []string{"/dev/kvm", "/dev/vhost-vsock"}
+// Devices are the host devices opened by QEMU.
+var Devices = []string{"/dev/kvm"}
+
+// The VM's processes create their sockets in a directory only their uid can enter.
+func prepareRunDir(dir string, u *proc.Identity) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if u != nil {
+		if err := os.Lchown(dir, int(u.UID), int(u.GID)); err != nil {
+			return err
+		}
+	}
+	return os.Chmod(dir, 0o700) // #nosec G302 -- the VM's user must enter its run directory
+}
 
 // handOver gives the files QEMU writes to the VM's user: the per-VM files
 // are created and owned by vm-manager, and QEMU, started as spec.User,
@@ -24,14 +36,7 @@ var Devices = []string{"/dev/kvm", "/dev/vhost-vsock"}
 func handOver(spec Spec) error {
 	u := spec.User
 	uid, gid := int(u.UID), int(u.GID)
-	qmpDir := filepath.Dir(spec.QMPSocket)
-	if err := os.MkdirAll(qmpDir, 0o700); err != nil {
-		return fmt.Errorf("QMP socket directory: %w", err)
-	}
-	if err := os.Lchown(qmpDir, uid, gid); err != nil {
-		return fmt.Errorf("QMP socket directory: %w", err)
-	}
-	if err := os.Chmod(qmpDir, 0o700); err != nil { // #nosec G302 -- a directory: its user must enter it
+	if err := prepareRunDir(filepath.Dir(spec.QMPSocket), u); err != nil {
 		return fmt.Errorf("QMP socket directory: %w", err)
 	}
 	// QEMU truncates the serial log on open (-serial file:); it must exist
@@ -56,9 +61,8 @@ func handOver(spec Spec) error {
 }
 
 // withDeviceGroups is u plus the group of every device that is not open to
-// every user, so QEMU reaches /dev/kvm and /dev/vhost-vsock where a
-// distribution makes them 0660 root:kvm. Group 0 is never added: membership
-// in root's group reaches far more than a device. A device that is missing,
+// every user, so QEMU reaches /dev/kvm on hosts that use 0660 root:kvm.
+// Membership in group 0 reaches far more than a device. A device that is missing,
 // or that only root may open, is left to QEMU's own error.
 func withDeviceGroups(u *proc.Identity, devices []string) *proc.Identity {
 	out := *u

@@ -1,7 +1,7 @@
 // Package qemu is the process-level VM runtime: it turns a Spec into the
 // qemu-system-x86_64 argument list, starts and supervises the process, and
 // gives the caller the three channels back into a running VM: QMP, the
-// serial console log and the AF_VSOCK READY notification.
+// serial console log and the guest's READY notification on its private Unix socket.
 //
 // A VM goes through two boot phases (docs/design.md "Boot flow"):
 //
@@ -18,8 +18,7 @@
 //     boot adds ignition.firstboot through io.systemd.stub.kernel-cmdline-extra.
 //
 // Both phases share the machine: q35 with KVM and the host CPU model, a per-VM
-// copy of the OVMF variable store, swtpm behind tpm-crb, vhost-vsock with the
-// VM's CID, virtio-blk disks identified by serial (so the guest sees
+// copy of the OVMF variable store, swtpm behind tpm-crb, vhost-user-vsock with a private Unix socket, virtio-blk disks identified by serial (so the guest sees
 // /dev/disk/by-id/virtio-<serial>), and a virtio-net device on a netdev the
 // network package prepares. Command is a pure function of the Spec, Runtime
 // adds the process lifecycle, QMP the control channel, NotifyListener the

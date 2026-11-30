@@ -100,13 +100,10 @@ jobs:
           # firmware build into images/build/policy.json, a boot without
           # learn mode must verify against them (the script says how the
           # image's measured inputs are booted).
-          # The host as the e2e runner prepares it: vhost_vsock is a module
-          # (/dev/vhost-vsock carries the guests' READY=1), and Ubuntu's
-          # AppArmor profile for /usr/bin/swtpm also confines the swtpm of the
+          # Ubuntu's AppArmor profile for /usr/bin/swtpm also confines the swtpm of the
           # privileged container, refusing its sockets under the state
           # directory ("Could not open UnixIO socket: Permission denied").
           command: |
-            sudo modprobe vhost_vsock
             if [ -e /etc/apparmor.d/usr.bin.swtpm ]; then
               sudo apparmor_parser -R /etc/apparmor.d/usr.bin.swtpm
             fi

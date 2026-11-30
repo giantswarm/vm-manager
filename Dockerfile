@@ -7,7 +7,17 @@
 # build context as vm-manager-<os>-<arch>; this image only assembles the
 # runtime. Local build: `make docker-build` (TAG=vm-manager:dev) produces the
 # binary first.
+# vhost-device-vsock, each VM's vsock backend, is not packaged for Ubuntu
+# 26.04: it is built from its crate with the crate's own lock file.
+FROM ubuntu:26.04 AS vsock-build
+# renovate: datasource=crate depName=vhost-device-vsock
+ARG VHOST_DEVICE_VSOCK_VERSION=0.3.0
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cargo rustc gcc libc6-dev ca-certificates \
+ && cargo install vhost-device-vsock --version "${VHOST_DEVICE_VSOCK_VERSION}" --locked --root /opt/vsock
+
 FROM ubuntu:26.04
+COPY --from=vsock-build /opt/vsock/bin/vhost-device-vsock /usr/local/bin/
 # The firmware VMs boot with is pinned: PCR 0 measures it, so another build
 # invalidates every recorded golden value (README.md, Attestation). ovmf-generic
 # owns /usr/share/OVMF/OVMF_CODE_4M.fd and OVMF_VARS_4M.fd; the ovmf
@@ -31,10 +41,10 @@ RUN apt-get update \
 ARG TARGETOS
 ARG TARGETARCH
 COPY vm-manager-${TARGETOS}-${TARGETARCH} /usr/local/bin/vm-manager
-# Root, on purpose: vm-manager starts the QEMU and swtpm of each VM as a user
+# Root, on purpose: vm-manager starts the QEMU, swtpm and vsock backend of each VM as a user
 # of their own, without capabilities (--vm-uid-base); the pod is otherwise
 # unprivileged (the chart says how) and the state directory is its own
 # volume. The same image runs `vm-manager device-plugin`, the chart's
-# DaemonSet that hands the pod /dev/kvm and /dev/vhost-vsock.
+# DaemonSet that hands the pod /dev/kvm.
 ENTRYPOINT ["/usr/local/bin/vm-manager"]
 CMD ["serve"]

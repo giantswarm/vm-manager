@@ -6,7 +6,7 @@ compatibility fallback; see the [OAuth registration guide](../../docs/oauth-clie
 VM provisioning service for the Agent Platform — KVM virtual machines with an instance metadata service, a vTPM with measured boot, an immutable image and attestation, exposed as REST and MCP
 
 vm-manager as a platform pod: the Deployment runs unprivileged on a KVM node,
-`/dev/kvm` and `/dev/vhost-vsock` handed to it by vm-manager's own kubelet
+`/dev/kvm` handed to it by vm-manager's own kubelet
 device plugin (a DaemonSet of the chart, `devicePlugin`), seven capabilities
 and its own seccomp filter, always installed, QEMU and swtpm as its children
 (`--launcher process`) each VM's under a user of its own, the state directory on

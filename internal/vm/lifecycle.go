@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,7 +40,7 @@ const (
 // errShuttingDown refuses a process start once Close has begun.
 var errShuttingDown = fmt.Errorf("%w: vm-manager is shutting down", apierr.ErrConflict)
 
-// Create validates the spec, allocates the VM (id, vsock CID, ssh key, OVMF
+// Create validates the spec, allocates the VM (id, ssh key, OVMF
 // variable store, target volume, network lease), starts the installer boot
 // and returns. With WaitFor set it blocks until the milestone, a failure,
 // the wait timeout (ErrTimeout) or ctx ends; the record is returned in every
@@ -148,7 +147,7 @@ func (s *Service) resolveImage(spec *Spec) (images.Image, error) {
 	return img, nil
 }
 
-// allocate reserves the id, CID and directory and writes the first record.
+// allocate reserves the id and directory and writes the first record.
 // Under s.mu, which Close also holds to set closing and collect the VMs it
 // stops: an entry allocated before that is stopped by Close, one after it
 // is never created.
@@ -178,7 +177,6 @@ func (s *Service) allocate(spec Spec) (*entry, error) {
 		ID:          id,
 		Spec:        spec,
 		State:       StateCreating,
-		CID:         s.freeCID(),
 		MachineID:   machineID,
 		Attestation: Attestation{Required: spec.RequireAttestation},
 		CreatedAt:   s.clock.Now(),
@@ -205,67 +203,6 @@ func (s *Service) newID() (string, error) {
 			return id, nil
 		}
 	}
-}
-
-// cidSpread is the range the per-service CID base is drawn from. vsock CIDs
-// are host-global, and several vm-managers (developer runs, parallel e2e
-// suites) share one host; each starts from a base derived from its state dir
-// so their allocations rarely meet, and startProcess retries when they do.
-const cidSpread = 1 << 20
-
-// maxCIDRetries bounds how often a start is retried with a fresh CID when
-// the kernel reports the guest CID in use by a VM this service does not know.
-const maxCIDRetries = 16
-
-// cidBase is where this service starts scanning for free CIDs.
-func (s *Service) cidBase() uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(s.opts.StateDir))
-	return qemu.MinCID + h.Sum32()%cidSpread
-}
-
-// freeCID returns the first vsock CID at or after the service's base that
-// no VM of this service holds; the caller holds s.mu.
-func (s *Service) freeCID() uint32 { return s.freeCIDFrom(s.cidBase()) }
-
-// freeCIDFrom returns the first free CID at or after start, wrapping around
-// the valid range; the caller holds s.mu.
-func (s *Service) freeCIDFrom(start uint32) uint32 {
-	used := make(map[uint32]bool, len(s.vms))
-	for _, e := range s.vms {
-		used[e.rec.CID] = true
-	}
-	const span = uint64(qemu.MaxCID - qemu.MinCID)
-	if start < qemu.MinCID || start >= qemu.MaxCID {
-		start = qemu.MinCID
-	}
-	for i := uint64(0); i < span; i++ {
-		cid := qemu.MinCID + uint32((uint64(start-qemu.MinCID)+i)%span)
-		if !used[cid] {
-			return cid
-		}
-	}
-	return qemu.MaxCID
-}
-
-// reassignCID moves e to the next free CID after prev and persists it.
-func (s *Service) reassignCID(e *entry, prev uint32) (uint32, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next := s.freeCIDFrom(prev + 1)
-	e.rec.CID = next
-	if err := s.persist(e); err != nil {
-		return 0, err
-	}
-	return next, nil
-}
-
-// isCIDInUse recognises QEMU's vhost-vsock failure for a guest CID another
-// VM on the host already holds.
-func isCIDInUse(err error) bool {
-	msg := err.Error()
-	return strings.Contains(msg, "unable to set guest cid") ||
-		(strings.Contains(msg, "guest-cid") && strings.Contains(msg, "in use"))
 }
 
 // provision creates the per-VM files and takes the volume and the lease.
@@ -392,8 +329,8 @@ func (s *Service) teardown(ctx context.Context, e *entry) {
 	}
 }
 
-// startProcess starts swtpm and then QEMU for one phase. swtpm is stopped
-// again when QEMU does not start; the caller owns the returned process.
+// startProcess starts the TPM and vsock backend before QEMU for each phase.
+// A failed start stops the processes it already launched.
 func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, img images.Image) (*process, error) {
 	rec := s.snapshot(e)
 	nw, err := s.opts.Networks.Get(rec.Network)
@@ -413,40 +350,19 @@ func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, 
 		return nil, fmt.Errorf("start swtpm: %w", err)
 	}
 	p := &process{phase: phase, tpm: t, done: make(chan struct{})}
-	var spec qemu.Spec
-	if phase == qemu.PhaseBoot {
-		p.notify = s.opts.Notify.Subscribe(rec.CID)
+	p.vsock, err = s.opts.Backend.Start(ctx, s.vsockConfig(rec))
+	if err != nil {
+		s.stopTPM(rec.ID, t)
+		return nil, fmt.Errorf("start vsock backend: %w", err)
 	}
-	var inst Instance
-	for attempt := 0; ; attempt++ {
-		spec = s.qemuSpec(rec, phase, img, att.SocketPath, att.MAC, t.SocketPath())
-		inst, err = s.opts.Runtime.Start(ctx, spec)
-		if err == nil {
-			break
-		}
-		if !isCIDInUse(err) || attempt >= maxCIDRetries {
-			s.stopTPM(rec.ID, t)
-			if phase == qemu.PhaseBoot {
-				s.opts.Notify.Unsubscribe(rec.CID)
-			}
-			return nil, fmt.Errorf("start qemu: %w", err)
-		}
-		// Another vm-manager on this host holds the CID: move on.
-		prev := rec.CID
-		next, rerr := s.reassignCID(e, prev)
-		if rerr != nil {
-			s.stopTPM(rec.ID, t)
-			if phase == qemu.PhaseBoot {
-				s.opts.Notify.Unsubscribe(prev)
-			}
-			return nil, fmt.Errorf("start qemu: %w; reassign cid: %w", err, rerr)
-		}
-		s.log.Warn("vsock cid in use on this host, retrying with the next one", "id", rec.ID, "cid", prev, "next", next)
-		rec.CID = next
-		if phase == qemu.PhaseBoot {
-			s.opts.Notify.Unsubscribe(prev)
-			p.notify = s.opts.Notify.Subscribe(next)
-		}
+	spec := s.qemuSpec(rec, phase, img, att.SocketPath, att.MAC, t.SocketPath())
+	inst, err := s.opts.Runtime.Start(ctx, spec)
+	if err != nil {
+		s.stopTPM(rec.ID, t)
+		return nil, errors.Join(fmt.Errorf("start qemu: %w", err), p.vsock.Stop())
+	}
+	if phase == qemu.PhaseBoot {
+		p.notify = p.vsock.Messages()
 	}
 	p.inst = inst
 	p.wait = inst.Wait()
@@ -475,18 +391,22 @@ func (s *Service) prepareRun(e *entry, phase qemu.Phase, img images.Image, netSo
 // it in the VM's directory, which the VM's user cannot write, the unit
 // named after the VM, and the VM's user.
 func (s *Service) tpmConfig(rec *VM) tpm.Config {
-	return tpm.Config{ID: rec.ID, StateDir: rec.Paths.TPMState, Log: filepath.Join(rec.Paths.Dir, tpm.LogName), User: s.tpmUser(rec)}
+	return tpm.Config{ID: rec.ID, StateDir: rec.Paths.TPMState, Log: filepath.Join(rec.Paths.Dir, tpm.LogName), User: s.vmUser(rec)}
+}
+
+func (s *Service) vsockConfig(rec *VM) qemu.VsockConfig {
+	return qemu.VsockConfig{ID: rec.ID, RunDir: rec.Paths.RunDir(), User: s.vmUser(rec)}
 }
 
 // handles are the process handles the record persists for reattaching.
 func (p *process) handles() *Processes {
-	return &Processes{QEMU: p.inst.Handle(), TPM: p.tpm.Handle()}
+	return &Processes{QEMU: p.inst.Handle(), TPM: p.tpm.Handle(), Vsock: p.vsock.Handle()}
 }
 
 // qemuSpec builds the QEMU spec of one phase; see docs/design.md "Boot flow".
 func (s *Service) qemuSpec(rec *VM, phase qemu.Phase, img images.Image, netSocket, mac, tpmSocket string) qemu.Spec {
 	creds := map[string]string{
-		qemu.CredentialNotifySocket:          s.opts.Notify.Credential(),
+		qemu.CredentialNotifySocket:          qemu.NotifyCredential(),
 		qemu.CredentialMachineID:             rec.MachineID,
 		qemu.CredentialHostname:              rec.Hostname,
 		qemu.CredentialSSHAuthorizedKeysRoot: authorizedKeys(rec),
@@ -504,7 +424,6 @@ func (s *Service) qemuSpec(rec *VM, phase qemu.Phase, img images.Image, netSocke
 		}},
 		SMBIOS:      qemu.SMBIOS{Manufacturer: qemu.DefaultManufacturer, Product: qemu.DefaultProduct, Serial: rec.ID},
 		Credentials: creds,
-		VsockCID:    rec.CID,
 		TPMSocket:   tpmSocket,
 		OVMFCode:    s.opts.OVMFCode,
 		OVMFVars:    rec.Paths.OVMFVars,
@@ -641,8 +560,8 @@ func (s *Service) onExit(e *entry, p *process, exit proc.ExitStatus, timeout tim
 	guestReboot := p.phase == qemu.PhaseBoot && exit.Code == 0 && !p.timedOut &&
 		p.inst != nil && p.inst.ShutdownReason() == qemu.ShutdownGuestReset
 	s.stopTPM(id, p.tpm)
-	if p.phase == qemu.PhaseBoot {
-		s.opts.Notify.Unsubscribe(e.rec.CID)
+	if err := p.vsock.Stop(); err != nil {
+		s.log.Warn("stop vsock backend", "id", id, "err", err)
 	}
 
 	s.mu.Lock()

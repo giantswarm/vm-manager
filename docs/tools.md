@@ -62,7 +62,7 @@ Rootless (gvisor-tap-vsock). Needed before create_vm unless the default network 
 ```text
 Create a VM from a catalog image: install it on a fresh disk and boot it; user_data is served once attestation passed.
 
-It allocates a disk on the storage provider, a vTPM, a network lease and a vsock id. Call get_host, list_images and create_network (or list_networks) first. With user_data, use a network of your own: the shared default network refuses it. wait_for ready (the default) blocks until the guest is up, up to the install and boot timeouts; none returns at once and get_vm follows the progress. A failure returns the VM id in the error: get_vm_console shows why, delete_vm cleans up.
+It allocates a disk, vTPM, network lease and private vsock backend. Call get_host, list_images and create_network (or list_networks) first. With user_data, use a network of your own: the shared default network refuses it. wait_for ready (the default) blocks until the guest is up, up to the install and boot timeouts; none returns at once and get_vm follows the progress. A failure returns the VM id in the error: get_vm_console shows why, delete_vm cleans up.
 ```
 
 ```json
@@ -262,7 +262,7 @@ Returns that address. Each call opens a new forward, which lives until the VM is
 ```text
 Report whether this KVM host can run VMs (ready, missing prerequisites) and its capabilities. Call it before create_vm.
 
-Also the hostname, kernel, CPUs and memory; access to /dev/kvm and /dev/vhost-vsock; the qemu, swtpm and systemd versions; the storage providers; and the OVMF firmware VMs boot with, whose build golden PCR values must have been recorded with.
+Also the hostname, kernel, CPUs and memory; access to /dev/kvm; the QEMU, vhost-device-vsock, swtpm and systemd versions; the storage providers; and the OVMF firmware VMs boot with, whose build golden PCR values must have been recorded with.
 ```
 
 ```json

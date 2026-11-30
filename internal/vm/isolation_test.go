@@ -66,7 +66,7 @@ func (x *isolation) start(uidBase uint32) {
 		TPM:              x.deps.TPM,
 		Runtime:          x.deps.Runtime,
 		Networks:         x.deps.Networks,
-		Notify:           x.deps.Notifier,
+		Backend:          x.deps.Backend,
 		OVMFCode:         filepath.Join(x.imageDir, "OVMF_CODE.fd"),
 		OVMFVarsTemplate: filepath.Join(x.imageDir, "OVMF_VARS.fd"),
 		Region:           "host1",
@@ -205,7 +205,7 @@ func TestUIDBaseRange(t *testing.T) {
 	d := vmtest.NewDeps(t.TempDir(), time.Now())
 	for _, base := range []uint32{1000, vm.MaxUIDBase + 1} {
 		_, err := vm.New(vm.Options{StateDir: t.TempDir(), Images: vmtest.NewImages(t.TempDir()), Storage: d.Storage, TPM: d.TPM,
-			Runtime: d.Runtime, Networks: d.Networks, Notify: d.Notifier, UIDBase: base})
+			Runtime: d.Runtime, Networks: d.Networks, Backend: d.Backend, UIDBase: base})
 		assert.ErrorContains(t, err, "UIDBase", "base %d", base)
 	}
 }

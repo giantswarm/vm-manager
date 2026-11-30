@@ -37,10 +37,9 @@
 # whose TPM measurements failed cannot be learned: PCR 11 is compared against
 # the image's own policy before any golden value is taken.
 #
-# The host needs docker, /dev/kvm, /dev/vhost-vsock (the vhost_vsock module)
+# The host needs docker, /dev/kvm
 # and no AppArmor profile confining swtpm (Ubuntu's usr.bin.swtpm also confines
-# the image's /usr/bin/swtpm and refuses its sockets); vsock CIDs are
-# host-global: never run this next to another vm-manager on the same host.
+# the image's /usr/bin/swtpm and refuses its sockets).
 set -euo pipefail
 
 image=${1:?usage: $0 <vm-manager-image> [<image-dir>]}

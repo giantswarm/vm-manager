@@ -7,7 +7,7 @@
 // # States
 //
 //	State       Meaning                                                    Process
-//	creating    id, CID, key, volume and lease being allocated             none
+//	creating    id, key, volume and lease being allocated             none
 //	installing  installer boot (phase A): sysinstall copies the OS         QEMU -kernel UKI, -no-reboot
 //	booting     installed boot (phase B) started, guest not yet ready      QEMU from the target disk, -no-reboot
 //	attesting   attestation required and the guest asked for a nonce       same
@@ -93,9 +93,11 @@
 //	<state>/vms/<id>/swtpm.log     swtpm's log (swtpm.prev.log the previous run's)
 //	<state>/vms/<id>/console.log   serial console
 //	<state>/vms/<id>/run/qmp.sock  QMP socket of the running QEMU
+//	<state>/vms/<id>/run/vsock.sock{,_4711}  host-to-guest and notify sockets
+//	<state>/vms/<id>/run/vhost-vsock.sock   vhost-user socket for QEMU
 //	<state>/vms/<id>/report.json   last guest report
 //
-// When vm-manager runs as root, the VM's QEMU and swtpm run as a user of
+// When vm-manager runs as root, the VM's QEMU, swtpm and vhost-device-vsock run as a user of
 // their own (VM.UID), which owns only the files they write; isolation.go
 // has the ownership of every path.
 //
@@ -106,7 +108,7 @@
 //
 //  1. storage.Detect(ctx, log, fallbackDir) -> Options.Storage
 //  2. network.NewManager(stateDir, log) -> Options.Networks = Networks(m)
-//  3. qemu.ListenNotify(port, log) -> Options.Notify
+//  3. qemu.VsockDevice with the selected launcher -> Options.Backend
 //  4. tpm.New(...) -> Options.TPM = TPM(m); qemu.New(...) -> Options.Runtime = QEMURuntime(r)
 //  5. images.Load(dir, log) -> Options.Images
 //  6. svc, _ := New(opts); svc.Load(ctx): restores the networks with their
@@ -119,18 +121,17 @@
 //
 // # Restarts
 //
-// With the systemd launcher (proc.SystemdExec) QEMU and swtpm are transient
+// With the systemd launcher (proc.SystemdExec) QEMU, swtpm and vhost-device-vsock are transient
 // units that outlive vm-manager, and the record carries their handles
 // (VM.Processes). Close with DetachOnClose closes the QMP connection and
 // leaves them be; Load reattaches in reattach.go: volume, network lease,
-// swtpm, QEMU with QMP, notify subscription, supervisor. A process that
+// swtpm, vsock backend with notify listener, QEMU with QMP, supervisor. A process that
 // exited while nobody watched is settled through the same supervisor path
 // as any exit; a record whose processes are gone, or that came from the
 // plain process launcher, becomes stopped with a note. Networks are
 // recreated from networks.json, so leases and MACs survive restarts, and
-// QEMU reconnects its netdev by itself. The vsock notify port is recorded
-// in the state dir (qemu.ListenNotifyPersistent) because the guests carry
-// it in a credential from boot; the state dir itself is flock(2)ed
+// QEMU reconnects its netdev by itself. Each backend keeps serving while
+// vm-manager rebinds its notify socket. The state dir itself is flock(2)ed
 // (lock.go) so no second vm-manager serves it.
 //
 // Known limitation: swtpm is reattached on the unit's word alone. A swtpm

@@ -26,7 +26,6 @@ import (
 // Paths probed on the host, relative to Options.Root.
 const (
 	KVMDevice          = "/dev/kvm"
-	VsockDevice        = "/dev/vhost-vsock"
 	StorageProviderDir = "/run/systemd/io.systemd.StorageProvider"
 	kernelReleaseFile  = "/proc/sys/kernel/osrelease"
 	meminfoFile        = "/proc/meminfo"
@@ -35,6 +34,7 @@ const (
 // Tools probed on PATH.
 const (
 	QEMUBinary  = "qemu-system-x86_64"
+	VsockBinary = "vhost-device-vsock"
 	SwtpmBinary = "swtpm"
 	// DpkgQuery names the package that installed the firmware image.
 	DpkgQuery = "dpkg-query"
@@ -130,8 +130,8 @@ type Info struct {
 	MemoryBytes uint64 `json:"memoryBytes"`
 	// KVM is /dev/kvm, the hardware virtualization device.
 	KVM Device `json:"kvm"`
-	// VhostVsock is /dev/vhost-vsock, the guest notification channel.
-	VhostVsock Device `json:"vhostVsock"`
+	// Vsock is the per-VM vsock backend.
+	Vsock Tool `json:"vsock"`
 	// QEMU is the qemu-system-x86_64 binary.
 	QEMU Tool `json:"qemu"`
 	// Swtpm is the swtpm binary that backs each VM's vTPM.
@@ -197,7 +197,7 @@ func (s *Service) Get(ctx context.Context) (*Info, error) {
 		CPUs:             runtime.NumCPU(),
 		MemoryBytes:      s.memTotal(),
 		KVM:              s.device(KVMDevice),
-		VhostVsock:       s.device(VsockDevice),
+		Vsock:            s.tool(ctx, VsockBinary, "--version", VsockBinary),
 		QEMU:             s.tool(ctx, QEMUBinary, "--version", "version"),
 		Swtpm:            s.tool(ctx, SwtpmBinary, "--version", "version"),
 		Systemd:          s.tool(ctx, "systemctl", "--version", "systemd"),
@@ -213,8 +213,8 @@ func (s *Service) Get(ctx context.Context) (*Info, error) {
 	return info, nil
 }
 
-// missing lists the create_vm prerequisites info does not satisfy: the two
-// devices, the two binaries and the firmware image. systemd and the fs storage
+// missing lists the create_vm prerequisites info does not satisfy: the KVM
+// device, the three binaries and the firmware image. systemd and the fs storage
 // provider are reported (Systemd, StorageProviders) but not required: without
 // a service manager VMs run as plain child processes (--launcher process), and
 // without the provider volumes are plain files below the state directory — the
@@ -224,8 +224,8 @@ func (s *Service) missing(info *Info) []string {
 	if !info.KVM.Accessible {
 		out = append(out, KVMDevice)
 	}
-	if !info.VhostVsock.Accessible {
-		out = append(out, VsockDevice)
+	if !info.Vsock.Found {
+		out = append(out, VsockBinary)
 	}
 	if !info.QEMU.Found {
 		out = append(out, QEMUBinary)
@@ -273,8 +273,7 @@ func (s *Service) memTotal() uint64 {
 	return 0
 }
 
-// device reports whether p can be opened read-write, which is what QEMU and
-// the vsock listener need.
+// device reports whether p can be opened read-write, which is what QEMU needs.
 func (s *Service) device(p string) Device {
 	d := Device{Path: p}
 	f, err := os.OpenFile(s.path(p), os.O_RDWR, 0)

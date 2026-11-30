@@ -60,7 +60,7 @@ agent: ## Build the static guest binary bin/vm-agent (attest, pcrs, version).
 # T3 boot tests of docs/design.md "Testing strategy": real QEMU on KVM with
 # swtpm, OVMF and the image from images/build (override the directory with
 # VM_MANAGER_E2E_IMAGE_DIR). The tests skip, naming the reason, on a host
-# without /dev/kvm, /dev/vhost-vsock, qemu, swtpm, OVMF or the artifacts;
+# without /dev/kvm, vhost-device-vsock, qemu, swtpm, OVMF or the artifacts;
 # `make image` builds the latter. They print install_seconds= and
 # boot_to_ready_seconds= for the boot-time budgets.
 

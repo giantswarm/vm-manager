@@ -79,7 +79,7 @@ func TestWithDeviceGroups(t *testing.T) {
 	}
 	dir := t.TempDir()
 	open := filepath.Join(dir, "kvm")
-	group := filepath.Join(dir, "vhost-vsock")
+	group := filepath.Join(dir, "group-kvm")
 	require.NoError(t, os.WriteFile(open, nil, 0o600))
 	require.NoError(t, os.Chmod(open, 0o666)) // #nosec G302 -- a stand-in for a device every user may open
 	require.NoError(t, os.WriteFile(group, nil, 0o600))

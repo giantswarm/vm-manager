@@ -20,7 +20,7 @@ import (
 )
 
 // TestRestart proves a VM outlives its vm-manager: with the systemd
-// launcher QEMU and swtpm are transient units of the user manager, so a
+// launcher QEMU, swtpm and the vsock backend are transient units of the user manager, so a
 // SIGTERM to the server leaves them running, and the next server on the
 // same state dir reattaches (same PID, same IP, ready state, exec_vm and the
 // console continue) and can stop and delete the VM, taking the units down.
@@ -64,7 +64,7 @@ func TestRestart(t *testing.T) {
 	// A second VM is caught mid-boot: create_vm returns once its installer
 	// finished (wait_for installed), the restart happens during its
 	// installed boot, and its READY=1 must reach the next server through
-	// the notify port recorded in the state dir.
+	// its rebound per-VM notify socket.
 	var booting vm.VM
 	m.call(ctx, api.ToolCreateVM, map[string]any{
 		"name":                restartVMName + "-2",
@@ -100,6 +100,7 @@ func TestRestart(t *testing.T) {
 	require.NotNil(t, after.Processes)
 	assert.Equal(t, qemuPID, after.Processes.QEMU.PID)
 	assert.Equal(t, unit, after.Processes.QEMU.Unit)
+	assert.Equal(t, v.Processes.Vsock, after.Processes.Vsock)
 	assert.Contains(t, srv2.logTail(), "vm reattached")
 
 	// The VM that was booting reaches ready under the new server: READY=1
@@ -140,6 +141,7 @@ func TestRestart(t *testing.T) {
 	assertGone(t, procs, childrenGoneWithin, "stop_vm")
 	assert.Equal(t, "not-found", unitProperty(t, unit, "LoadState"), "qemu unit released")
 	assert.Equal(t, "not-found", unitProperty(t, v.Processes.TPM.Unit, "LoadState"), "swtpm unit released")
+	assert.Equal(t, "not-found", unitProperty(t, v.Processes.Vsock.Unit, "LoadState"), "vsock unit released")
 
 	// Start again under the second server, then delete: everything goes.
 	var restarted vm.VM

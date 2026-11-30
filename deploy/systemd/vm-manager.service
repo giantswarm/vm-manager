@@ -9,8 +9,7 @@ After=network-online.target
 Type=simple
 User=vm-manager
 Group=vm-manager
-# /dev/kvm and /dev/vhost-vsock are root:kvm 0660 on most distributions
-# (see docs/install.md for the vhost-vsock udev rule).
+# /dev/kvm is root:kvm 0660 on most distributions
 SupplementaryGroups=kvm
 
 # Every serve flag has a VM_MANAGER_* environment fallback; put overrides
@@ -22,8 +21,8 @@ ExecStart=/usr/local/bin/vm-manager serve \
     --image-dir=/var/lib/vm-manager/images \
     --listen=127.0.0.1:8080
 
-# Restarts. VMs survive them: QEMU and swtpm run as transient units of the
-# vm-manager user's own service manager (vm-manager-<id>-qemu/-swtpm in
+# Restarts. VMs survive them: each VM's processes run as transient units of the
+# vm-manager user's own service manager (vm-manager-<id>-qemu/-swtpm/-vsock in
 # vm-manager.slice under user@<uid>.service), not in this unit's cgroup.
 # On stop vm-manager detaches (--detach-vms-on-exit, default) and the next
 # start reattaches through the records in the state dir. That user manager
@@ -50,20 +49,18 @@ RuntimeDirectoryMode=0750
 UMask=0027
 LimitNOFILE=65536
 
-# Hardening. vm-manager itself needs AF_VSOCK for the guests' READY=1,
-# AF_UNIX for its sockets under the state directory, systemd-run/systemctl
+# Hardening. vm-manager itself needs AF_UNIX for its sockets under the state directory, systemd-run/systemctl
 # against the user manager at /run/user/<uid> (reachable: ProtectHome= does
 # not cover /run/user, and the launcher sets XDG_RUNTIME_DIR itself), and to
 # connect to the systemd storage provider's socket under
 # /run/systemd/io.systemd.StorageProvider/ (a connect() to a unix socket
-# works on the read-only view ProtectSystem=strict leaves). QEMU and swtpm
-# run outside this sandbox under the user manager, so they get /dev/kvm and
-# /dev/vhost-vsock through the vm-manager user's kvm group membership
-# (sysusers.d); the DeviceAllow= lines below serve the child-process
+# works on the read-only view ProtectSystem=strict leaves). The VM processes
+# run under the user manager. QEMU opens /dev/kvm with the kvm group from
+# sysusers.d. The DeviceAllow= rule below serves the child-process
 # fallback only.
 # Not set on purpose: MemoryDenyWriteExecute= (QEMU), ProcSubset=pid
 # (get_host reads /proc/meminfo, the metrics read the QEMU processes),
-# PrivateDevices= and PrivateNetwork= (the devices and the vsock transport).
+# PrivateDevices= and PrivateNetwork= (KVM and the userspace network).
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -72,8 +69,6 @@ ProtectHome=yes
 PrivateTmp=yes
 DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
-DeviceAllow=/dev/vhost-vsock rw
-DeviceAllow=/dev/net/tun rw
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -81,7 +76,7 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_VSOCK
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

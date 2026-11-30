@@ -14,35 +14,23 @@ it works is in the [README](../README.md); local development loops are in
 | Need | Arch Linux | Notes |
 |---|---|---|
 | KVM | kernel module `kvm_intel` / `kvm_amd`, `/dev/kvm` | `get_host` reports `/dev/kvm` under `missing` when it is not accessible |
-| vsock | module `vhost_vsock`, `/dev/vhost-vsock` | carries `READY=1` from the guests and `exec_vm`'s ssh to them; see the udev rule below |
+| vsock | `cargo install vhost-device-vsock --version 0.3.0 --locked` | install on the service's PATH. One backend per VM carries READY and SSH over its private Unix sockets. |
 | QEMU | `qemu-system-x86` (or `qemu-full`) | `qemu-system-x86_64` on `$PATH` |
 | swtpm | `swtpm` | one vTPM process per VM |
 | OVMF | `edk2-ovmf` | searched at `/usr/share/edk2/x64/OVMF_CODE.4m.fd`, `/usr/share/OVMF/OVMF_CODE_4M.fd`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd`; other paths through `--ovmf-code` / `--ovmf-vars` |
 | systemd (optional) | `systemd` (any recent version) | transient units the VMs survive restarts in (`--launcher systemd`); without it VMs are child processes of `serve` |
 | storage provider (optional) | systemd 261 with `io.systemd.StorageProvider` | when the `fs` provider's socket answers under `/run/systemd/io.systemd.StorageProvider/`, VM disks are provider volumes; otherwise plain files below `<state-dir>/volumes/` |
-| ssh client (optional) | `openssh` | only for a person's own session with a guest, `ssh -i <state-dir>/vms/<id>/ssh_key root@vsock/<cid>` (systemd's `ssh_config.d/20-systemd-ssh-proxy.conf` resolves `vsock/<cid>`); `exec_vm` and the e2e tests speak ssh themselves |
 | image build (optional) | `mkosi` >= 27, `erofs-utils`, `python-pefile`, `gnupg`, `go` 1.26+, `sfdisk` (util-linux), `crane` (the CNI sysext's plugins) | only on the machine that builds images, see below |
 
 Any distribution with these packages works; the paths in the table are what the code
 probes. `vm-manager serve` starts on a host that lacks some of them and reports the gaps
-through `GET /api/v1/host` (`ready: false`, `missing: [...]` — the two devices, the two
+through `GET /api/v1/host` (`ready: false`, `missing: [...]` — the KVM device, three
 binaries and the firmware; systemd and the storage provider are reported as found or not
 but never required) so an operator or an agent can see what to install; `create_vm` fails
 until `ready` is true.
 
-Device access. `/dev/kvm` is `root:kvm 0660` on every mainstream distribution.
-`/dev/vhost-vsock` is often `root:root 0600`; give it to the same group:
-
-```sh
-cat >| /etc/udev/rules.d/60-vhost-vsock.rules <<'EOF'
-KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660"
-EOF
-udevadm control --reload && udevadm trigger --name-match=vhost-vsock
-echo vhost_vsock >| /etc/modules-load.d/vhost-vsock.conf && modprobe vhost_vsock
-```
-
 The service unit adds the `vm-manager` user to `kvm` with `SupplementaryGroups=` and
-whitelists exactly `/dev/kvm`, `/dev/vhost-vsock` and `/dev/net/tun` with `DeviceAllow=`.
+allows `/dev/kvm` with `DeviceAllow=`.
 Nothing else on the host is touched: the virtual networks are userspace
 (gvisor-tap-vsock), so no bridges, tap devices, iptables rules or `CAP_NET_ADMIN`.
 
@@ -124,8 +112,8 @@ them. The listener stays on loopback because the API is anonymous without
 
 ### VMs survive restarts of the service
 
-QEMU and swtpm do not run inside `vm-manager.service`. vm-manager starts them as transient
-systemd units (`vm-manager-<id>-qemu.service`, `vm-manager-<id>-swtpm.service`, grouped in
+QEMU, swtpm and vhost-device-vsock do not run inside `vm-manager.service`. vm-manager starts them as transient
+systemd units (`vm-manager-<id>-qemu.service`, `vm-manager-<id>-swtpm.service` and `vm-manager-<id>-vsock.service`, grouped in
 `vm-manager.slice`) of the **vm-manager user's own service manager**, `user@<uid>.service`.
 Stopping or restarting `vm-manager.service` leaves them running (`--detach-vms-on-exit`,
 default on); the next start reattaches through `vms/<id>/vm.json` in the state dir, exit
@@ -142,7 +130,7 @@ by itself: `Environment=XDG_RUNTIME_DIR=` in the unit is not needed and `%U` wou
 help, since in a system unit `%U` is the UID of the *service manager*, 0, not of `User=`
 (`man systemd.unit`, "Specifiers"). The kvm group membership from `sysusers.d` matters here
 too: the VMs run outside the unit's `SupplementaryGroups=` and `DeviceAllow=`, so they open
-`/dev/kvm` and `/dev/vhost-vsock` with the user's own groups.
+`/dev/kvm` with the user's own groups.
 
 Without lingering (or with `--launcher process`) vm-manager falls back to plain child
 processes and logs `VMs run as child processes and end with vm-manager` at startup; then
@@ -153,17 +141,14 @@ a stop or restart powers every VM down (ACPI, then SIGTERM and SIGKILL after
 `systemd-cgls --user-unit vm-manager.slice` (as the vm-manager user) or `systemctl
 --machine vm-manager@ --user list-units 'vm-manager-*'` lists the running VMs.
 
-Two things in the state dir are part of this contract: `notify-port`, the vsock port the
-guests report `READY=1` to (fixed in each guest's credentials at boot, so every start
-reuses it; a second vm-manager on the same state dir fails with "notify port in use"), and
-`lock`, an `flock(2)` that makes a second vm-manager on the same state dir fail fast.
+The state directory lock prevents two servers from managing the same VMs. Reattach binds each guest's notify socket at `run/vsock.sock_4711`.
 
 ## First run
 
 ```sh
 journalctl -u vm-manager -f                  # "vm-manager starting", storage provider, image catalog, default network
 curl -s localhost:8080/healthz               # ok
-curl -s localhost:8080/api/v1/host | jq '{ready, missing, qemu, swtpm, ovmfCode, storageProviders}'
+curl -s localhost:8080/api/v1/host | jq '{ready, missing, qemu, swtpm, vsock, ovmfCode, storageProviders}'
 curl -s localhost:8080/api/v1/images | jq '.[] | {id, version, kubernetesVersions}'
 curl -s localhost:8080/api/v1/networks | jq '.[] | {name, cidr: .spec.cidr, gateway}'
 ```
@@ -304,22 +289,15 @@ What the chart renders, and why:
   --state-dir /var/lib/vm-manager --image-dir /var/lib/vm-manager/images`,
   **unprivileged**: root with seven capabilities (CHOWN, DAC_OVERRIDE, FOWNER, KILL,
   SETUID, SETGID, SETPCAP: starting each VM's processes as their own user and handing
-  them their files), `allowPrivilegeEscalation: false`, a read-only root, seccomp `Unconfined` with
-  vm-manager's own filter on itself and every process it starts — the container runtime's
-  default set plus `AF_VSOCK`, which that set refuses and the guests' READY=1 and ssh need;
-  vm-manager always installs it, with no way to turn it off, and refuses to start when it
-  is not in force or a filter around it refuses vsock. The guest-image init container
-  runs under the runtime's own profile (`RuntimeDefault`). The pod requests one
+  them their files), `allowPrivilegeEscalation: false`, a read-only root and `RuntimeDefault`. The server also installs its own default filter before serving. The pod requests one
   `giantswarm.io/kvm`. Nothing is mounted from the node (the networks are userspace: no
   bridges, no tap devices, no `CAP_NET_ADMIN`).
 - A **DaemonSet** `vm-manager device-plugin` on the same nodes (`nodeSelector`,
   `affinity`, `tolerations`): a kubelet device plugin that advertises
-  `giantswarm.io/kvm` while the node has `/dev/kvm` and `/dev/vhost-vsock`, and hands both
+  `giantswarm.io/kvm` while the node has `/dev/kvm`, and hands it
   to the pod that requests it, admitted by the device cgroup. The chart's only node paths:
   the kubelet's `/var/lib/kubelet/device-plugins` (the devices' health comes from
-  `/sys/class/misc`, which every container sees), as root without any capability. It
-  hands exactly those two devices, with no flag for others. It is not optional, and
-  the Deployment always requests one `giantswarm.io/kvm`. A rollout starts the new plugin
+  `/sys/class/misc`, which every container sees), as root without any capability. The Deployment always requests one `giantswarm.io/kvm`. A rollout starts the new plugin
   before the old one stops (`maxSurge: 1`, `maxUnavailable: 0`), each on a socket named
   after its pod, so the kubelet moves the resource to the new registration and never
   rejects a vm-manager pod admitted meanwhile for unhealthy devices. A node restart is
@@ -328,12 +306,12 @@ What the chart renders, and why:
   ReplicaSet starts a new one once the plugin is back, without intervention, as for every
   device plugin resource; the `Failed` pod object stays until it is deleted or the
   control plane's terminated-pod garbage collection removes it.
-- vm-manager runs as root in the pod, so QEMU and swtpm of each VM run as a user of
+- vm-manager runs as root in the pod, so QEMU, swtpm and vhost-device-vsock of each VM run as a user of
   their own (`--vm-uid-base`, default 0x70000000: one uid per VM, then one group per
   network), with no capability and QEMU under its `-sandbox`. A guest that takes over its
   QEMU reaches neither the node nor another VM's disk, vTPM state or files. Two
   vm-managers on one node need different bases.
-- No service manager in the pod, so QEMU and swtpm are children of the process and end
+- No service manager in the pod, so QEMU, swtpm and vhost-device-vsock are children of the process and end
   with it: a pod restart stops the VMs. Their records, disks (plain files, no storage
   provider) and vTPM state survive on a claim (`persistence.existingClaim`, or
   `persistence.create: true`); without one the state is an emptyDir.
@@ -404,9 +382,8 @@ carries its components' exceptions):
 
 | Workload | Rule (policy) | Why |
 |---|---|---|
-| Deployment `vm-manager` | `run-as-non-root` (`require-run-as-nonroot`), `run-as-non-root-user` (`require-run-as-non-root-user`) | root, to start each VM's QEMU and swtpm as a user of their own |
+| Deployment `vm-manager` | `run-as-non-root` (`require-run-as-nonroot`), `run-as-non-root-user` (`require-run-as-non-root-user`) | root, to start each VM's QEMU, swtpm and vhost-device-vsock as a user of their own |
 | Deployment `vm-manager` | `adding-capabilities-strict` (`disallow-capabilities-strict`) | the seven capabilities above, all within the baseline standard |
-| Deployment `vm-manager` | `check-seccomp` (`restrict-seccomp`), `check-seccomp-strict` (`restrict-seccomp-strict`) | `Unconfined`, which the baseline standard refuses too: vm-manager installs the default set plus `AF_VSOCK` itself |
 | DaemonSet `vm-manager-device-plugin` | `host-path` (`disallow-host-path`), `restricted-volumes` (`restrict-volume-types`) | the kubelet's device plugin directory, its one host path |
 | DaemonSet `vm-manager-device-plugin` | `run-as-non-root` (`require-run-as-nonroot`), `run-as-non-root-user` (`require-run-as-non-root-user`) | its socket in the kubelet's root-owned directory |
 
@@ -420,7 +397,7 @@ no `ephemeral-storage` request or limit.
 
 ## Known limitations
 
-- Installed as above, vm-manager is unprivileged and QEMU and swtpm of every VM run as
+- Installed as above, vm-manager is unprivileged and QEMU, swtpm and vhost-device-vsock of every VM run as
   the `vm-manager` user, under QEMU's `-sandbox` but shared by all VMs; a user of their
   own per VM needs vm-manager to run as root, as the chart does.
 - VMs survive service restarts only with a service manager for the vm-manager user

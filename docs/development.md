@@ -35,9 +35,9 @@ the mode-4110 files mkosi leaves, which the user namespace's root can read. A pl
 `make e2e` runs the tests below sequentially on the host's KVM against `images/build`
 (`VM_MANAGER_E2E_IMAGE_DIR` points elsewhere); the whole suite takes about 6 min on the
 development host and `go test` gets a 45 m ceiling. A host without `/dev/kvm`,
-`/dev/vhost-vsock`, `qemu-system-x86_64`, `swtpm` 0.8+, OVMF (Arch `edk2-ovmf` or Ubuntu
+`vhost-device-vsock` 0.3.0, `qemu-system-x86_64`, `swtpm` 0.8+, OVMF (Arch `edk2-ovmf` or Ubuntu
 `ovmf`), `sfdisk` or the artifacts skips with a message naming what is missing
-(`e2e/doc.go`), and `TestHostIsolation` skips without Docker; ssh into the guests is dialed over AF_VSOCK from Go, so no ssh client or
+(`e2e/doc.go`), and `TestHostIsolation` skips without Docker; ssh into the guests is dialed through each VM's hybrid Unix socket from Go, so no ssh client or
 `systemd-ssh-proxy` is needed. Every test prints its timings as `<name>_seconds=` lines; the numbers
 below are the last full run on the development host.
 
@@ -49,7 +49,7 @@ below are the last full run on the development host.
 | `TestNetworkIMDSOverlappingCIDRs` | `vm-manager serve` through `/mcp` with `--attestation=verify` in learn mode | two networks with one CIDR, a VM with its own user-data on each at the same address: each applied its own user-data and reads its own instance id and hostname from the IMDS every time, both attest with their own keys | 60 s for two VMs |
 | `TestNetworkIMDSUserDataGone` | MCP with `--attestation=verify` in learn mode | attested user-data applied by Ignition, then consumed: `userDataConsumedAt` recorded, no file below the VM's state directory holds it, `/user-data` answers 410 from the guest; after `reboot_vm` the boot attests again, Ignition stays idle, what it wrote is there and `/user-data` is still 410 | 46 s |
 | `TestIgnition` | MCP | user-data as Ignition JSON: the first installed boot applies its files and unit from the initrd stages, a reboot leaves Ignition idle | first installed boot |
-| `TestHostIsolation` | `vm-manager serve` as root in its container image built from the Dockerfile (`--launcher process`, the chart's security context), through MCP | three VMs, two of them on one network, reach READY=1; from `/proc/<pid>/status` each VM's QEMU and swtpm run as the VM's own uid and group, distinct per VM, with every capability set empty, `NoNewPrivs`, QEMU under two seccomp filters (its `-sandbox` and the io_uring denial) and its network's group; as one VM's user inside the container, the other VM's variable store, vTPM state, disk, port and processes, the port of its neighbour on its own network, and vm-manager's record and key of the VM itself are out of reach | VM boot times as `TestNetworkIMDS` |
+| `TestHostIsolation` | `vm-manager serve` as root in its container image built from the Dockerfile (`--launcher process`, the chart's security context), through MCP | three VMs, two of them on one network, reach READY=1; from `/proc/<pid>/status` each VM's QEMU, swtpm and vhost-device-vsock run as the VM's own uid and group, distinct per VM, with every capability set empty, `NoNewPrivs`, QEMU under two seccomp filters (its `-sandbox` and the io_uring denial) and its network's group; as one VM's user inside the container, the other VM's variable store, vTPM state, disk, network port, vsock sockets and processes, the port of its neighbour on its own network, and vm-manager's record and key of the VM itself are out of reach | VM boot times as `TestNetworkIMDS` |
 | `TestPersistentEtc` | MCP | a file and an enabled unit in `/etc` survive `reboot_vm`; host key and machine ID unchanged; var unmounted cleanly (no `recovering journal`); a reboot from inside the guest comes back ready as a new QEMU process | `reboot_to_ready_seconds=11` |
 | `TestKubernetesSysext` | MCP | lockdown at integrity (root cannot open `/dev/port`) and `kptr_restrict` 1 (zeros in `/proc/net/unix` without `CAP_SYSLOG`); `vm-kubernetes.service` pulls the sysext, merges it, containerd and kubelet up, PCR 13 equals `policy.json`, the root's and the sysext's verity devices verified by the kernel, the Cilium CNI sysext's `cilium-cni` executes from `/usr/lib/cni`, cgroup2 is at `/sys/fs/cgroup` and its sysctl drop-in sets `rp_filter` 0 on `all` and on a new `lxc*` link; with IPE, a copy of `cilium-cni` in `/opt/cni/bin` is refused, a sysext file executes but is refused as a kernel module and firmware by IPE and as a kexec image (by `kexec_load_disabled`, before IPE) while the base root's modules load | `kubernetes_pull_seconds=2`, `kubernetes_unit_seconds=2.7` |
 | `TestIPE` | QEMU directly, as `TestInstallBoot`, with the image certificate in the VM's db | the IPE policy active and enforcing, the certificate on `.platform`, the root opened with its signature; a copy of an image binary does not run from `/var/tmp`, `/etc`, `/run`, `/tmp` or `/root`, nor does a script on var (bash reading it does); no `CAP_MAC_ADMIN` anywhere, usermode helpers included, so root can neither switch enforcement off (a core_pattern helper tries) nor load a policy; the policy, from the initrd's `/run/ipe`, pins every operation but EXECUTE to the image's root hash; the layer keyring flags on the command line, kexec off, the `.dm-verity` keyring sealed with the image's Giant Swarm layer certificate alone, a key from the root refused; after a reboot that root prepared (a mask for the policy in `/etc/ipe`, a manager drop-in restoring the capability) both are dropped, and var was unmounted cleanly through the exitrd | 42 s for install and two boots |
@@ -119,7 +119,7 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   values for `vm-manager image golden`. `--attestation=noop` runs
   `imds.NoopAttestor`, which verifies nothing.
 - `internal/host` — the host capability service behind `get_host`: kernel, CPUs,
-  memory, `/dev/kvm` and `/dev/vhost-vsock` access, qemu / swtpm / systemd
+  memory, `/dev/kvm` access, QEMU / swtpm / vhost-device-vsock / systemd
   versions, the OVMF code image VMs boot with (`--ovmf-code`) and its build (the
   SHA-256, the dpkg package and version), the `io.systemd.StorageProvider`
   sockets, and the `ready` / `missing` verdict. Commands go through an injectable `Runner`,
@@ -147,7 +147,7 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
 - `internal/nonce` — the one nonce store (5 min TTL, single use) the IMDS hands
   to both attestors.
 - `internal/runtime/proc` — starts and supervises long-running host
-  processes (QEMU, swtpm) behind the injectable `Exec` interface, the
+  processes (QEMU, swtpm and vhost-device-vsock) behind the injectable `Exec` interface, the
   long-running counterpart of `host.Runner`. `SystemdExec` runs each
   command as a transient systemd service (`systemd-run --service-type=exec
   -p RemainAfterExit=yes`, user or system manager) that outlives
@@ -168,27 +168,28 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
 - `internal/runtime/seccomp` — the filter `serve` always installs on vm-manager
   and every process it starts: Docker's default profile
   (`github.com/moby/profiles/seccomp`, which containerd's RuntimeDefault mirrors)
-  resolved for the process' capabilities and kernel, plus `socket(AF_VSOCK)`, compiled
+  resolved for the process' capabilities and kernel, compiled
   for x86-64 alone (other ABIs refused) into a binary search on the syscall number;
   `Check` proves it with a `keyctl` that must fail with EPERM. The tests run the program
   in x/net/bpf's interpreter against the rules and install it in a child.
+  Plain children inherit the server filter. Each transient unit starts through
+  vm-manager's filter installer and execs the VM process in place.
 - `internal/deviceplugin` — `vm-manager device-plugin`: the kubelet device plugin
-  advertising `giantswarm.io/kvm` while `/dev/kvm` and `/dev/vhost-vsock` exist, each
-  allocation both nodes read-write; registers again when the kubelet removed its
+  advertising `giantswarm.io/kvm` while the kernel registers KVM, allocating `/dev/kvm` read-write; registers again when the kubelet removed its
   socket. Tested against a fake kubelet.
 - `internal/runtime/qemu` — the VM process runtime. `Command(Spec)` is a pure
   function from a `Spec` (phase `install` or `boot`, UKI, installer DDI, target
   disk, netdevs, SMBIOS type 1, credentials as SMBIOS type 11
   `io.systemd.credential` strings, the `io.systemd.stub.kernel-cmdline-extra`
-  string, vsock CID, swtpm socket, OVMF paths, serial log, QMP socket) to the
+  string, swtpm socket, OVMF paths, serial log, QMP socket) to the
   exact `qemu-system-x86_64` argv; `Runtime.Start` seeds the per-VM OVMF vars,
   launches QEMU and returns an `Instance` (`Wait`, `Stop` = QMP
   `system_powerdown` -> SIGTERM -> SIGKILL, `Kill`, `QMP`); `NotifyListener`
-  binds AF_VSOCK for the guest's `READY=1` and renders the `vmm.notify_socket`
+  binds `run/vsock.sock_4711` for the guest's `READY=1` and renders the `vmm.notify_socket`
   credential (`vsock-stream:2:<port>`). Every command carries `-sandbox`
   (`Sandbox`); with `Spec.User` QEMU starts as that identity, the files it
-  writes and its QMP socket's directory are handed to it, the groups of
-  `/dev/kvm` and `/dev/vhost-vsock` are added where they are not open to every
+  writes and its QMP socket's directory are handed to it, the group of
+  `/dev/kvm` is added where it is not open to every
   user, and the QMP socket must be served by that user. `integration_test.go`
   boots real OVMF with swtpm and user networking, no image needed.
 - `internal/server` — the single HTTP listener (`/healthz`, `/readyz`,
@@ -215,7 +216,7 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   lifecycle state machine (`doc.go` has the states, transitions, milestones and
   the state directory), persistence below `--state-dir`, the orchestration of
   storage, swtpm, the network, the two QEMU phases and one IMDS server per
-  network, `WaitFor`, `Exec` over ssh on the guest's vsock CID with a per-VM key and a pinned host key,
+  network, `WaitFor`, `Exec` over ssh through the guest's hybrid socket with a per-VM key and a pinned host key,
   `Forward`, the attestation hooks and `PolicyFor`. `vmtest/` holds the
   in-memory fakes of its dependencies, shared by the vm tests and the API
   contract tests.
@@ -233,7 +234,7 @@ context-taking methods, a field on `api.Services`, one `s.AddTool` in
 `NewMCPServer` and one route in `REST.Register` per operation, errors
 wrapped from `internal/apierr`. `cmd/serve.go` wires them in the order
 `internal/vm` documents: `storage.Detect` -> `network.NewManager` ->
-`qemu.ListenNotify` -> `proc.SelectLauncher` -> `tpm.New` / `qemu.New` ->
+`proc.SelectLauncher` -> `tpm.New` / `qemu.New` ->
 `images.Load` -> `vm.New` -> `Load` (which reattaches VMs an earlier server
 left running), creates the `--default-network`, serves, and on shutdown
 leaves the VMs to the next server (`--detach-vms-on-exit`, the default with
@@ -327,10 +328,7 @@ With `mcp-debug` or any MCP client, point it at `http://127.0.0.1:18080/mcp`.
 - **Inside the guest.** `exec_vm` runs as root over ssh on the VM's vsock:
   `["journalctl","-b","-u","vm-kubernetes.service"]`, `["systemctl","--failed"]`,
   `["systemd-analyze","pcrs","11","13"]`, `["cat","/run/log/systemd/tpm2-measure.log"]`,
-  `["systemd-imds","/kubernetes-version"]`. A plain ssh session goes the same way, from
-  the host or the vm-manager pod: `ssh -i <state-dir>/vms/<id>/ssh_key root@vsock/<cid>`
-  with the `cid` of `get_vm` (systemd's `ssh_config.d/20-systemd-ssh-proxy.conf` runs
-  `systemd-ssh-proxy` for `vsock/*`). The guest has no sshd on TCP 22, so `forward_port`
+  `["systemd-imds","/kubernetes-version"]`. The guest has no sshd on TCP 22, so `forward_port`
   cannot reach one.
 - **Attestation.** `get_vm_attestation` shows both stages with the PCRs the agent quoted
   and the verifier's reason; compare against `policy.json` (`pcr11` per phase path,
@@ -406,7 +404,7 @@ automation. The tiers are those of [design.md](design.md) "Testing strategy".
 | `test.yml` | `ubuntu-latest` | every PR, push to main | `make test vet-e2e` (T0/T1, plus `go vet -tags e2e ./e2e/...` so the e2e package cannot rot unnoticed) and `make lint lint-e2e` |
 | `image.yml` | `archlinux:latest` container (`--privileged`) on `ubuntu-26.04` | PRs touching `images/**`, `cmd/vm-agent/**`, `internal/agent/**` or the workflow; push to main with the same paths; manual; called by `e2e.yml` | `make -C images` (all: keys, base image, every Kubernetes sysext of `KUBERNETES_VERSIONS`, verify; T2), sizes and the expected PCR 11 values in the job summary, `images/build/` (UKI, disk image, split partitions, `sysupdate/`, `policy.json`; not `base/`) as the **`guest-image`** artifact, 7 days (30 on main) |
 | `e2e.yml` | `ubuntu-26.04` (nested KVM) | every PR, push to main: **fast** subset; nightly 02:17 UTC and manual: **full** suite | T3: `go test -tags e2e` against the artifact, consoles and logs as the **`e2e-logs-<suite>`** artifact |
-| `chart.yml` | `ubuntu-latest`; the smoke on `ubuntu-26.04` (nested KVM) | every PR, push to main | `make helm-lint helm-verify`: the chart lints and the render assertions of `hack/verify-chart.sh` hold (unprivileged with its seven capabilities and the device request, no seccomp switch, the init container under `RuntimeDefault`, the device plugin's DaemonSet the only node paths, the guest-image init container and its reference, the state claim, OAuth from the identity contract, the MCPServer CR); smoke: the chart installs on a kind cluster whose node has the runner's `/dev/kvm` and `/dev/vhost-vsock` (`tests/test-values.yaml`, the image built from the branch), the device plugin advertises `giantswarm.io/kvm`, the pod is Ready under its own seccomp filter, and an upgrade that rolls the plugin and the pod together rejects no pod |
+| `chart.yml` | `ubuntu-latest`; the smoke on `ubuntu-26.04` (nested KVM) | every PR, push to main | `make helm-lint helm-verify`: the chart lints and the render assertions of `hack/verify-chart.sh` hold (unprivileged with its seven capabilities and the device request, no seccomp switch, the server and init container under `RuntimeDefault`, the device plugin's DaemonSet the only node paths, the guest-image init container and its reference, the state claim, OAuth from the identity contract, the MCPServer CR); smoke: the chart installs on a kind cluster whose node has the runner's `/dev/kvm` (`tests/test-values.yaml`, the image built from the branch), the device plugin advertises `giantswarm.io/kvm`, the pod is Ready under its own seccomp filter, and an upgrade that rolls the plugin and the pod together rejects no pod |
 
 The image build runs in an Arch container because the image is Arch (mkosi 27, systemd 261,
 erofs-utils, ukify, systemd-measure) and the hosted Ubuntu runner has none of that at the needed
@@ -423,14 +421,14 @@ that touches the image inputs builds it in this run (`image.yml` via `workflow_c
 the newest unexpired `guest-image` of a green `image.yml` or `e2e.yml` run on `main` is reused
 (and if there is none, it builds). Nightly and manual runs always build; the `image_run_id` input
 of a manual run reuses that run's artifact instead. `test` enables `/dev/kvm` (udev rule
-`99-kvm4all.rules`, mode 0666) and `vhost_vsock` (`modprobe`, chmod), installs `qemu-system-x86`
+`99-kvm4all.rules`, mode 0666), installs the Dockerfile's pinned vsock backend with Cargo, and installs `qemu-system-x86`
 (10.2), `swtpm` (0.10; `internal/tpm` passes its `terminate` ctrl option, swtpm 0.8+) and `ovmf`
 from the Ubuntu archive and unloads Ubuntu's AppArmor profile for swtpm, which denies sockets and
 state outside its allowed paths (the per-test directories under `/mnt/e2e` are). QEMU 10.2's
 io_uring main loop loses TPM emulator commands (#84); vm-manager keeps it off by denying the QEMU
 process `io_uring_setup` (a seccomp filter, `SystemCallFilter=` under the systemd launcher), so
 QEMU falls back to epoll. The harness
-dials ssh over AF_VSOCK from Go, so the host needs no `systemd-ssh-proxy`, and vm-manager falls
+dials ssh over the VM's Unix socket from Go, so the host needs no `systemd-ssh-proxy`, and vm-manager falls
 back to file-backed volumes on a host without a systemd storage provider. On a QEMU older than
 9.2 (Ubuntu 24.04's 8.2) `internal/runtime/qemu` passes the network's `-netdev stream` re-dial
 option as `reconnect=<s>` instead of `reconnect-ms=`. `test` downloads the artifact to
@@ -458,7 +456,7 @@ directory. A PR that conflicts with `main` gets no
 the agentgateway edge, muster, Backstage, kagent — on a local kind cluster and, with
 `platform.vmManager` in `agentlab.yaml`, the agent-platform chart's `components.vm-manager`
 in it: this chart, as a pod of the kind node (a privileged docker container, so the host's
-`/dev/kvm` and `/dev/vhost-vsock` are in it), with the image directory of this checkout
+`/dev/kvm` is in it), with the image directory of this checkout
 mounted into the node (`platform.vmManager.imageDir`) and a build of this checkout swapped
 in through the lab's dev-image loop (`platform.devImages.vm-manager`). That is the
 end-to-end test of this repo's platform surface: the person's Dex id_token forwarded by
@@ -482,7 +480,6 @@ container image; a local build whose `policy.json` was recorded on the host need
 `vm-manager image golden` once against a VM the pod booted in learn mode, and again after
 a release that changes the firmware (README, Attestation, "Recording golden values
 again"; agentlab's docs/vm-manager.md has the lab recipe), or
-`hack/guest-image-golden.sh vm-manager:dev images/build` before the lab pushes it (no
-other vm-manager may run on the host: vsock CIDs are host-global). `get_host` names the
+`hack/guest-image-golden.sh vm-manager:dev images/build` before the lab pushes it. `get_host` names the
 build the pod boots with, and the proof boots its VM with `require_attestation: true`
 from then on.

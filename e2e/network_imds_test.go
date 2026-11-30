@@ -151,7 +151,7 @@ func TestNetworkIMDS(t *testing.T) {
 	assert.Less(t, install, apiInstallCeiling, "install phase")
 	assert.Less(t, boot, apiBootCeiling, "installed boot to READY=1")
 
-	// The VM's qemu and swtpm run as transient units of the user manager,
+	// The VM's QEMU, swtpm and vsock backend run as transient units of the user manager,
 	// not as children of the server; the record names them. delete_vm and
 	// the shutdown must leave none of them behind.
 	children := vmProcesses(t, v)
@@ -440,7 +440,7 @@ func recordedProcesses(stateDir string) map[int]string {
 		if json.Unmarshal(data, &v) != nil || v.Processes == nil {
 			continue
 		}
-		for _, h := range []proc.Handle{v.Processes.QEMU, v.Processes.TPM} {
+		for _, h := range []proc.Handle{v.Processes.QEMU, v.Processes.TPM, v.Processes.Vsock} {
 			if h.PID > 0 && alive(h.PID) {
 				out[h.PID] = h.Unit
 			}
@@ -449,13 +449,13 @@ func recordedProcesses(stateDir string) map[int]string {
 	return out
 }
 
-// vmProcesses are the VM's qemu and swtpm as its record names them, by PID
+// vmProcesses are the VM's QEMU, swtpm and vsock backend as its record names them, by PID
 // with the process name; each must be running.
 func vmProcesses(t *testing.T, v vm.VM) map[int]string {
 	t.Helper()
 	require.NotNil(t, v.Processes, "a running VM records its processes")
 	out := map[int]string{}
-	for _, h := range []proc.Handle{v.Processes.QEMU, v.Processes.TPM} {
+	for _, h := range []proc.Handle{v.Processes.QEMU, v.Processes.TPM, v.Processes.Vsock} {
 		comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", h.PID)) // #nosec G304 -- /proc/<pid>/comm
 		require.NoError(t, err, "process %d (%s) of vm %s", h.PID, h.Unit, v.ID)
 		out[h.PID] = strings.TrimSpace(string(comm))

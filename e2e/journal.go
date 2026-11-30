@@ -10,14 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/mdlayher/vsock"
+	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
 )
 
 // Credentials that make the guest's journal reach the host
@@ -49,15 +48,14 @@ const journalDebugDropin = "[Service]\nEnvironment=SYSTEMD_LOG_LEVEL=debug\n"
 const journalMaxField = 64 << 20
 
 // GuestJournal receives what the guest's systemd-journald forwards
-// (ForwardToSocket=, journald.conf(5)) over AF_VSOCK in the Journal Export
-// Format and writes it as text, like journalctl -o short-monotonic, to the
+// (ForwardToSocket=, journald.conf(5)) on the VM's Unix socket in Journal
+// Export Format and writes it as text, like journalctl -o short-monotonic, to the
 // file of the phase that is booting: <name>-journal.log next to the serial
 // console <name>.log. journald runs from the first second of the initrd,
 // where ssh is not up yet, so a boot that never gets as far as READY=1
 // still leaves its journal behind.
 type GuestJournal struct {
 	ln  net.Listener
-	cid uint32
 	log *slog.Logger
 
 	mu    sync.Mutex
@@ -66,14 +64,14 @@ type GuestJournal struct {
 	wg    sync.WaitGroup
 }
 
-// listenJournal binds a vsock stream listener on every host context id for
-// the guest with context id cid; connections from other guests are refused.
-func listenJournal(cid uint32, log *slog.Logger) (*GuestJournal, error) {
-	ln, err := vsock.ListenContextID(math.MaxUint32, 0, nil)
+const journalPort = 4712
+
+func listenJournal(runDir string, log *slog.Logger) (*GuestJournal, error) {
+	ln, err := net.Listen("unix", fmt.Sprintf("%s_%d", qemu.VsockPath(runDir), journalPort))
 	if err != nil {
 		return nil, fmt.Errorf("vsock listen: %w", err)
 	}
-	j := &GuestJournal{ln: ln, cid: cid, log: log, conns: map[net.Conn]struct{}{}}
+	j := &GuestJournal{ln: ln, log: log, conns: map[net.Conn]struct{}{}}
 	j.wg.Add(1)
 	go j.accept()
 	return j, nil
@@ -82,7 +80,7 @@ func listenJournal(cid uint32, log *slog.Logger) (*GuestJournal, error) {
 // Credential is the journal.forward_to_socket value: the listener's port on
 // the host's context id.
 func (j *GuestJournal) Credential() string {
-	return fmt.Sprintf("vsock:%d:%d", vsock.Host, j.ln.Addr().(*vsock.Addr).Port)
+	return fmt.Sprintf("vsock:2:%d", journalPort)
 }
 
 // SetPath directs the connections the guest opens from now on to path; each
@@ -122,11 +120,6 @@ func (j *GuestJournal) accept() {
 		conn, err := j.ln.Accept()
 		if err != nil {
 			return
-		}
-		if peer, ok := conn.RemoteAddr().(*vsock.Addr); !ok || peer.ContextID != j.cid {
-			j.log.Warn("journal connection from another guest refused", "remote", conn.RemoteAddr())
-			_ = conn.Close()
-			continue
 		}
 		j.mu.Lock()
 		j.conns[conn] = struct{}{}

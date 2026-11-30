@@ -650,79 +650,86 @@ func macFor(ip netip.Addr) string {
 	return fmt.Sprintf("02:00:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3])
 }
 
-// Vsock is the host's AF_VSOCK: Dialer answers DialVsock (the ssh test
+// Vsock is the guest's hybrid socket: Dialer answers DialVsock (the ssh test
 // plugs a server in), and every dial is recorded.
 type Vsock struct {
 	mu     sync.Mutex
-	Dialer func(ctx context.Context, cid, port uint32) (net.Conn, error)
+	Dialer func(ctx context.Context, path string, port uint32, user *proc.Identity) (net.Conn, error)
 	dialed []string
 }
 
-func (v *Vsock) DialVsock(ctx context.Context, cid, port uint32) (net.Conn, error) {
+func (v *Vsock) DialVsock(ctx context.Context, path string, port uint32, user *proc.Identity) (net.Conn, error) {
 	v.mu.Lock()
-	v.dialed = append(v.dialed, fmt.Sprintf("vsock/%d:%d", cid, port))
+	v.dialed = append(v.dialed, fmt.Sprintf("%s:%d", path, port))
 	dial := v.Dialer
 	v.mu.Unlock()
 	if dial == nil {
 		return nil, errors.New("fake vsock: no dialer")
 	}
-	return dial(ctx, cid, port)
+	return dial(ctx, path, port, user)
 }
 
-// Dialed lists the dials as vsock/<cid>:<port>, oldest first.
+// Dialed lists the dials as <socket>:<port>, oldest first.
 func (v *Vsock) Dialed() []string {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return slices.Clone(v.dialed)
 }
 
-// Notifier delivers notifications the test injects.
-type Notifier struct {
+// Backend stands in for each VM's vsock backend and its notify listener.
+type Backend struct {
 	mu   sync.Mutex
-	subs map[uint32]chan qemu.Notification
+	subs map[string]chan qemu.Notification
 }
 
-func (f *Notifier) Credential() string { return "vsock-stream:2:4711" }
+type fakeBackend struct {
+	owner *Backend
+	id    string
+	ch    chan qemu.Notification
+}
 
-func (f *Notifier) Subscribe(cid uint32) <-chan qemu.Notification {
+func (f *Backend) Start(_ context.Context, cfg qemu.VsockConfig) (qemu.VsockInstance, error) {
+	return &fakeBackend{owner: f, id: cfg.ID, ch: make(chan qemu.Notification, 8)}, nil
+}
+func (f *Backend) Attach(ctx context.Context, cfg qemu.VsockConfig, _ proc.Handle) (qemu.VsockInstance, error) {
+	return f.Start(ctx, cfg)
+}
+func (b *fakeBackend) Handle() proc.Handle {
+	return proc.Handle{Unit: proc.UnitName(b.id, "vsock"), PID: 4200}
+}
+func (b *fakeBackend) Messages() <-chan qemu.Notification {
+	f := b.owner
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.subs == nil {
-		f.subs = make(map[uint32]chan qemu.Notification)
+		f.subs = make(map[string]chan qemu.Notification)
 	}
-	if ch, ok := f.subs[cid]; ok {
-		return ch
-	}
-	ch := make(chan qemu.Notification, 8)
-	f.subs[cid] = ch
-	return ch
+	f.subs[b.id] = b.ch
+	return b.ch
 }
+func (b *fakeBackend) Detach() {
+	b.owner.mu.Lock()
+	defer b.owner.mu.Unlock()
+	delete(b.owner.subs, b.id)
+}
+func (b *fakeBackend) Stop() error { b.Detach(); return nil }
 
-func (f *Notifier) Unsubscribe(cid uint32) {
+func (f *Backend) Subscribed(id string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if ch, ok := f.subs[cid]; ok {
-		close(ch)
-		delete(f.subs, cid)
-	}
-}
-
-func (f *Notifier) Subscribed(cid uint32) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	_, ok := f.subs[cid]
+	_, ok := f.subs[id]
 	return ok
 }
 
-// notify sends fields to cid; false when nobody listens.
-func (f *Notifier) Notify(cid uint32, fields map[string]string) bool {
+// notify sends fields to a VM; false when nobody listens.
+func (f *Backend) Notify(id string, fields map[string]string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	ch, ok := f.subs[cid]
+	ch, ok := f.subs[id]
 	if !ok {
 		return false
 	}
-	ch <- qemu.Notification{CID: cid, Fields: fields}
+	ch <- qemu.Notification{Fields: fields}
 	return true
 }
 
@@ -758,7 +765,7 @@ type Deps struct {
 	TPM      *TPM
 	Storage  *Storage
 	Networks *Networks
-	Notifier *Notifier
+	Backend  *Backend
 	Vsock    *Vsock
 }
 
@@ -773,7 +780,7 @@ func NewDeps(storageDir string, now time.Time) *Deps {
 		TPM:      &TPM{ev: ev},
 		Storage:  &Storage{ev: ev, dir: storageDir},
 		Networks: &Networks{ev: ev},
-		Notifier: &Notifier{},
+		Backend:  &Backend{},
 		Vsock:    &Vsock{},
 	}
 }

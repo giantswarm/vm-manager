@@ -16,7 +16,7 @@ import (
 func TestStateDirLock(t *testing.T) {
 	h := newHarness(t)
 	opts := vm.Options{
-		StateDir: h.stateDir, Images: h.imgs, Storage: h.store, TPM: h.tpm, Runtime: h.rt, Networks: h.nets, Notify: h.notify,
+		StateDir: h.stateDir, Images: h.imgs, Storage: h.store, TPM: h.tpm, Runtime: h.rt, Networks: h.nets, Backend: h.notify,
 		OVMFCode: filepath.Join(h.imageDir, "OVMF_CODE.fd"), OVMFVarsTemplate: filepath.Join(h.imageDir, "OVMF_VARS.fd"), Logger: quiet(),
 	}
 

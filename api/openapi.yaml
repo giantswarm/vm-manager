@@ -29,8 +29,7 @@ paths:
       operationId: getHost
       summary: Report the KVM host's capabilities (MCP tool get_host)
       description: |
-        Hostname, kernel, CPUs and memory; whether /dev/kvm and
-        /dev/vhost-vsock are accessible; the qemu-system-x86_64, swtpm and
+        Hostname, kernel, CPUs and memory; whether /dev/kvm is accessible; the qemu-system-x86_64, vhost-device-vsock, swtpm and
         systemd versions; the OVMF firmware image found; the systemd storage
         providers present; and `ready` with the list of `missing`
         prerequisites. Call it before creating VMs.
@@ -160,7 +159,7 @@ paths:
       operationId: createVM
       summary: Create a VM (MCP tool create_vm)
       description: |
-        Allocates a disk, a vTPM, a network lease and a vsock id, boots the
+        Allocates a disk, a vTPM, a network lease and a private vsock backend, boots the
         installer, reboots into the installed disk, attests, and serves
         `user_data` once attestation passed. With `wait_for` `ready` (the
         default) the call blocks until the guest is up, bounded by the install
@@ -430,7 +429,7 @@ components:
   schemas:
     Host:
       type: object
-      required: [hostname, kernel, cpus, memoryBytes, kvm, vhostVsock, qemu, swtpm, systemd, storageProviders, ready]
+      required: [hostname, kernel, cpus, memoryBytes, kvm, vsock, qemu, swtpm, systemd, storageProviders, ready]
       properties:
         hostname:
           type: string
@@ -446,8 +445,8 @@ components:
           description: MemTotal from /proc/meminfo.
         kvm:
           $ref: "#/components/schemas/Device"
-        vhostVsock:
-          $ref: "#/components/schemas/Device"
+        vsock:
+          $ref: "#/components/schemas/Tool"
         qemu:
           $ref: "#/components/schemas/Tool"
         swtpm:
@@ -711,7 +710,7 @@ components:
           type: string
     VM:
       type: object
-      required: [id, name, image, cpus, memoryMiB, diskGiB, network, requireAttestation, state, cid, machineID, booted, sshPublicKey, attestation, createdAt, paths]
+      required: [id, name, image, cpus, memoryMiB, diskGiB, network, requireAttestation, state, machineID, booted, sshPublicKey, attestation, createdAt, paths]
       properties:
         id:
           type: string
@@ -764,12 +763,9 @@ components:
           type: string
         mac:
           type: string
-        cid:
-          type: integer
-          description: vsock context id.
         uid:
           type: integer
-          description: The user and group the VM's QEMU and swtpm run as when vm-manager runs as root (`--vm-uid-base`); absent otherwise.
+          description: The user and group the VM's QEMU, swtpm and vsock backend run as when vm-manager runs as root (`--vm-uid-base`); absent otherwise.
         machineID:
           type: string
         booted:
@@ -810,6 +806,26 @@ components:
           description: Why the VM is failed, stopped or degraded.
         paths:
           $ref: "#/components/schemas/Paths"
+        processes:
+          type: object
+          description: Handles for the VM's current run.
+          required: [qemu, swtpm, vsock]
+          properties:
+            qemu:
+              $ref: "#/components/schemas/ProcessHandle"
+            swtpm:
+              $ref: "#/components/schemas/ProcessHandle"
+            vsock:
+              $ref: "#/components/schemas/ProcessHandle"
+    ProcessHandle:
+      type: object
+      required: [pid]
+      properties:
+        pid:
+          type: integer
+        unit:
+          type: string
+          description: The transient service name when launched by systemd.
     ExecRequest:
       type: object
       required: [command]
