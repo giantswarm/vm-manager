@@ -294,11 +294,16 @@ jobs:
           VM_MANAGER_E2E_KEEP: "1"
           TMPDIR: ${{ env.E2E_ROOT }}
         run: |
-          args=(-tags e2e -count=1 -timeout 60m -v)
-          if [ "$SUITE" = fast ]; then
-            args+=(-run 'TestInstallBoot|TestNetworkIMDS|TestPersistentEtc|TestKubernetesSysext|TestIPE|TestHostIsolation|TestSeccompRuntimeDefault')
-          fi
-          go test "${args[@]}" ./e2e/... 2>&1 | tee "$E2E_ROOT/e2e.log"
+          # Throwaway experiment: guest speed with the memfd memory backend,
+          # the runner's shmem THP setting against madvise'd THP.
+          grep -H . /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/shmem_enabled /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/shmem_enabled || true
+          t0=$(date +%s)
+          go test -tags e2e -count=1 -timeout 15m -v -run 'TestInstallBoot$' ./e2e/ 2>&1 | tee "$E2E_ROOT/e2e-default.log" | grep -E -- '^(--- |ok|FAIL|PASS)|_seconds=' || true
+          echo "default shmem THP: $(( $(date +%s) - t0 )) s"
+          echo advise | sudo tee /sys/kernel/mm/transparent_hugepage/shmem_enabled
+          t0=$(date +%s)
+          go test -tags e2e -count=1 -timeout 15m -v -run 'TestInstallBoot$' ./e2e/ 2>&1 | tee "$E2E_ROOT/e2e.log" | grep -E -- '^(--- |ok|FAIL|PASS)|_seconds=' || true
+          echo "shmem THP advise: $(( $(date +%s) - t0 )) s"
 
       - name: Job summary (results, boot-time budgets)
         if: always()
