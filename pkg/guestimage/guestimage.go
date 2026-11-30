@@ -66,8 +66,10 @@ const (
 
 // Options configure the registry access.
 type Options struct {
-	// PlainHTTP talks to the registry over HTTP, for a lab registry.
-	PlainHTTP bool
+	// RegistryCAs are PEM files of CA certificates trusted for the
+	// registry's TLS certificate besides the system roots (a registry under
+	// a private CA). The registry is always reached over HTTPS.
+	RegistryCAs []string
 	// Verification is what Pull requires of the artifact's signature before
 	// it writes anything; nil accepts an unsigned artifact (a lab's own
 	// builds). Push ignores it.
@@ -372,7 +374,7 @@ func fileExists(path string) bool {
 }
 
 func repository(reference string, opts Options) (*remote.Repository, error) {
-	return registry.Repository(reference, opts.PlainHTTP)
+	return registry.Repository(reference, registry.Options{CAFiles: opts.RegistryCAs})
 }
 
 func (o Options) logger() *slog.Logger {

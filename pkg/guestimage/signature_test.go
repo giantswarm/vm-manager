@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"oras.land/oras-go/v2/registry/remote"
+
+	"github.com/giantswarm/vm-manager/internal/registry"
 )
 
 // The release fixture is the 0.29.3 guest image's manifest, the referrer
@@ -35,13 +37,14 @@ func releaseTrust(t *testing.T) root.TrustedMaterial {
 
 // pushRelease puts the release fixture into a test registry: the manifest
 // (its layers are not needed to verify it), the referrer and the bundle.
-// It returns the repository with the reference set to tag.
-func pushRelease(t *testing.T, tag string) *remote.Repository {
+// It returns the repository with the reference set to tag, and the
+// registry's CA.
+func pushRelease(t *testing.T, tag string) (*remote.Repository, string) {
 	t.Helper()
 	ctx := context.Background()
-	repo, err := remote.NewRepository(testRegistry(t) + "/giantswarm/vm-manager-guest-image:" + tag)
+	host, ca := testRegistry(t)
+	repo, err := registry.Repository(host+"/giantswarm/vm-manager-guest-image:"+tag, registry.Options{CAFiles: []string{ca}})
 	require.NoError(t, err)
-	repo.PlainHTTP = true
 	push := func(name, mediaType string, manifest bool) ocispec.Descriptor {
 		raw, err := os.ReadFile(filepath.Join(releaseFixture, name)) // #nosec G304 -- test fixtures
 		require.NoError(t, err)
@@ -58,7 +61,7 @@ func pushRelease(t *testing.T, tag string) *remote.Repository {
 	require.Equal(t, releaseDigest, m.Digest.String())
 	require.NoError(t, repo.Tag(ctx, m, tag))
 	push("referrer.json", ocispec.MediaTypeImageManifest, true)
-	return repo
+	return repo, ca
 }
 
 func releaseDescriptor(t *testing.T, repo *remote.Repository) ocispec.Descriptor {
@@ -70,7 +73,7 @@ func releaseDescriptor(t *testing.T, repo *remote.Repository) ocispec.Descriptor
 
 func TestVerifyReleaseSignature(t *testing.T) {
 	ctx := context.Background()
-	repo := pushRelease(t, releaseTag)
+	repo, _ := pushRelease(t, releaseTag)
 	v := &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}
 
 	sig, err := verifySignature(ctx, repo, releaseDescriptor(t, repo), releaseTag, v)
@@ -87,7 +90,7 @@ func TestVerifyRefusesAnotherRelease(t *testing.T) {
 	// The 0.29.3 artifact under the 0.29.2 tag: a genuine signature, of
 	// another release. A tag that moved to an older (or newer) release is
 	// refused like an unsigned one.
-	repo := pushRelease(t, "0.29.2")
+	repo, _ := pushRelease(t, "0.29.2")
 	_, err := verifySignature(context.Background(), repo, releaseDescriptor(t, repo), "0.29.2",
 		&Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)})
 	require.ErrorIs(t, err, ErrUnverified)
@@ -96,7 +99,7 @@ func TestVerifyRefusesAnotherRelease(t *testing.T) {
 
 func TestVerifyRefusesAnotherIdentity(t *testing.T) {
 	ctx := context.Background()
-	repo := pushRelease(t, releaseTag)
+	repo, _ := pushRelease(t, releaseTag)
 	trust := releaseTrust(t)
 	for name, id := range map[string]Identity{
 		"another CircleCI project": {
@@ -122,18 +125,18 @@ func TestVerifyRefusesAnotherIdentity(t *testing.T) {
 
 func TestPullRefusesUnsigned(t *testing.T) {
 	ctx := context.Background()
-	host := testRegistry(t)
+	host, ca := testRegistry(t)
 	ref := host + "/giantswarm/vm-manager-guest-image:0.1.0"
-	_, err := Push(ctx, buildDir(t, "0.1.0"), ref, Options{PlainHTTP: true})
+	_, err := Push(ctx, buildDir(t, "0.1.0"), ref, Options{RegistryCAs: []string{ca}})
 	require.NoError(t, err)
 
 	dst := filepath.Join(t.TempDir(), "images")
-	_, err = Pull(ctx, ref, dst, Options{PlainHTTP: true, Verification: &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
+	_, err = Pull(ctx, ref, dst, Options{RegistryCAs: []string{ca}, Verification: &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
 	require.ErrorIs(t, err, ErrUnverified)
 	assert.ErrorContains(t, err, "carries no signature")
 	assert.NoDirExists(t, dst, "nothing is written before the signature verified")
 
-	_, err = Pull(ctx, ref, dst, Options{PlainHTTP: true, Verification: &Verification{}})
+	_, err = Pull(ctx, ref, dst, Options{RegistryCAs: []string{ca}, Verification: &Verification{}})
 	require.NoError(t, err, "a verification without an identity accepts it (--allow-unsigned)")
 }
 
@@ -141,9 +144,9 @@ func TestPullRefusesUnsigned(t *testing.T) {
 // signature check and only then reads the artifact; the fixture has no
 // layers to fetch, so the pull ends there, but past the check.
 func TestPullVerifiesBeforeWriting(t *testing.T) {
-	repo := pushRelease(t, releaseTag)
+	repo, ca := pushRelease(t, releaseTag)
 	ref := repo.Reference.String()
-	_, err := Pull(context.Background(), ref, filepath.Join(t.TempDir(), "images"), Options{PlainHTTP: true, Verification: &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
+	_, err := Pull(context.Background(), ref, filepath.Join(t.TempDir(), "images"), Options{RegistryCAs: []string{ca}, Verification: &Verification{Identity: &ReleaseIdentity, TrustedMaterial: releaseTrust(t)}})
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrUnverified, "the signature verified: %v", err)
 }

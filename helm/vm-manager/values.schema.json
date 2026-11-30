@@ -129,10 +129,6 @@
                     "type": "boolean",
                     "description": "Fetch the guest image the pod boots — the base image, its UKI, the Kubernetes sysext layers and the policy.json `make -C images` builds, published by every release as an OCI artifact — into `<state>/images` at pod start: an init container runs `vm-manager image pull`, a no-op when the directory already holds that artifact. Off, the directory stays as it is (empty on a fresh volume: list_images is empty) — for the chart's own install smoke."
                 },
-                "plainHTTP": {
-                    "type": "boolean",
-                    "description": "Reach the registry over HTTP instead of HTTPS (a lab registry)."
-                },
                 "pullSecret": {
                     "type": "string",
                     "description": "Secret of type kubernetes.io/dockerconfigjson with the registry's credentials, for a private mirror; empty pulls anonymously."
@@ -140,6 +136,20 @@
                 "registry": {
                     "type": "string",
                     "description": "Registry of the artifact."
+                },
+                "registryCA": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "configMap": {
+                            "type": "string",
+                            "description": "A ConfigMap of the release namespace holding the PEM certificate of a private CA the registry's certificate chains to (a lab's, a mirror's), trusted besides the system roots for the pull. Empty: the system roots alone."
+                        },
+                        "key": {
+                            "type": "string",
+                            "description": "Its key."
+                        }
+                    }
                 },
                 "repository": {
                     "type": "string",

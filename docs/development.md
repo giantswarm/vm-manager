@@ -60,12 +60,13 @@ below are the last full run on the development host.
 ([images/README.md](../images/README.md#containerd)). Before the first VM it renders
 cilium-app with `helm template`, copies the linux/amd64 manifest of every image kubeadm
 (`imageRepository: gsoci.azurecr.io/giantswarm`), the pinned sandbox and Cilium run from
-gsoci into a plain-HTTP registry it serves on the host's address, under the same paths,
+gsoci into a registry it serves over HTTPS under a test CA on the host's address, under the same paths,
 and signs each with `pkg/layersign` and the build's test Giant Swarm layer key
 (`keys/layer.{key,crt}`, enrolled into the `.dm-verity` keyring); the installation's
 workload is signed with a test key whose certificate goes to `create_vm` as
 `layer_certificates`. Ignition writes
-`/etc/containerd/certs.d/gsoci.azurecr.io/hosts.toml` with that registry as a mirror,
+`/etc/containerd/certs.d/gsoci.azurecr.io/hosts.toml` with that registry as a mirror (and the
+test CA next to it),
 the only host with the `referrers` capability: nodes find the signatures through its
 referrers API, as production nodes do on gsoci. It needs `kubectl`, `helm` and `mkfs.erofs` on the
 host, reaches gsoci from the host only, and raises `VM_MANAGER_BOOT_TIMEOUT` for its

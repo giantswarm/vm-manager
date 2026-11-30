@@ -69,8 +69,16 @@ guestImage:
   # release signed and recorded in the chart (guest-image.digest), else the
   # tag.
   digest: ""
-  # -- Reach the registry over HTTP instead of HTTPS (a lab registry).
-  plainHTTP: false
+  # The registry is always reached over HTTPS with its certificate verified;
+  # there is no plain HTTP.
+  registryCA:
+    # -- A ConfigMap of the release namespace holding the PEM certificate of
+    # a private CA the registry's certificate chains to (a lab's, a
+    # mirror's), trusted besides the system roots for the pull. Empty: the
+    # system roots alone.
+    configMap: ""
+    # -- Its key.
+    key: ca.crt
   # -- Accept a guest image without a valid signature of a vm-manager
   # release. The artifact decides what every VM trusts (the UEFI db
   # certificate, the IPE policy, the sysexts) and what attestation accepts

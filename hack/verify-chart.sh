@@ -71,8 +71,8 @@ deployment | grep -q '^ *type: Recreate$' || fail "the Deployment must roll with
 deployment | grep -q 'automountServiceAccountToken: false' || fail "the ServiceAccount token must not be mounted"
 
 # The guest image: an init container pulls the artifact of the appVersion by
-# default, a tag or a digest when set, over plain HTTP for a lab registry;
-# off, no init container.
+# default, a tag or a digest when set, always over HTTPS (a private CA from a
+# ConfigMap for a lab registry or a mirror); off, no init container.
 # The init container's block of the rendered pod spec (from its name to its
 # volume mounts), so assertions cannot match the server container.
 initc() { deployment "$@" | sed -n '/^ *- name: guest-image$/,/^ *volumeMounts:$/p'; }
@@ -81,7 +81,17 @@ appversion=$(grep '^appVersion:' "$CHART/Chart.yaml" | cut -d: -f2 | tr -d ' "')
 initc | grep -qx " *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image:$appversion" || fail "guest image reference is not the appVersion's ($appversion)"
 initc --set guestImage.tag=1.2.3 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image:1.2.3' || fail "guestImage.tag is not used"
 initc --set guestImage.digest=sha256:0123 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image@sha256:0123' || fail "guestImage.digest is not used"
-initc --set guestImage.registry=agentlab-registry:5000 --set guestImage.repository=vm-manager-guest-image --set guestImage.plainHTTP=true | grep -qx ' *- --plain-http' || fail "guestImage.plainHTTP renders no --plain-http"
+# No plain HTTP: no flag renders, and the chart refuses the old value.
+if deployment | grep -q -- '--plain-http'; then
+  fail "the init container still reaches its registry over plain HTTP"
+fi
+if render --set guestImage.plainHTTP=true >/dev/null 2>&1; then
+  fail "the chart still takes guestImage.plainHTTP: there is no plain HTTP"
+fi
+# A registry under a private CA: the CA from a ConfigMap, mounted and passed.
+initc | grep -q -- '--registry-ca' && fail "a registry CA renders without guestImage.registryCA"
+initc --set guestImage.registryCA.configMap=lab-ca | grep -qx ' *- --registry-ca=/etc/vm-manager/registry-ca/ca.crt' || fail "guestImage.registryCA renders no --registry-ca"
+deployment --set guestImage.registryCA.configMap=lab-ca --set guestImage.registryCA.key=ca.pem | grep -A6 'name: registry-ca$' | grep -q 'key: ca.pem' || fail "guestImage.registryCA does not mount the ConfigMap's key"
 initc | grep -qx ' *- --image-dir=/var/lib/vm-manager/images' || fail "the init container pulls into another directory than the server reads"
 # The pull verifies the release's signature unless a lab opts out.
 if initc | grep -q -- '--allow-unsigned'; then

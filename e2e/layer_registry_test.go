@@ -8,14 +8,20 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
 	"log/slog"
 	"maps"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +32,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,15 +162,23 @@ func giantSwarmLayerKey(t *testing.T, image Image) layerKey {
 	return newLayerKey(t, keyPEM, certPEM)
 }
 
-// layerRegistry is the e2e host's plain-HTTP OCI registry. The guests reach
-// it through their network's NAT at the host's address and use it as a
-// mirror of gsoci (hostsTOML); it holds linux/amd64 copies of the images
-// under their gsoci paths, each signed with `vm-manager layers sign`'s
+// layerRegistry is the e2e host's OCI registry, over HTTPS under a test CA.
+// The guests reach it through their network's NAT at the host's address and
+// use it as a mirror of gsoci (files); it holds linux/amd64 copies of the
+// images under their gsoci paths, each signed with `vm-manager layers sign`'s
 // library. Nodes find the signatures through its referrers API, as they do
 // on gsoci (referrersAPI).
 type layerRegistry struct {
 	host string
 	tmp  string
+	// caPEM is the certificate of the test CA that signed the registry's
+	// TLS certificate; ca is its file. The registry serves HTTPS only, to
+	// vm-manager's library and to the nodes' containerd alike.
+	caPEM string
+	ca    string
+	// transport trusts the test CA alone: go-containerregistry's reads and
+	// pushes reach the registry over HTTPS with its certificate verified.
+	transport *http.Transport
 }
 
 // startLayerRegistry serves a registry with its blobs under dir for the rest
@@ -177,17 +192,74 @@ func startLayerRegistry(t *testing.T, dir string) *layerRegistry {
 	}
 	ln, err := net.Listen("tcp", ":0") // #nosec G102 -- the guests reach it through their NAT at the host's address
 	require.NoError(t, err)
+	addr := outboundAddress(t)
+	cert, caPEM := registryCertificate(t, addr)
+	r.caPEM = string(caPEM)
+	r.ca = filepath.Join(dir, "registry-ca.pem")
+	require.NoError(t, os.WriteFile(r.ca, caPEM, 0o600))
+	pool := x509.NewCertPool()
+	require.True(t, pool.AppendCertsFromPEM(caPEM), "the test CA's PEM")
+	r.transport = http.DefaultTransport.(*http.Transport).Clone()
+	r.transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	// HTTP/1.1 only: go-containerregistry's registry holds one lock while a
+	// blob PUT reads its body, so over HTTP/2 the uploads oras.Copy runs at
+	// once share one connection, the PUTs waiting for the lock leave their
+	// data unread in its flow-control window, and the PUT holding the lock
+	// never receives the rest of a large layer. HTTP/1.1 gives each upload a
+	// connection of its own.
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
 	srv := &http.Server{
 		Handler: referrersAPI(ggcrregistry.New(
 			ggcrregistry.WithBlobHandler(ggcrregistry.NewDiskBlobHandler(blobs)),
 			ggcrregistry.WithReferrersSupport(true),
 			ggcrregistry.Logger(log.New(io.Discard, "", 0)))),
 		ReadHeaderTimeout: 30 * time.Second,
+		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		Protocols:         &protocols,
 	}
-	go func() { _ = srv.Serve(ln) }()
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
 	t.Cleanup(func() { _ = srv.Close() })
-	r.host = net.JoinHostPort(outboundAddress(t), strconv.Itoa(ln.Addr().(*net.TCPAddr).Port))
+	r.host = net.JoinHostPort(addr, strconv.Itoa(ln.Addr().(*net.TCPAddr).Port))
 	return r
+}
+
+// registryCertificate makes a test CA and a TLS certificate it signs for
+// the registry at the IP address addr; it returns the certificate and the
+// CA's PEM.
+func registryCertificate(t *testing.T, addr string) (tls.Certificate, []byte) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	now := time.Now()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "vm-manager e2e layer registry CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	ip := net.ParseIP(addr)
+	require.NotNil(t, ip, "the registry address %q is no IP", addr)
+	leafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: addr},
+		IPAddresses:  []net.IP{ip},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, caCert, &key.PublicKey, caKey)
+	require.NoError(t, err)
+	return tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: key}, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
 }
 
 // outboundAddress is the host's address on its default route: a VM's
@@ -202,17 +274,24 @@ func outboundAddress(t *testing.T) string {
 	return conn.LocalAddr().(*net.UDPAddr).IP.String()
 }
 
-// hostsTOML points containerd's gsoci host at the registry, the only host
-// with the referrers capability: gsoci's referrers API would answer for the
-// mirrored manifests without their signatures.
-func (r *layerRegistry) hostsTOML() map[string]any {
-	return ignitionFile("/etc/containerd/certs.d/"+gsoci+"/hosts.toml", 0o644,
-		`server = "https://`+gsoci+`"
+// files are the nodes' containerd configuration for the registry:
+// hosts.toml points containerd's gsoci host at the registry, the only host
+// with the referrers capability (gsoci's referrers API would answer for the
+// mirrored manifests without their signatures), over HTTPS with the test
+// CA, whose certificate goes next to it.
+func (r *layerRegistry) files() []map[string]any {
+	dir := "/etc/containerd/certs.d/" + gsoci
+	return []map[string]any{
+		ignitionFile(dir+"/registry-ca.pem", 0o644, r.caPEM),
+		ignitionFile(dir+"/hosts.toml", 0o644,
+			`server = "https://`+gsoci+`"
 capabilities = ["pull", "resolve"]
 
-[host."http://`+r.host+`"]
+[host."https://`+r.host+`"]
   capabilities = ["pull", "resolve", "referrers"]
-`)
+  ca = "`+dir+`/registry-ca.pem"
+`),
+	}
 }
 
 // referrersPath matches the OCI referrers API.
@@ -267,10 +346,25 @@ func referrersAPI(next http.Handler) http.Handler {
 	})
 }
 
+// reference parses path (<repository>[:<tag>]) in the registry for
+// go-containerregistry, which reaches it with remoteOptions.
+func (r *layerRegistry) reference(t *testing.T, path string) name.Reference {
+	t.Helper()
+	ref, err := name.ParseReference(r.host + "/" + path)
+	require.NoError(t, err)
+	return ref
+}
+
+// remoteOptions are go-containerregistry's options for the registry: HTTPS
+// with the test CA, never plain HTTP.
+func (r *layerRegistry) remoteOptions(ctx context.Context) []remote.Option {
+	return []remote.Option{remote.WithContext(ctx), remote.WithTransport(r.transport)}
+}
+
 // repository opens path (<repository>[:<tag>]) in the registry.
 func (r *layerRegistry) repository(t *testing.T, path string) *orasremote.Repository {
 	t.Helper()
-	repo, err := registry.Repository(r.host+"/"+path, true)
+	repo, err := registry.Repository(r.host+"/"+path, registry.Options{CAFiles: []string{r.ca}})
 	require.NoError(t, err)
 	return repo
 }
@@ -286,11 +380,11 @@ func (r *layerRegistry) mirrorSigned(ctx context.Context, t *testing.T, refs []s
 	for _, ref := range refs {
 		path, ok := strings.CutPrefix(ref, gsoci+"/")
 		require.True(t, ok, "%s is not on %s", ref, gsoci)
-		src, err := registry.Repository(ref, false)
+		src, err := registry.Repository(ref, registry.Options{})
 		require.NoError(t, err)
 		tag := src.Reference.Reference
 		dst := r.repository(t, path)
-		desc, err := oras.Copy(ctx, src, tag, dst, tag, opts)
+		desc, err := copyImage(ctx, src, dst, tag, opts)
 		require.NoError(t, err, "copy %s", ref)
 		signed := r.sign(ctx, t, path, key)
 		all[ref] = signed
@@ -298,6 +392,44 @@ func (r *layerRegistry) mirrorSigned(ctx context.Context, t *testing.T, refs []s
 	}
 	t.Logf("layer registry: %d images mirrored and signed in %.1fs; layer_registry_seconds=%.1f", len(refs), time.Since(started).Seconds(), time.Since(started).Seconds())
 	return all
+}
+
+// mirrorCopyTimeout bounds one image's copy into the registry. A whole
+// mirror takes well under a minute, so a copy that runs this long is stuck.
+const mirrorCopyTimeout = 5 * time.Minute
+
+// copyImage copies tag from src to dst within mirrorCopyTimeout. A copy that
+// does not finish in time names the blobs it was still copying.
+func copyImage(ctx context.Context, src oras.ReadOnlyTarget, dst oras.Target, tag string, opts oras.CopyOptions) (ocispec.Descriptor, error) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, mirrorCopyTimeout)
+	defer cancel()
+	var mu sync.Mutex
+	inFlight := map[digest.Digest]ocispec.Descriptor{}
+	opts.PreCopy = func(_ context.Context, d ocispec.Descriptor) error {
+		mu.Lock()
+		defer mu.Unlock()
+		inFlight[d.Digest] = d
+		return nil
+	}
+	opts.PostCopy = func(_ context.Context, d ocispec.Descriptor) error {
+		mu.Lock()
+		defer mu.Unlock()
+		delete(inFlight, d.Digest)
+		return nil
+	}
+	desc, err := oras.Copy(ctx, src, tag, dst, tag, opts)
+	if err == nil || ctx.Err() == nil {
+		return desc, err
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	blobs := make([]string, 0, len(inFlight))
+	for _, d := range inFlight {
+		blobs = append(blobs, fmt.Sprintf("%s %s (%d bytes)", d.MediaType, d.Digest, d.Size))
+	}
+	slices.Sort(blobs)
+	return desc, fmt.Errorf("not copied after %s, still copying [%s]: %w", time.Since(started).Round(time.Second), strings.Join(blobs, "; "), err)
 }
 
 // sign signs path's single platform manifest with key.
@@ -384,9 +516,7 @@ type sharedLayer struct {
 //     key, on top of untrusted-key, signed with the untrusted key.
 func (r *layerRegistry) buildWorkloads(ctx context.Context, t *testing.T, sandboxSigned layersign.Signed, giantSwarm, installation, untrusted layerKey) workloads {
 	t.Helper()
-	sandbox, err := name.ParseReference(r.host+"/"+strings.TrimPrefix(sandboxImage, gsoci+"/"), name.Insecure)
-	require.NoError(t, err)
-	base, err := remote.Image(sandbox, remote.WithContext(ctx))
+	base, err := remote.Image(r.reference(t, strings.TrimPrefix(sandboxImage, gsoci+"/")), r.remoteOptions(ctx)...)
 	require.NoError(t, err, "the mirrored sandbox image")
 	w := workloads{
 		signed:   map[string]string{},
@@ -525,9 +655,8 @@ func (r *layerRegistry) pushWorkload(ctx context.Context, t *testing.T, base v1.
 		img, err = mutate.Config(img, *c)
 		require.NoError(t, err)
 	}
-	ref, err := name.ParseReference(r.host+"/"+workloadRepository+":"+tag, name.Insecure)
-	require.NoError(t, err)
-	require.NoError(t, remote.Write(ref, img, remote.WithContext(ctx)), "push %s", ref)
+	ref := r.reference(t, workloadRepository+":"+tag)
+	require.NoError(t, remote.Write(ref, img, r.remoteOptions(ctx)...), "push %s", ref)
 	return img
 }
 
