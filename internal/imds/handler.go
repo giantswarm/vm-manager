@@ -24,10 +24,12 @@ const (
 
 	// maxJSONBody bounds /attest/quote (event logs).
 	maxJSONBody = 8 << 20
-	// MaxReportBody bounds one /report upload of a guest; a systemd-report
-	// of a node is tens of KiB. A larger one is refused with 413 and counted
+	// MaxReportBody bounds one /report upload of a guest. A Kubernetes
+	// node's systemd-report passes 1 MiB at boot and grows with its pods;
+	// the per-VM series limit, not this bound, caps what reaches the
+	// metrics. A larger upload is refused with 413 and counted
 	// (ReportRejecter).
-	MaxReportBody = 1 << 20
+	MaxReportBody = 8 << 20
 
 	// userDataGatedBody is the one-line reason sent with the 503 while
 	// /user-data is locked. Ignition discards it; it is for people with curl.

@@ -27,7 +27,8 @@ contract for that path; `internal/metrics` documents the mapping in detail.
   through (the IMDS identifies the caller by its port on the network). A field named `vm`,
   `object` or `value` becomes `field_vm`, `field_object` or `field_value`.
 - **Grow without bound.**
-  - One upload is at most 1 MiB. A larger one is refused with 413 and counted in
+  - One upload is at most 8 MiB: a Kubernetes node's report passes 1 MiB at boot and grows with
+    its pods. A larger one is refused with 413 and counted in
     `vm_guest_reports_rejected_total{vm,reason="too_large"}`; an upload that is not JSON is
     refused with 400 and counted with `reason="invalid"`. Neither replaces the last report.
   - At most 1,000 series per VM are kept from one upload, the first ones in report order; the

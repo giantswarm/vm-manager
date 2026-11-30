@@ -380,7 +380,7 @@ Guest side, every entry of the guest's last `systemd-report upload` becomes a se
 `vm_guest_io_systemd_manager_unit_active_state_info{vm,object="systemd-networkd.service",value="active"} 1`,
 `io.systemd.Manager.NRestarts` is `vm_guest_io_systemd_manager_nrestarts_total{vm,object}`,
 the entry's `fields` are labels. Each upload replaces the previous one; an upload is at most
-1 MiB (larger ones are refused and counted in `vm_guest_reports_rejected_total{vm,reason}`), at
+8 MiB (larger ones are refused and counted in `vm_guest_reports_rejected_total{vm,reason}`), at
 most 1000 series are kept per VM (`--metrics-guest-series-limit` lowers it, nothing raises it),
 the rest are counted in `vm_guest_report_series_dropped_total{vm,reason}`, and a guest cannot
 write vm-manager's own series or another VM's `vm` label ([docs/guest-metrics.md](docs/guest-metrics.md));

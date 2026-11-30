@@ -938,7 +938,7 @@ components:
                 reports_rejected:
                   type: object
                   description: >-
-                    Uploads the IMDS refused, by reason: too_large (over 1 MiB), invalid (not JSON). Absent when none
+                    Uploads the IMDS refused, by reason: too_large (over 8 MiB), invalid (not JSON). Absent when none
                     was refused.
                   additionalProperties:
                     type: integer
