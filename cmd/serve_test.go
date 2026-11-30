@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,14 +24,40 @@ import (
 	"github.com/giantswarm/vm-manager/internal/images"
 	"github.com/giantswarm/vm-manager/internal/imds"
 	"github.com/giantswarm/vm-manager/internal/metrics"
+	"github.com/giantswarm/vm-manager/internal/runtime/seccomp"
 	"github.com/giantswarm/vm-manager/internal/vm"
 )
 
-// TestServeWiring runs serve the way CI does: a fresh state dir, no images,
-// no /dev/kvm and possibly no AF_VSOCK. Every component must come up, the
-// default network must exist, and cancelling the context must shut it all
-// down within a few seconds.
+// serveWiringHelperEnv makes TestServeWiringHelper the child that runs
+// serve: serve always installs its seccomp filter on its own process, so it
+// runs in a process of its own rather than this test binary.
+const serveWiringHelperEnv = "VM_MANAGER_TEST_SERVE_WIRING"
+
+// TestServeWiring runs TestServeWiringHelper in a child process. Where a
+// seccomp filter around this process already refuses AF_VSOCK (a CI
+// container under its runtime's default profile), serve refuses to start and
+// names it; everywhere else the wiring must hold.
 func TestServeWiring(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestServeWiringHelper$", "-test.v") // #nosec G204 G702 -- the test binary itself
+	cmd.Env = append(os.Environ(), serveWiringHelperEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if errors.Is(seccomp.CheckVsock(), seccomp.ErrVsockRefused) {
+		require.Error(t, err, "serve ran under a filter that refuses vsock:\n%s", out)
+		assert.Contains(t, string(out), seccomp.ErrVsockRefused.Error())
+		return
+	}
+	require.NoError(t, err, "%s", out)
+	assert.Contains(t, string(out), "--- PASS: TestServeWiringHelper")
+}
+
+// TestServeWiringHelper runs serve the way CI does: a fresh state dir, no
+// images, no /dev/kvm and possibly no AF_VSOCK in the kernel. Every component
+// must come up, the default network must exist, and cancelling the context
+// must shut it all down within a few seconds.
+func TestServeWiringHelper(t *testing.T) {
+	if os.Getenv(serveWiringHelperEnv) != "1" {
+		t.Skip("helper process for TestServeWiring")
+	}
 	// Unix socket paths below the state dir are length-limited; keep it short.
 	stateDir, err := os.MkdirTemp("", "vmm-serve")
 	require.NoError(t, err)
@@ -58,7 +86,7 @@ func TestServeWiring(t *testing.T) {
 	go func() { done <- runServe(ctx, o) }()
 
 	var nets []vm.NetworkInfo
-	require.Eventually(t, func() bool {
+	up := func() bool {
 		resp, err := http.Get("http://" + addr + api.Prefix + "/networks")
 		if err != nil {
 			return false
@@ -66,7 +94,17 @@ func TestServeWiring(t *testing.T) {
 		defer func() { _ = resp.Body.Close() }()
 		body, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode == http.StatusOK && json.Unmarshal(body, &nets) == nil && len(nets) == 1
-	}, 5*time.Second, 50*time.Millisecond, "serve did not come up")
+	}
+	for deadline := time.Now().Add(5 * time.Second); !up(); {
+		select {
+		case err := <-done:
+			t.Fatalf("serve stopped: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("serve did not come up")
+		}
+	}
 	assert.Less(t, time.Since(start), 5*time.Second, "startup")
 	assert.Equal(t, "default", nets[0].Spec.Name)
 	assert.Equal(t, "192.168.221.0/24", nets[0].Spec.CIDR)

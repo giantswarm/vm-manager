@@ -9,7 +9,7 @@ guestImage:
 # No device plugin: the kind node of the chart tests has no /dev/kvm, so the
 # plugin would never become ready and the Deployment's device request never
 # schedule. The pod still starts with the chart's unprivileged security
-# context and its own seccomp filter (--seccomp-filter refuses to start when
-# the filter is not in force), and reports the devices under `missing`.
+# context and its own seccomp filter (vm-manager refuses to start when the
+# filter is not in force), and reports the devices under `missing`.
 devicePlugin:
   enabled: false

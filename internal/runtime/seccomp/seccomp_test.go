@@ -213,6 +213,13 @@ func TestInstallHelper(t *testing.T) {
 		done <- probe()
 	}()
 	fmt.Println("other thread keyctl:", <-done)
+	fmt.Println("vsock check:", CheckVsock())
+	// A filter around vm-manager that refuses vsock, as the container
+	// runtime's default profile does: CheckVsock names it.
+	refuse, err := Compile([]Rule{{Nr: unix.SYS_SOCKET, Conds: []Cond{{Arg: 0, Op: OpEqual, Value: unix.AF_VSOCK}}, Action: ActionErrno(unix.EPERM)}}, ActionAllow)
+	require.NoError(t, err)
+	require.NoError(t, Install(refuse))
+	fmt.Println("vsock check under a refusing filter:", errors.Is(CheckVsock(), ErrVsockRefused))
 	status, _ := os.ReadFile("/proc/self/status")
 	for _, line := range strings.Split(string(status), "\n") {
 		if strings.HasPrefix(line, "Seccomp:") {
@@ -239,6 +246,10 @@ func TestInstall(t *testing.T) {
 	assert.Contains(t, string(out), "alg: operation not permitted")
 	assert.Contains(t, string(out), "other thread keyctl: operation not permitted")
 	assert.Contains(t, string(out), "Seccomp: 2")
+	assert.Contains(t, string(out), "vsock check under a refusing filter: true", "a filter around vm-manager that refuses vsock is named")
+	if !before {
+		assert.Contains(t, string(out), "vsock check: <nil>", "vm-manager's own filter leaves vsock open")
+	}
 	if strings.Contains(string(out), "keyctl before: <nil>") {
 		t.Log("keyctl answered before the filter and is refused after it")
 	} else {
