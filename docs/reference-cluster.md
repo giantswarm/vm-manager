@@ -10,7 +10,7 @@ each on the running cluster (`e2e/reference_cluster_test.go`).
 
 | Setting | kubeadm `ClusterConfiguration.apiServer` | Checked by the e2e |
 |---|---|---|
-| Anonymous requests only to the health endpoints | `extraArgs: authentication-config` with `anonymous.conditions` `/livez`, `/readyz`, `/healthz`, the file as an `extraVolume` | `/livez`, `/readyz`, `/healthz` answer 200 to a request without credentials; `/version`, `/api`, `/apis`, `/metrics`, `/openid/v1/jwks` and the health endpoints' sub-paths (`/livez/ping`, …) answer 401 |
+| Anonymous requests only to the health endpoints | `extraArgs: authentication-config` with `anonymous.conditions` `/livez`, `/readyz`, `/healthz`, the file as an `extraVolume` | `/livez`, `/readyz`, `/healthz` answer 200 to a request without credentials; `/version`, `/api`, `/apis`, `/metrics`, `/openid/v1/jwks`, kube-public's `cluster-info` ConfigMap and the health endpoints' sub-paths (`/livez/ping`, …) answer 401 |
 | An audit log | `audit-policy-file`, `audit-log-path`, the policy and the log directory as `extraVolumes` | creating a Secret is an audit event at `Metadata` level; its value appears nowhere in the log |
 | Secrets encrypted in etcd | `encryption-provider-config` with a `secretbox` key and no `identity` provider | etcd holds the Secret as `k8s:enc:secretbox:v1:key1:…`, not its value |
 | Pod Security admission | `admission-control-config-file`: `restricted` as the default for `enforce`, `audit` and `warn`, `kube-system` exempt | a pod without a `securityContext` in a namespace without a label is refused |
@@ -20,6 +20,17 @@ each on the running cluster (`e2e/reference_cluster_test.go`).
 `/livez` startup and liveness probes, its `/readyz` readiness probe) carry no credentials, so the API server
 never turns ready and is restarted. The anonymous authenticator's conditions, matched by exact path, admit
 those three paths and nothing else; a load balancer's health check uses the same paths.
+
+## Joining nodes
+
+A node joins with kubeadm's file discovery, `JoinConfiguration.discovery.file.kubeConfigPath` naming a
+kubeconfig among the KubeadmConfig's files: the API server's endpoint, the cluster CA and the bootstrap
+token as its user. Token discovery (`discovery.bootstrapToken` with `caCertHashes`) reads kube-public's
+`cluster-info` ConfigMap without credentials, which this API server refuses. With the file, kubeadm trusts
+the file's CA, reads `cluster-info` with the token (RBAC grants it to anonymous requests only, so the
+answer is 403 and kubeadm keeps the file's CA) and bootstraps the kubelet with the same token. The e2e
+writes the file with mode 0600 and checks that its CA has the hash `kubeadm token create
+--print-join-command` prints.
 
 The audit policy records who did what to which object: Secrets, ConfigMaps and token reviews at `Metadata`
 level (never a body), other writes at `Request` level, reads at `Metadata`, health checks not at all.

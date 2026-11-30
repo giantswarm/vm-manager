@@ -166,21 +166,18 @@ serverTLSBootstrap: true
 `
 
 // kubeadmJoinConfig is a worker's kubeadm config as a KubeadmConfig renders
-// it: bootstrap-token discovery against the control plane's IP with the CA
-// hash, and the same node registration as the control plane.
+// it: file discovery with discoveryKubeconfig (a KubeadmConfig file) and the
+// same node registration as the control plane.
 const kubeadmJoinConfig = `apiVersion: kubeadm.k8s.io/v1beta4
 kind: JoinConfiguration
 discovery:
-  bootstrapToken:
-    apiServerEndpoint: %[1]s
-    token: %[2]s
-    caCertHashes:
-    - %[3]s
+  file:
+    kubeConfigPath: ` + discoveryKubeconfigPath + `
 nodeRegistration:
-  criSocket: %[4]s
+  criSocket: %[1]s
   kubeletExtraArgs:
   - name: provider-id
-    value: %[5]s
+    value: %[2]s
 `
 
 // serverLine matches the cluster entry of a kubeconfig.
@@ -263,12 +260,16 @@ func TestKubernetesCluster(t *testing.T) {
 	t.Logf("cp_ready_seconds=%.1f kubeadm_init_seconds=%.1f boot_to_ready_seconds=%.1f", cpReady.Seconds(), initSeconds, cp.ReadyAt.Sub(*cp.BootedAt).Seconds())
 	approveServingCSR(ctx, t, cpg, cpg, controlPlaneName, cp.IP)
 
-	// Worker: a join token from the control plane, kubeadm join at boot.
+	// Worker: a join token from the control plane, kubeadm join at boot with
+	// a discovery file of the cluster CA and the token (discoveryKubeconfig).
 	join := parseJoinCommand(t, cpg.sh(ctx, "kubeadm token create --print-join-command --ttl 30m"))
 	assert.Equal(t, net.JoinHostPort(cp.IP, strconv.Itoa(apiServerPort)), join.endpoint, "the API server advertises the control plane VM's IP")
+	caPEM := cpg.sh(ctx, "cat /etc/kubernetes/pki/ca.crt") + "\n"
+	require.Equal(t, join.caCertHash, caCertHash(t, caPEM), "the CA in the worker's discovery file is the one kubeadm pins")
 	workerStarted := time.Now()
-	joinConfig := fmt.Sprintf(kubeadmJoinConfig, join.endpoint, join.token, join.caCertHash, containerdSocket, providerIDPrefix+workerName)
-	w := c.createNode(ctx, workerName, workerMiB, c.capiIgnition("join", joinConfig))
+	joinConfig := fmt.Sprintf(kubeadmJoinConfig, containerdSocket, providerIDPrefix+workerName)
+	discovery := fmt.Sprintf(discoveryKubeconfig, join.endpoint, base64.StdEncoding.EncodeToString([]byte(caPEM)), join.token)
+	w := c.createNode(ctx, workerName, workerMiB, c.capiIgnition("join", joinConfig, ignitionFile(discoveryKubeconfigPath, 0o600, discovery)))
 	wg := c.bootstrapped(ctx, w)
 	joinSeconds := kubeadmSeconds(ctx, wg)
 	waitClusterSettled(ctx, t, cpg, []string{controlPlaneName, workerName}, joinWithin)
@@ -575,8 +576,9 @@ func podsSettled(out string) bool {
 	return true
 }
 
-// joinCommand is what `kubeadm token create --print-join-command` prints,
-// the three values a JoinConfiguration needs.
+// joinCommand is what `kubeadm token create --print-join-command` prints:
+// the endpoint and token of the worker's discovery file, and the CA hash its
+// CA is checked against.
 type joinCommand struct {
 	endpoint, token, caCertHash string
 }

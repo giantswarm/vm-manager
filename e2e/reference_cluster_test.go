@@ -5,8 +5,10 @@ package e2e
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -114,6 +116,47 @@ plugins:
 	// kubelet to serve the signed certificate.
 	csrWithin = 4 * time.Minute
 )
+
+// discoveryKubeconfigPath is the worker's kubeadm discovery file.
+const discoveryKubeconfigPath = "/etc/kubernetes/discovery.conf"
+
+// discoveryKubeconfig is the worker's discovery file: the API server's
+// endpoint, the cluster CA and the bootstrap token as its user. Token
+// discovery (discovery.bootstrapToken) reads the kube-public cluster-info
+// ConfigMap without credentials, which the reference API server refuses
+// (401). With the file kubeadm trusts its CA, reads cluster-info with the
+// token (RBAC grants it to anonymous requests only, 403, which kubeadm takes
+// as "keep the file's CA") and bootstraps the kubelet with the same token.
+const discoveryKubeconfig = `apiVersion: v1
+kind: Config
+clusters:
+- name: kubernetes
+  cluster:
+    server: https://%[1]s
+    certificate-authority-data: %[2]s
+contexts:
+- name: tls-bootstrap
+  context:
+    cluster: kubernetes
+    user: tls-bootstrap
+current-context: tls-bootstrap
+users:
+- name: tls-bootstrap
+  user:
+    token: %[3]s
+`
+
+// caCertHash is kubeadm's CA certificate hash (--discovery-token-ca-cert-hash)
+// of a PEM certificate: sha256 of its SubjectPublicKeyInfo.
+func caCertHash(t *testing.T, caPEM string) string {
+	t.Helper()
+	block, _ := pem.Decode([]byte(caPEM))
+	require.NotNil(t, block, "a PEM block in the cluster CA")
+	cert, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
 
 // controlPlaneFiles are the API server's authentication, audit policy,
 // encryption and admission configuration, written by Ignition before kubeadm init, with a
@@ -241,7 +284,8 @@ func assertReferenceCluster(ctx context.Context, t *testing.T, cp *guest, cpIP s
 	anonymous := func(path string) string {
 		return cp.sh(ctx, "curl -s --max-time 10 -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt 'https://"+cpIP+":6443"+path+"'")
 	}
-	for _, path := range []string{"/version", "/api", "/apis", "/metrics", "/livez/ping", "/readyz/etcd", "/healthz/log", "/openid/v1/jwks"} {
+	for _, path := range []string{"/version", "/api", "/apis", "/metrics", "/livez/ping", "/readyz/etcd", "/healthz/log", "/openid/v1/jwks",
+		"/api/v1/namespaces/kube-public/configmaps/cluster-info"} {
 		assert.Equal(t, "401", anonymous(path), "an anonymous GET %s", path)
 	}
 	for _, path := range []string{"/livez", "/readyz", "/healthz"} {
