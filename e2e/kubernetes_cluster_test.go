@@ -96,7 +96,12 @@ const (
 // of Cilium's cluster pool, SANs so the host can use the admin kubeconfig
 // through forward_port, the CRI socket of the sysext's containerd, the
 // providerID as a kubelet flag and the systemd cgroup driver containerd.toml
-// is configured for.
+// is configured for. The API server and kubelet settings beyond kubeadm's
+// defaults are the reference cluster's (docs/reference-cluster.md,
+// e2e/reference_cluster_test.go): anonymous requests only to the health
+// endpoints the kubelet probes, an audit log,
+// Secrets encrypted in etcd, Pod Security admission, kubelet serving
+// certificates of the cluster CA that the API server verifies.
 const kubeadmInitConfig = `apiVersion: kubeadm.k8s.io/v1beta4
 kind: InitConfiguration
 nodeRegistration:
@@ -115,28 +120,64 @@ apiServer:
   certSANs:
   - 127.0.0.1
   - localhost
+  extraArgs:
+  - name: authentication-config
+    value: ` + authenticationConfigPath + `
+  - name: audit-policy-file
+    value: ` + auditPolicyPath + `
+  - name: audit-log-path
+    value: ` + auditLogPath + `
+  - name: encryption-provider-config
+    value: ` + encryptionConfigPath + `
+  - name: admission-control-config-file
+    value: ` + admissionConfigPath + `
+  - name: kubelet-certificate-authority
+    value: /etc/kubernetes/pki/ca.crt
+  extraVolumes:
+  - name: authentication
+    hostPath: /etc/kubernetes/authentication
+    mountPath: /etc/kubernetes/authentication
+    readOnly: true
+    pathType: DirectoryOrCreate
+  - name: audit-policy
+    hostPath: /etc/kubernetes/audit
+    mountPath: /etc/kubernetes/audit
+    readOnly: true
+    pathType: DirectoryOrCreate
+  - name: audit-log
+    hostPath: /var/log/kubernetes/audit
+    mountPath: /var/log/kubernetes/audit
+    pathType: DirectoryOrCreate
+  - name: encryption
+    hostPath: /etc/kubernetes/encryption
+    mountPath: /etc/kubernetes/encryption
+    readOnly: true
+    pathType: DirectoryOrCreate
+  - name: admission
+    hostPath: /etc/kubernetes/admission
+    mountPath: /etc/kubernetes/admission
+    readOnly: true
+    pathType: DirectoryOrCreate
 ---
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 cgroupDriver: systemd
+serverTLSBootstrap: true
 `
 
 // kubeadmJoinConfig is a worker's kubeadm config as a KubeadmConfig renders
-// it: bootstrap-token discovery against the control plane's IP with the CA
-// hash, and the same node registration as the control plane.
+// it: file discovery with discoveryKubeconfig (a KubeadmConfig file) and the
+// same node registration as the control plane.
 const kubeadmJoinConfig = `apiVersion: kubeadm.k8s.io/v1beta4
 kind: JoinConfiguration
 discovery:
-  bootstrapToken:
-    apiServerEndpoint: %[1]s
-    token: %[2]s
-    caCertHashes:
-    - %[3]s
+  file:
+    kubeConfigPath: ` + discoveryKubeconfigPath + `
 nodeRegistration:
-  criSocket: %[4]s
+  criSocket: %[1]s
   kubeletExtraArgs:
   - name: provider-id
-    value: %[5]s
+    value: %[2]s
 `
 
 // serverLine matches the cluster entry of a kubeconfig.
@@ -209,7 +250,7 @@ func TestKubernetesCluster(t *testing.T) {
 	// Control plane: kubeadm init at boot, then the CNI from inside.
 	cpStarted := time.Now()
 	initConfig := fmt.Sprintf(kubeadmInitConfig, containerdSocket, providerIDPrefix+controlPlaneName, version, podCIDR)
-	cp := c.createNode(ctx, controlPlaneName, controlPlaneMiB, c.capiIgnition("init", initConfig))
+	cp := c.createNode(ctx, controlPlaneName, controlPlaneMiB, c.capiIgnition("init", initConfig, controlPlaneFiles(t)...))
 	cpg := c.bootstrapped(ctx, cp)
 	initSeconds := kubeadmSeconds(ctx, cpg)
 	applyCilium(ctx, t, cpg, cilium)
@@ -217,19 +258,25 @@ func TestKubernetesCluster(t *testing.T) {
 	cpReady := time.Since(cpStarted)
 	cp = waitFor(ctx, t, m, cp.ID, readyAfterBootstrap, "ready after kubeadm init", func(v vm.VM) bool { return v.State == vm.StateReady })
 	t.Logf("cp_ready_seconds=%.1f kubeadm_init_seconds=%.1f boot_to_ready_seconds=%.1f", cpReady.Seconds(), initSeconds, cp.ReadyAt.Sub(*cp.BootedAt).Seconds())
+	approveServingCSR(ctx, t, cpg, cpg, controlPlaneName, cp.IP)
 
-	// Worker: a join token from the control plane, kubeadm join at boot.
+	// Worker: a join token from the control plane, kubeadm join at boot with
+	// a discovery file of the cluster CA and the token (discoveryKubeconfig).
 	join := parseJoinCommand(t, cpg.sh(ctx, "kubeadm token create --print-join-command --ttl 30m"))
 	assert.Equal(t, net.JoinHostPort(cp.IP, strconv.Itoa(apiServerPort)), join.endpoint, "the API server advertises the control plane VM's IP")
+	caPEM := cpg.sh(ctx, "cat /etc/kubernetes/pki/ca.crt") + "\n"
+	require.Equal(t, join.caCertHash, caCertHash(t, caPEM), "the CA in the worker's discovery file is the one kubeadm pins")
 	workerStarted := time.Now()
-	joinConfig := fmt.Sprintf(kubeadmJoinConfig, join.endpoint, join.token, join.caCertHash, containerdSocket, providerIDPrefix+workerName)
-	w := c.createNode(ctx, workerName, workerMiB, c.capiIgnition("join", joinConfig))
+	joinConfig := fmt.Sprintf(kubeadmJoinConfig, containerdSocket, providerIDPrefix+workerName)
+	discovery := fmt.Sprintf(discoveryKubeconfig, join.endpoint, base64.StdEncoding.EncodeToString([]byte(caPEM)), join.token)
+	w := c.createNode(ctx, workerName, workerMiB, c.capiIgnition("join", joinConfig, ignitionFile(discoveryKubeconfigPath, 0o600, discovery)))
 	wg := c.bootstrapped(ctx, w)
 	joinSeconds := kubeadmSeconds(ctx, wg)
 	waitClusterSettled(ctx, t, cpg, []string{controlPlaneName, workerName}, joinWithin)
 	workerJoin := time.Since(workerStarted)
 	w = waitFor(ctx, t, m, w.ID, readyAfterBootstrap, "ready after kubeadm join", func(v vm.VM) bool { return v.State == vm.StateReady })
 	t.Logf("worker_join_seconds=%.1f kubeadm_join_seconds=%.1f boot_to_ready_seconds=%.1f", workerJoin.Seconds(), joinSeconds, w.ReadyAt.Sub(*w.BootedAt).Seconds())
+	approveServingCSR(ctx, t, cpg, wg, workerName, w.IP)
 
 	// The host: the admin kubeconfig through forward_port.
 	var fwd api.ForwardResponse
@@ -242,10 +289,13 @@ func TestKubernetesCluster(t *testing.T) {
 	assertNodeHealthy(ctx, t, wg, workerName)
 	assertGuestNetworkSurface(ctx, t, wg)
 	assertPodNetwork(ctx, t, map[string]*guest{controlPlaneName: cpg, workerName: wg})
+	lowerDefaultToBaseline(ctx, t, cpg)
 	assertWorkloads(ctx, t, cpg, wg, loads)
 	assertIMDSRefusesPods(ctx, t, wg)
 	assertLayerOnlyExecutes(ctx, t, wg)
 	assertExecRoutes(ctx, t, cpg, wg, execRoutes)
+	assertReferenceCluster(ctx, t, cpg, cp.IP)
+	assertDefaultDeny(ctx, t, cpg, wg)
 	assertReport(ctx, t, m, cp.ID)
 
 	c.teardown()
@@ -401,7 +451,7 @@ func (c *cluster) teardown() {
 // vm-kubernetes.service, which pulls and merges the sysext that brings
 // kubeadm, containerd and kubelet (docs/design.md, boot flow step 7); CAPI
 // users add that line through additionalConfig.
-func (c *cluster) capiIgnition(command, kubeadmConfig string) string {
+func (c *cluster) capiIgnition(command, kubeadmConfig string, files ...map[string]any) string {
 	t := c.t
 	t.Helper()
 	script := "#!/bin/bash\nset -e\n" +
@@ -421,7 +471,7 @@ func (c *cluster) capiIgnition(command, kubeadmConfig string) string {
 		"storage": map[string]any{"files": append([]map[string]any{
 			ignitionFile(kubeadmConfigPath, 0o640, kubeadmConfig),
 			ignitionFile(kubeadmScriptPath, 0o700, script),
-		}, c.files...)},
+		}, append(c.files, files...)...)},
 		"systemd": map[string]any{
 			"units": []map[string]any{{"name": kubeadmUnit, "enabled": true, "contents": unit}},
 		},
@@ -526,8 +576,9 @@ func podsSettled(out string) bool {
 	return true
 }
 
-// joinCommand is what `kubeadm token create --print-join-command` prints,
-// the three values a JoinConfiguration needs.
+// joinCommand is what `kubeadm token create --print-join-command` prints:
+// the endpoint and token of the worker's discovery file, and the CA hash its
+// CA is checked against.
 type joinCommand struct {
 	endpoint, token, caCertHash string
 }

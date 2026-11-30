@@ -474,9 +474,10 @@ control plane `InitConfiguration` (`nodeRegistration.criSocket:
 unix:///run/containerd/containerd.sock`, `kubeletExtraArgs: [{name: provider-id, value:
 giantswarm-vm://cp-1}]`), `ClusterConfiguration` (`kubernetesVersion`, `imageRepository:
 gsoci.azurecr.io/giantswarm`, `networking.podSubnet: 10.244.0.0/16`, the SANs above) and `KubeletConfiguration` (`cgroupDriver: systemd`); for
-the worker `JoinConfiguration` with `discovery.bootstrapToken` (`apiServerEndpoint:
-<cp ip>:6443`, the token and `caCertHashes` from `kubeadm token create
---print-join-command` on the control plane) and the same `nodeRegistration`. Measured on
+the worker `JoinConfiguration` with `discovery.file` (a kubeconfig of `<cp ip>:6443`, the
+cluster CA and the token from `kubeadm token create --print-join-command` on the control
+plane, since the API server answers no `cluster-info` request without credentials;
+docs/reference-cluster.md "Joining nodes") and the same `nodeRegistration`. Measured on
 the hosted e2e runner, on the IPE image with Cilium and every image signed: the control plane
 is Ready with every pod running 93 to 125 s after its `create_vm` (kubeadm init 17 to 24 s,
 installed boot to `READY=1` 34 to 48 s); the worker is Ready 71 to 121 s after its
