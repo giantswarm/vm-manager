@@ -1,15 +1,10 @@
-# Values for the chart tests on the ATS kind cluster (execute-chart-tests):
-# the guest image fetch is off — a branch build publishes no guest image
-# artifact, releases do — so the pod starts with an empty image directory,
-# which the smoke tolerates (readiness does not depend on an image; see
-# .ats/main.yaml). OAuth and the muster registration stay off: no identity
-# provider and no muster on the bare cluster.
+# Values for the chart smoke on a KVM runner (.github/workflows/chart.yml,
+# job smoke): a kind cluster whose node has the runner's /dev/kvm and
+# /dev/vhost-vsock, the image built from the branch, the device plugin and
+# vm-manager's own seccomp filter as everywhere. The guest image fetch is off:
+# a branch build publishes no guest image artifact, releases do, so the pod
+# starts with an empty image directory (readiness does not depend on an
+# image). OAuth and the muster registration stay off: no identity provider and
+# no muster on the bare cluster.
 guestImage:
-  enabled: false
-# No device plugin: the kind node of the chart tests has no /dev/kvm, so the
-# plugin would never become ready and the Deployment's device request never
-# schedule. The pod still starts with the chart's unprivileged security
-# context and its own seccomp filter (vm-manager refuses to start when the
-# filter is not in force), and reports the devices under `missing`.
-devicePlugin:
   enabled: false

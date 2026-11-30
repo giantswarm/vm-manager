@@ -317,9 +317,16 @@ What the chart renders, and why:
   `giantswarm.io/kvm` while the node has `/dev/kvm` and `/dev/vhost-vsock`, and hands both
   to the pod that requests it, admitted by the device cgroup. The chart's only node paths:
   the kubelet's `/var/lib/kubelet/device-plugins` and the two device nodes (seen for its
-  health check, never opened), as root without any capability. `devicePlugin.enabled:
-  false` drops it and the device request (a pod without the devices then reports them
-  under `missing`).
+  health check, never opened), as root without any capability. It is not optional, and
+  the Deployment always requests one `giantswarm.io/kvm`. A rollout starts the new plugin
+  before the old one stops (`maxSurge: 1`, `maxUnavailable: 0`), each on a socket named
+  after its pod, so the kubelet moves the resource to the new registration and never
+  rejects a vm-manager pod admitted meanwhile for unhealthy devices. A node restart is
+  the kubelet's own case: it re-admits the pods it had before any plugin registers again,
+  so the vm-manager pod that ran there ends `Failed` (`UnexpectedAdmissionError`) and its
+  ReplicaSet starts a new one once the plugin is back, without intervention, as for every
+  device plugin resource; the `Failed` pod object stays until it is deleted or the
+  control plane's terminated-pod garbage collection removes it.
 - vm-manager runs as root in the pod, so QEMU and swtpm of each VM run as a user of
   their own (`--vm-uid-base`, default 0x70000000: one uid per VM, then one group per
   network), with no capability and QEMU under its `-sandbox`. A guest that takes over its

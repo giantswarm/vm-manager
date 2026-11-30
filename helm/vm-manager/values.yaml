@@ -312,16 +312,15 @@ securityContext:  # @schema additionalProperties: true
   seccompProfile:
     type: Unconfined
 
+# `vm-manager device-plugin` always runs as a DaemonSet on the nodes the
+# Deployment may run on (nodeSelector, affinity, tolerations): a kubelet device
+# plugin advertising the extended resource giantswarm.io/kvm while the node
+# has /dev/kvm and /dev/vhost-vsock, which the Deployment always requests. It
+# mounts the kubelet's device plugin directory and the two device nodes (for
+# its health check) from the node and runs as root without any capability. A
+# rollout starts the new plugin before the old one stops, each on a socket of
+# its own, so the resource stays healthy for pods admitted meanwhile.
 devicePlugin:
-  # -- Run `vm-manager device-plugin` as a DaemonSet on the nodes the
-  # Deployment may run on (nodeSelector, affinity, tolerations): a kubelet
-  # device plugin advertising the extended resource giantswarm.io/kvm while
-  # the node has /dev/kvm and /dev/vhost-vsock, which the Deployment requests.
-  # It mounts the kubelet's device plugin directory and the two device nodes
-  # (for its health check) from the node and runs as root without any
-  # capability. Off, the Deployment requests no device and needs another way
-  # to them (a privileged securityContext).
-  enabled: true
   # -- How many pods of a node may hold the devices at once.
   count: 10
   # -- Resources of the device plugin.

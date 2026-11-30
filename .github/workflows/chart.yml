@@ -1,12 +1,15 @@
 name: chart
 
-# The offline chart checks on every change: the chart lints and its render
+# The chart checks on every change. Offline: the chart lints and its render
 # assertions hold (hack/verify-chart.sh — the rules the templates encode that
-# helm lint and the values schema cannot check). values.schema.json and the
-# chart README are kept current by the generated pre-commit hooks; the install
-# smoke is the ATS job of the generated CircleCI pipeline
-# (execute-chart-tests, .ats/main.yaml); what the chart does on a KVM node with
-# the platform's identity is proven in agentlab (docs/development.md).
+# helm lint and the values schema cannot check). On a KVM node: the chart
+# installs on a kind cluster of a runner with nested virtualization, the device
+# plugin advertises giantswarm.io/kvm, the pod becomes Ready under its own
+# seccomp filter, and an upgrade that rolls the plugin and the pod together
+# rejects no pod (smoke). values.schema.json and the chart README are kept
+# current by the generated pre-commit hooks; what the chart does with the
+# platform's identity — the fetched image, a VM booted and attested — is
+# proven in agentlab (docs/development.md).
 
 on:
   pull_request:
@@ -33,3 +36,77 @@ jobs:
           version: v3.22.1
       - run: make helm-lint
       - run: make helm-verify
+
+  smoke:
+    name: install on a KVM node
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      CLUSTER: chart-smoke
+      NS: agent-platform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.22.1
+
+      - name: Enable KVM and vhost-vsock
+        # The kind node is a privileged container: it sees the runner's
+        # device nodes, and the device plugin finds them there.
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo modprobe vhost_vsock
+          ls -l /dev/kvm /dev/vhost-vsock
+
+      - name: Build the image of this branch
+        run: |
+          make docker-build TAG=vm-manager:smoke
+          # A second tag of the same image, for the upgrade that rolls both
+          # workloads.
+          docker tag vm-manager:smoke vm-manager:smoke2
+
+      - name: Create the kind cluster
+        run: |
+          go install sigs.k8s.io/kind@v0.33.0
+          kind create cluster --name "$CLUSTER" --image gsoci.azurecr.io/giantswarm/kind-node:v1.37.0 --wait 120s
+          kind load docker-image vm-manager:smoke vm-manager:smoke2 --name "$CLUSTER"
+
+      - name: Install the chart
+        run: |
+          helm install vm-manager helm/vm-manager -n "$NS" --create-namespace -f tests/test-values.yaml \
+            --set image.registry=docker.io --set image.repository=library/vm-manager --set image.tag=smoke \
+            --set image.pullPolicy=Never --wait --timeout 5m
+
+      - name: The device plugin, the pod and its filter
+        run: |
+          kvm=$(kubectl get node -o jsonpath='{.items[0].status.allocatable.giantswarm\.io/kvm}')
+          test "$kvm" = 10 || { echo "the node advertises giantswarm.io/kvm=$kvm, want 10"; exit 1; }
+          kubectl -n "$NS" logs ds/vm-manager-device-plugin | grep 'device plugin registered with the kubelet'
+          kubectl -n "$NS" logs deploy/vm-manager | grep 'seccomp filter in force'
+
+      - name: An upgrade that rolls the plugin and the pod together
+        # The new plugin registers before the old one stops: no pod is
+        # rejected for unhealthy devices during the rollout.
+        run: |
+          helm upgrade vm-manager helm/vm-manager -n "$NS" -f tests/test-values.yaml \
+            --set image.registry=docker.io --set image.repository=library/vm-manager --set image.tag=smoke2 \
+            --set image.pullPolicy=Never --wait --timeout 5m
+          failed=$(kubectl -n "$NS" get pods --field-selector=status.phase=Failed -o name)
+          if [ -n "$failed" ]; then
+            echo "pods rejected during the rollout:"; kubectl -n "$NS" get pods -o wide
+            kubectl -n "$NS" get pods --field-selector=status.phase=Failed -o jsonpath='{range .items[*]}{.metadata.name}: {.status.reason} {.status.message}{"\n"}{end}'
+            exit 1
+          fi
+
+      - name: State on failure
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl -n "$NS" describe pods || true
+          kubectl -n "$NS" logs deploy/vm-manager --all-containers || true
+          kubectl -n "$NS" logs ds/vm-manager-device-plugin || true
