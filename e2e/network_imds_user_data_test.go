@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -102,11 +103,21 @@ func assertNoUserDataOnHost(t *testing.T, srv *server, v vm.VM, userData string)
 	require.NoError(t, err)
 	defer func() { _ = root.Close() }()
 	files := root.FS()
+	// vm-manager keeps writing the directory while the walk reads it: vm.json
+	// and the UEFI variable store are replaced through a dot-prefixed temp
+	// file renamed into place. A file that vanishes under the walk is no
+	// finding: what it held is read under its final name, which sorts after it.
 	err = fs.WalkDir(files, ".", func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil || !d.Type().IsRegular() {
 			return err
 		}
 		b, err := fs.ReadFile(files, path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
