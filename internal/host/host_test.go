@@ -47,6 +47,7 @@ func (f fakeRunner) with(more fakeRunner) fakeRunner {
 
 var allTools = fakeRunner{
 	QEMUBinary:  "QEMU emulator version 11.1.1\nCopyright (c) 2003-2025 Fabrice Bellard and the QEMU Project developers\n",
+	VsockBinary: "vhost-device-vsock 0.3.0",
 	SwtpmBinary: "TPM emulator version 0.10.2, Copyright (c) 2014-2022 IBM Corp. and others\n",
 	"systemctl": "systemd 261 (261.3-1-arch)\n+PAM +AUDIT -SELINUX\n",
 }
@@ -88,7 +89,6 @@ func fullHost(t *testing.T) string {
 	t.Helper()
 	return fixture(t, map[string]string{
 		"dev/kvm":                                      "",
-		"dev/vhost-vsock":                              "",
 		"proc/sys/kernel/osrelease":                    "7.2.4-arch1-2\n",
 		"proc/meminfo":                                 "MemTotal:       65536000 kB\nMemFree:        1000 kB\n",
 		"usr/share/edk2/x64/OVMF_CODE.4m.fd":           "fw",
@@ -119,7 +119,7 @@ func TestGet(t *testing.T) {
 				assert.Positive(t, info.CPUs)
 				assert.NotEmpty(t, info.Hostname)
 				assert.Equal(t, Device{Path: KVMDevice, Accessible: true}, info.KVM)
-				assert.Equal(t, Device{Path: VsockDevice, Accessible: true}, info.VhostVsock)
+				assert.Equal(t, Tool{Found: true, Version: "0.3.0"}, info.Vsock)
 				assert.Equal(t, Tool{Found: true, Version: "11.1.1"}, info.QEMU)
 				assert.Equal(t, Tool{Found: true, Version: "0.10.2"}, info.Swtpm, "trailing comma dropped")
 				assert.Equal(t, Tool{Found: true, Version: "261"}, info.Systemd)
@@ -137,7 +137,7 @@ func TestGet(t *testing.T) {
 			runner: fakeRunner{},
 			check: func(t *testing.T, info *Info) {
 				assert.False(t, info.Ready)
-				assert.Equal(t, []string{KVMDevice, VsockDevice, QEMUBinary, SwtpmBinary, "OVMF code image " + archOVMF}, info.Missing)
+				assert.Equal(t, []string{KVMDevice, VsockBinary, QEMUBinary, SwtpmBinary, "OVMF code image " + archOVMF}, info.Missing)
 				assert.Empty(t, info.OVMFCode)
 				assert.Nil(t, info.Firmware)
 				assert.Equal(t, "", info.Kernel)
@@ -153,6 +153,7 @@ func TestGet(t *testing.T) {
 			root: fullHost,
 			runner: fakeRunner{
 				QEMUBinary:  allTools[QEMUBinary],
+				VsockBinary: allTools[VsockBinary],
 				"systemctl": allTools["systemctl"],
 			},
 			check: func(t *testing.T, info *Info) {
@@ -165,7 +166,6 @@ func TestGet(t *testing.T) {
 			root: func(t *testing.T) string {
 				return fixture(t, map[string]string{
 					"dev/kvm":                      "",
-					"dev/vhost-vsock":              "",
 					ubuntuOVMF[1:]:                 "fw",
 					ubuntuSecbootOVMF[1:]:          "secboot fw",
 					StorageProviderDir[1:] + "/fs": "",

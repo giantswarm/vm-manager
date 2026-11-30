@@ -344,11 +344,11 @@ func (i *Instance) connectQMP(ctx context.Context, timeout time.Duration) (*QMP,
 		}
 		select {
 		case <-i.exited:
-			return nil, fmt.Errorf("qemu exited during start (%s): %s", i.status(), i.stderr)
+			return nil, fmt.Errorf("qemu exited during start (%s): %s", i.status(), i.Stderr())
 		case <-ctx.Done():
 			return nil, fmt.Errorf("qemu start: %w", ctx.Err())
 		case <-deadline.C:
-			return nil, fmt.Errorf("qemu QMP at %s did not answer within %s: %w (%s)", i.spec.QMPSocket, timeout, err, i.stderr)
+			return nil, fmt.Errorf("qemu QMP at %s did not answer within %s: %w (%s)", i.spec.QMPSocket, timeout, err, i.Stderr())
 		case <-time.After(qmpPoll):
 		}
 	}

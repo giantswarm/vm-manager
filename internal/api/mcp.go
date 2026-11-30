@@ -168,7 +168,7 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 		hintRead), t.getInfo)
 	s.AddTool(newTool(ToolGetHost,
 		"Report whether this KVM host can run VMs (ready, missing prerequisites) and its capabilities. Call it before create_vm.",
-		"Also the hostname, kernel, CPUs and memory; access to /dev/kvm and /dev/vhost-vsock; the qemu, swtpm and systemd versions; "+
+		"Also the hostname, kernel, CPUs and memory; access to /dev/kvm; the QEMU, vhost-device-vsock, swtpm and systemd versions; "+
 			"the storage providers; and the OVMF firmware VMs boot with, whose build golden PCR values must have been recorded with.",
 		hintRead), t.getHost)
 	s.AddTool(newTool(ToolListImages,
@@ -227,7 +227,7 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 		hintDestructive, nameArg), t.deleteNetwork)
 	s.AddTool(newTool(ToolCreateVM,
 		"Create a VM from a catalog image: install it on a fresh disk and boot it; user_data is served once attestation passed.",
-		"It allocates a disk on the storage provider, a vTPM, a network lease and a vsock id. "+
+		"It allocates a disk, vTPM, network lease and private vsock backend. "+
 			"Call get_host, list_images and create_network (or list_networks) first. "+
 			fmt.Sprintf("With user_data, use a network of your own: the shared %s network refuses it. ", defaultNetwork)+
 			"wait_for ready (the default) blocks until the guest is up, up to the install and boot timeouts; none returns at once and get_vm follows the progress. "+

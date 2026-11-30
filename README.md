@@ -51,7 +51,7 @@ The same operations are exposed twice from one process:
 
 Both surfaces call the same service and return the same JSON. On the platform vm-manager
 is a **pod**, like its siblings: the [Helm chart](helm/vm-manager) runs it privileged on
-a KVM node with `/dev/kvm` and `/dev/vhost-vsock` from the node, QEMU and swtpm as its
+a KVM node with `/dev/kvm` from the node, QEMU, swtpm and vhost-device-vsock as its
 children, the image directory mounted from a claim or a node path, OAuth against the
 platform identity, and registers it with muster through its own `MCPServer` CR carrying
 the `agent-platform.giantswarm.io/tool-group: agent-platform` label. The
@@ -69,7 +69,7 @@ Design decisions and their reasons are in [docs/design.md](docs/design.md), the 
 | Operation | REST | MCP tool | Writes |
 |---|---|---|---|
 | This server's build (release version, commit, build time) and the names of its tools | — | `get_info` | no |
-| Host capabilities: kernel, CPUs, memory, `/dev/kvm`, `/dev/vhost-vsock`, qemu / swtpm / systemd versions, OVMF image and its build, storage providers, `ready` + `missing` | `GET /api/v1/host` | `get_host` | no |
+| Host capabilities: kernel, CPUs, memory, `/dev/kvm`, QEMU / swtpm / vhost-device-vsock / systemd versions, OVMF image and its build, storage providers, `ready` + `missing` | `GET /api/v1/host` | `get_host` | no |
 | List the bootable images (id, version, UKI, disk, Kubernetes sysext versions, PCR policy) | `GET /api/v1/images` | `list_images` | no |
 | Describe one image (`<id>_<version>` or bare id = newest) | `GET /api/v1/images/{ref}` | `get_image` | no |
 | List the virtual networks with gateway and leases | `GET /api/v1/networks` | `list_networks` | no |
@@ -105,7 +105,7 @@ reads them (`make tools-doc` regenerates it).
 
 A VM needs a network: `create_network`, or the network named `default` that `serve`
 creates at startup from `--network-subnet`. `create_vm` allocates a disk on the storage
-provider, a vTPM, a lease (MAC and IP are fixed for the VM's life) and a vsock id, then
+provider, a vTPM, a lease (MAC and IP are fixed for the VM's life) and a private vsock backend, then
 runs two boots:
 
 | State | What happens |
@@ -357,7 +357,7 @@ host alias translates to the host's `127.0.0.1` and is **off by default**
 attested yet. In the other direction `forward_port` binds a `127.0.0.1:<port>` on the host
 and proxies it to the guest's port (6443 for `kubectl`); a forward lives until the VM is
 deleted. `exec_vm` does not use the network: the guest's sshd listens on AF_VSOCK only, and
-vm-manager dials it on the VM's vsock CID, which no other VM or pod can answer for. Expect hundreds
+vm-manager connects through the VM's private `run/vsock.sock` and requests guest port 22. Expect hundreds
 of Mbit/s, IPv4 only, no UDP or ICMP from the host into the network; a kernel tap/bridge
 backend behind the same interface is a listed follow-up.
 
@@ -439,7 +439,6 @@ Every flag has an environment fallback named in `vm-manager serve --help`; flags
 | `--boot-timeout` | `VM_MANAGER_BOOT_TIMEOUT` | `4m` | `READY=1` ceiling, then `running`; raise it when user-data runs `kubeadm init` with image pulls |
 | `--stop-timeout` | `VM_MANAGER_STOP_TIMEOUT` | `30s` | graceful power-down before SIGKILL, also on shutdown |
 | `--ovmf-code`, `--ovmf-vars` | `VM_MANAGER_OVMF_CODE`, `VM_MANAGER_OVMF_VARS` | first pair found: `/usr/share/edk2/x64/OVMF_CODE.4m.fd`, `/usr/share/OVMF/OVMF_CODE_4M.fd`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd` | firmware code image and variable store template (copied per VM) |
-| `--notify-port` | `VM_MANAGER_NOTIFY_PORT` | `0` (kernel picks) | vsock port for the guests' `READY=1` |
 | `--attestation` | `VM_MANAGER_ATTESTATION` | `verify` | `verify` or `noop` |
 | `--attestation-learn-golden` | `VM_MANAGER_ATTESTATION_LEARN_GOLDEN` | `false` | bring-up only, see [Attestation](#attestation) |
 | `--metrics-enabled`, `--metrics-guest-series-limit` | `VM_MANAGER_METRICS_ENABLED`, `VM_MANAGER_METRICS_GUEST_SERIES_LIMIT` | `true`, `1000` (also the maximum) | see [Metrics](#metrics) |
@@ -449,8 +448,8 @@ Every flag has an environment fallback named in `vm-manager serve --help`; flags
 | `--launcher` | `VM_MANAGER_LAUNCHER` | `auto` | `systemd` (transient services under the user or system manager), `process` (plain children), or `auto` |
 | `--detach-vms-on-exit` | `VM_MANAGER_DETACH_VMS_ON_EXIT` | `true` | with the systemd launcher, leave VMs running on shutdown and reattach on the next start |
 
-VMs survive vm-manager restarts. QEMU and swtpm run as transient systemd
-services (`vm-manager-<id>-qemu`, `vm-manager-<id>-swtpm`, grouped in
+VMs survive vm-manager restarts. QEMU, swtpm and vhost-device-vsock run as transient systemd
+services (`vm-manager-<id>-qemu`, `vm-manager-<id>-swtpm` and `vm-manager-<id>-vsock`, grouped in
 `vm-manager.slice`) under the user's service manager when vm-manager is
 unprivileged and under the system manager when it is root; on shutdown the
 VMs are left running (`--detach-vms-on-exit`, default on) and the next
@@ -464,18 +463,18 @@ are plain child processes and end with vm-manager, which logs a warning.
 
 The state directory holds `networks.json`, `networks/<name>/<n>.sock` (a VM's port, `n` the host number of its address), one `vms/<id>/`
 per VM (`vm.json`, `console.log`, `user-data`, `ssh_key` and the pinned `ssh_host_key`,
-`ovmf_vars.fd`, `tpm/`, `swtpm.log`, `run/qmp.sock`, `report.json`), `volumes/` when no systemd storage
+`ovmf_vars.fd`, `tpm/`, `swtpm.log`, `run/qmp.sock`, `run/vhost-vsock.sock`, `run/vsock.sock`, `run/vsock.sock_4711`, `report.json`), `volumes/` when no systemd storage
 provider is present, and by default `images/`. Startup order: storage detection (the
 `fs` provider's socket under `/run/systemd/io.systemd.StorageProvider/`, else files),
-networks restored with their leases, the vsock notify listener, the image catalog, the
-VM records (VMs that were running become `stopped`), then the default network.
+networks restored with their leases, the image catalog, the
+VM records (running units reattach and their notify sockets are rebound), then the default network.
 
-Host prerequisites of `create_vm`: KVM (`/dev/kvm`), `vhost_vsock` (`/dev/vhost-vsock`),
+Host prerequisites of `create_vm`: KVM (`/dev/kvm`), `vhost-device-vsock` 0.3.0,
 `qemu-system-x86_64`, `swtpm` and an OVMF build. systemd (the transient units VMs
 survive restarts in) and systemd 261's storage provider (provider volumes instead of
 files) are capabilities the report names but does not require: without them VMs are
 child processes and volumes plain files — the shape of vm-manager in a pod. No root on a
-host: the daemon needs group access to the two devices and nothing else.
+host: the daemon needs group access to `/dev/kvm`.
 `GET /api/v1/host` reports `ready` and `missing` so a client can show what to install. `vm-manager image golden` is the second
 command (see [Attestation](#attestation)); `vm-manager version` the third.
 
@@ -483,21 +482,19 @@ As a system service: [`deploy/systemd/vm-manager.service`](deploy/systemd/vm-man
 runs `serve --state-dir=/var/lib/vm-manager --image-dir=/var/lib/vm-manager/images
 --listen=127.0.0.1:8080` as the `vm-manager` user
 ([`sysusers.d/vm-manager.conf`](deploy/systemd/sysusers.d/vm-manager.conf)) with
-`SupplementaryGroups=kvm`, `DeviceAllow=` for `/dev/kvm`, `/dev/vhost-vsock` and
-`/dev/net/tun`, `StateDirectory=` and `RuntimeDirectory=`, hardening that leaves QEMU,
+`SupplementaryGroups=kvm`, `DeviceAllow=` for `/dev/kvm`, `StateDirectory=` and `RuntimeDirectory=`, hardening that leaves QEMU,
 swtpm and unix sockets working, `EnvironmentFile=-/etc/vm-manager/env` for every other
 flag, and `Restart=on-failure`. Stopping the service stops the VMs on it.
 [docs/install.md](docs/install.md) walks through packages, device permissions, images,
 the first VM, logs and upgrades.
 
 As a pod: the [chart](helm/vm-manager) (the image `gsoci.azurecr.io/giantswarm/vm-manager`
-with QEMU, swtpm and Ubuntu's OVMF; the chart in the giantswarm catalog,
+with QEMU, swtpm, vhost-device-vsock and Ubuntu's OVMF; the chart in the giantswarm catalog,
 `oci://gsoci.azurecr.io/charts/giantswarm/vm-manager`; both released by the generated
 CircleCI pipeline on every tag) runs `serve --launcher process` unprivileged — `/dev/kvm`
-and `/dev/vhost-vsock` from vm-manager's own kubelet device plugin (`vm-manager
-device-plugin`, a DaemonSet of the chart), seven capabilities, vm-manager's own seccomp
-filter (the runtime's default set plus `AF_VSOCK`), nothing mounted from the node; QEMU
-and swtpm of each VM run as a user of their own, without capabilities, QEMU under its
+from vm-manager's own kubelet device plugin (`vm-manager
+device-plugin`, a DaemonSet of the chart), seven capabilities, the `RuntimeDefault` seccomp profile and vm-manager's own default filter, nothing mounted from the node; QEMU
+swtpm and vhost-device-vsock of each VM run as a user of their own, without capabilities, QEMU under its
 `-sandbox` — with the state directory on an emptyDir or a claim
 (`persistence`), the guest image fetched into it at pod start by an init container from
 the OCI artifact every release publishes (`guestImage`,

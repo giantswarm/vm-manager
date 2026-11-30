@@ -21,6 +21,19 @@
       registryUrlTemplate: 'https://archive.ubuntu.com/ubuntu?suite={{suite}}&components=main&binaryArch=amd64',
     },
     {
+      // A Rust crate the Dockerfile builds from source through an ARG,
+      // announced by the comment above it:
+      //   # renovate: datasource=crate depName=vhost-device-vsock
+      //   ARG VHOST_DEVICE_VSOCK_VERSION=0.3.0
+      // The e2e workflow reads the same ARG, so runner and image move together.
+      customType: 'regex',
+      description: 'Rust crates built from source through a Dockerfile ARG',
+      managerFilePatterns: ['/^Dockerfile$/'],
+      matchStrings: [
+        '#\\s*renovate:\\s*datasource=(?<datasource>crate)\\s+depName=(?<depName>\\S+)\\s+ARG\\s+\\w+=(?<currentValue>\\S+)',
+      ],
+    },
+    {
       // The CNI release a cni sysext is built from, one entry per CNI in
       // images/cni/: the CNI's image tag and its digest, announced by the
       // comment above them:

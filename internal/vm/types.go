@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -175,13 +176,17 @@ type Paths struct {
 	UEFIDB string `json:"uefiDB,omitempty"`
 }
 
+// RunDir is the directory of the VM's sockets: QMP and the vsock backend's.
+func (p Paths) RunDir() string { return filepath.Dir(p.QMPSocket) }
+
 // Processes are the host processes of the VM's current run, persisted so
 // that a restarted vm-manager can reattach to them (Load); nil while no
 // process runs. Unit is empty under the plain process launcher, whose
 // processes cannot be reattached.
 type Processes struct {
-	QEMU proc.Handle `json:"qemu"`
-	TPM  proc.Handle `json:"swtpm"`
+	QEMU  proc.Handle `json:"qemu"`
+	TPM   proc.Handle `json:"swtpm"`
+	Vsock proc.Handle `json:"vsock"`
 }
 
 // VM is the persisted record of one VM (<state>/vms/<id>/vm.json).
@@ -191,11 +196,10 @@ type VM struct {
 	State State `json:"state"`
 	// Phase is the boot phase of the current (or last) QEMU process.
 	Phase qemu.Phase `json:"phase,omitempty"`
-	// IP and MAC are the VM's lease on its network, CID its vsock context id.
+	// IP and MAC are the VM's lease on its network.
 	IP  string `json:"ip,omitempty"`
 	MAC string `json:"mac,omitempty"`
-	CID uint32 `json:"cid"`
-	// UID is the user, and group, the VM's QEMU and swtpm run as when
+	// UID is the user, and group, the VM's processes run as when
 	// vm-manager runs as root (Options.UIDBase, isolation.go); 0 otherwise,
 	// and on a record from before per-VM users until its next start.
 	UID uint32 `json:"uid,omitempty"`
@@ -231,7 +235,7 @@ type VM struct {
 	ReadyAt  *time.Time `json:"readyAt,omitempty"`
 	// LastError explains a failed, stopped or degraded state.
 	LastError string `json:"lastError,omitempty"`
-	// Processes are the live QEMU and swtpm, for reattaching after a
+	// Processes are the live QEMU, swtpm and vsock backend, for reattaching after a
 	// vm-manager restart; nil when none runs.
 	Processes *Processes `json:"processes,omitempty"`
 	Paths     Paths      `json:"paths"`

@@ -20,10 +20,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +33,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/images"
 	"github.com/giantswarm/vm-manager/internal/imds"
 	"github.com/giantswarm/vm-manager/internal/network"
+	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
 	"github.com/giantswarm/vm-manager/internal/storage"
 	"github.com/giantswarm/vm-manager/internal/tpm"
@@ -59,7 +58,7 @@ type harness struct {
 	tpm      *vmtest.TPM
 	store    *vmtest.Storage
 	nets     *vmtest.Networks
-	notify   *vmtest.Notifier
+	notify   *vmtest.Backend
 	vsock    *vmtest.Vsock
 	stateDir string
 	imageDir string
@@ -158,7 +157,7 @@ func newHarnessWith(t *testing.T, prepare func(imageDir string, img *images.Imag
 	t.Helper()
 	h := &harness{t: t, ctx: context.Background(), stateDir: t.TempDir(), imageDir: t.TempDir(), metrics: &metricsRecorder{}}
 	d := vmtest.NewDeps(t.TempDir(), time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC))
-	h.ev, h.clock, h.rt, h.tpm, h.store, h.nets, h.notify, h.vsock = d.Events, d.Clock, d.Runtime, d.TPM, d.Storage, d.Networks, d.Notifier, d.Vsock
+	h.ev, h.clock, h.rt, h.tpm, h.store, h.nets, h.notify, h.vsock = d.Events, d.Clock, d.Runtime, d.TPM, d.Storage, d.Networks, d.Backend, d.Vsock
 	for _, f := range []string{"giantswarm-vm-base_0.1.0.efi", "giantswarm-vm-base_0.1.0.raw", "OVMF_CODE.fd", "OVMF_VARS.fd"} {
 		require.NoError(t, os.WriteFile(filepath.Join(h.imageDir, f), []byte(f), 0o600))
 	}
@@ -193,8 +192,8 @@ func (h *harness) start() {
 		TPM:              h.tpm,
 		Runtime:          h.rt,
 		Networks:         h.nets,
-		Notify:           h.notify,
-		Vsock:            h.vsock,
+		Backend:          h.notify,
+		DialVsock:        h.vsock.DialVsock,
 		Attestor:         h.attestor,
 		DetachOnClose:    h.detach,
 		OVMFCode:         filepath.Join(h.imageDir, "OVMF_CODE.fd"),
@@ -265,9 +264,9 @@ func (h *harness) install(id string) *vmtest.Instance {
 	return h.waitInstances(2)
 }
 
-func (h *harness) ready(id string, cid uint32) *vm.VM {
+func (h *harness) ready(id string) *vm.VM {
 	h.t.Helper()
-	require.Eventually(h.t, func() bool { return h.notify.Notify(cid, map[string]string{"READY": "1", "STATUS": "up"}) }, waitAtMost, waitEvery)
+	require.Eventually(h.t, func() bool { return h.notify.Notify(id, map[string]string{"READY": "1", "STATUS": "up"}) }, waitAtMost, waitEvery)
 	return h.waitState(id, vm.StateReady)
 }
 
@@ -366,8 +365,6 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	v := h.create("node1")
 	require.Equal(t, vm.StateInstalling, v.State)
 	assert.Equal(t, qemu.PhaseInstall, v.Phase)
-	assert.GreaterOrEqual(t, v.CID, uint32(qemu.MinCID), "CID is in the vsock range")
-	assert.Less(t, v.CID, uint32(qemu.MaxCID), "CID is in the vsock range")
 	assert.Equal(t, "127.0.0.2", v.IP)
 	assert.Len(t, v.MachineID, 32)
 	assert.Contains(t, v.SSHPublicKey, "ssh-ed25519 ")
@@ -393,9 +390,8 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	assert.Equal(t, []qemu.Netdev{{ID: "net0", Backend: "stream,addr.type=unix,addr.path=/run/lan/" + v.ID + ".sock,reconnect-ms=1000", MAC: v.MAC}}, a.Netdevs)
 	assert.Equal(t, filepath.Join(v.Paths.TPMState, "swtpm.sock"), a.TPMSocket)
 	assert.Equal(t, v.Paths.OVMFVars, a.OVMFVars)
-	assert.Equal(t, v.CID, a.VsockCID)
 	assert.Empty(t, a.KernelCmdlineExtra)
-	assert.False(t, h.notify.Subscribed(v.CID), "phase A does not subscribe to notify")
+	assert.False(t, h.notify.Subscribed(v.ID), "phase A does not subscribe to notify")
 
 	// Phase B.
 	b := h.install(v.ID).Spec()
@@ -415,7 +411,7 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	assert.Equal(t, 1, h.tpm.Running(), "a fresh swtpm per phase, the installer's is gone")
 	assert.True(t, v.Attestation.UserDataReleased, "no attestation required: released at boot")
 
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 	assert.NotNil(t, v.ReadyAt)
 	assert.True(t, v.Booted)
 	assert.Equal(t, "up", v.Status)
@@ -427,7 +423,7 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	assert.Equal(t, vm.StateStopped, v.State)
 	assert.Equal(t, []string{"qemu.stop", "tpm.stop"}, h.ev.List())
 	assert.Zero(t, h.tpm.Running())
-	assert.False(t, h.notify.Subscribed(v.CID))
+	assert.False(t, h.notify.Subscribed(v.ID))
 	_, err = h.svc.Stop(h.ctx, v.ID)
 	require.ErrorIs(t, err, apierr.ErrConflict)
 
@@ -439,14 +435,14 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	assert.Empty(t, c.KernelCmdlineExtra, "ignition.firstboot only on the first installed boot")
 	_, err = h.svc.Start(h.ctx, v.ID)
 	require.ErrorIs(t, err, apierr.ErrConflict)
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 
 	// Reboot.
 	v, err = h.svc.Reboot(h.ctx, v.ID)
 	require.NoError(t, err)
 	assert.Equal(t, vm.StateBooting, v.State)
 	h.waitInstances(4)
-	h.ready(v.ID, v.CID)
+	h.ready(v.ID)
 
 	// Delete: stop, swtpm, lease, volume, directory, in that order.
 	h.ev.Reset()
@@ -487,7 +483,7 @@ func TestCreateWaitForReady(t *testing.T) {
 		t.Fatalf("Create returned before READY: %+v %v", r.v, r.err)
 	case <-time.After(20 * time.Millisecond):
 	}
-	require.Eventually(t, func() bool { return h.notify.Notify(inst.Spec().VsockCID, map[string]string{"READY": "1"}) }, waitAtMost, waitEvery)
+	require.Eventually(t, func() bool { return h.notify.Notify(inst.Spec().ID, map[string]string{"READY": "1"}) }, waitAtMost, waitEvery)
 	select {
 	case r := <-done:
 		require.NoError(t, r.err)
@@ -657,7 +653,7 @@ func TestCloseDuringInstallHandoff(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, vm.StateStopped, v.State)
 		assert.Zero(t, h.tpm.Running())
-		assert.False(t, h.notify.Subscribed(v.CID))
+		assert.False(t, h.notify.Subscribed(v.ID))
 	})
 }
 
@@ -772,13 +768,13 @@ func TestAttestationRejected(t *testing.T) {
 		want := "vtpm not responding: the guest's TPM calls failed (console: EFI stub: WARNING: Failed to measure data for event 1: 0x8000000000000007); initrd attestation rejected: " + mismatch
 		v = quote(h, v.ID, imds.StageInitrd)
 		assert.Equal(t, want, v.LastError)
-		v = h.ready(v.ID, v.CID)
+		v = h.ready(v.ID)
 		assert.Equal(t, want, v.LastError, "READY=1 keeps the rejection")
 		assert.False(t, v.Attestation.UserDataReleased)
 	})
 	t.Run("no marker keeps the plain mismatch; a verified retry clears it", func(t *testing.T) {
 		h, att, v := boot(t, "tpm_crb MSFT0101:00: ready\n")
-		v = h.ready(v.ID, v.CID)
+		v = h.ready(v.ID)
 		v = quote(h, v.ID, imds.StageReady)
 		assert.Equal(t, "ready attestation rejected: "+mismatch, v.LastError)
 		assert.Equal(t, vm.StateReady, v.State)
@@ -802,7 +798,7 @@ func TestPhaseBStartFailure(t *testing.T) {
 	assert.Contains(t, v.LastError, "bad firmware")
 	assert.NotNil(t, v.InstalledAt)
 	assert.Zero(t, h.tpm.Running(), "swtpm of the failed start stopped")
-	assert.False(t, h.notify.Subscribed(v.CID))
+	assert.False(t, h.notify.Subscribed(v.ID))
 	assert.Len(t, h.store.Names(), 1, "the installed disk is kept")
 
 	h.rt.SetFailOn(nil)
@@ -823,7 +819,7 @@ func TestUnexpectedExitAndBootTimeout(t *testing.T) {
 	h.clock.Advance(vm.DefaultBootTimeout)
 	v = h.waitState(v.ID, vm.StateRunning)
 	assert.Contains(t, v.LastError, "no READY=1 within 4m0s")
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 	assert.Empty(t, v.LastError, "a late READY clears the note")
 
 	// Guest powers itself off.
@@ -931,7 +927,7 @@ func TestAttestationGating(t *testing.T) {
 	assert.Equal(t, http.StatusOK, code)
 	assert.JSONEq(t, `{"ignition":{"version":"3.4.0"}}`, body)
 
-	v = h.ready(v.ID, v.CID)
+	v = h.ready(v.ID)
 	assert.True(t, v.Attestation.UserDataReleased)
 
 	// A restart gates user-data again.
@@ -956,7 +952,7 @@ func TestPersistenceRoundTripAndLoad(t *testing.T) {
 	h := newHarness(t)
 	v := h.create("persist")
 	h.install(v.ID)
-	before := h.ready(v.ID, v.CID)
+	before := h.ready(v.ID)
 	require.NoError(t, h.svc.StoreReport(h.ctx, v.ID, json.RawMessage(`{"a":1}`)))
 
 	// The record on disk is the snapshot.
@@ -993,7 +989,6 @@ func TestPersistenceRoundTripAndLoad(t *testing.T) {
 	assert.Contains(t, after.LastError, "vm-manager restarted while the VM was ready")
 	assert.Equal(t, before.IP, after.IP)
 	assert.Equal(t, before.MAC, after.MAC)
-	assert.Equal(t, before.CID, after.CID)
 	assert.Equal(t, before.MachineID, after.MachineID)
 	assert.Equal(t, before.InstalledAt, after.InstalledAt)
 	assert.True(t, after.Booted)
@@ -1012,7 +1007,6 @@ func TestPersistenceRoundTripAndLoad(t *testing.T) {
 	assert.Equal(t, vm.StateBooting, after.State)
 	assert.Contains(t, h.ev.List(), "storage.acquire:open")
 	assert.Empty(t, h.waitInstances(3).Spec().KernelCmdlineExtra)
-	assert.Equal(t, v.CID+1, h.create("second").CID, "CID allocation skips the restored VM")
 }
 
 func TestLoadMarksInterruptedRecords(t *testing.T) {
@@ -1021,7 +1015,7 @@ func TestLoadMarksInterruptedRecords(t *testing.T) {
 	for id, st := range map[string]vm.State{"aaaa0001": vm.StateCreating, "aaaa0002": vm.StateDeleting, "aaaa0003": vm.StateFailed} {
 		dir := filepath.Join(h.stateDir, vm.VMsDir, id)
 		require.NoError(t, os.MkdirAll(dir, 0o700))
-		rec := vm.VM{ID: id, Spec: vm.Spec{Name: "n" + id, Network: testNetwork}, State: st, CID: 3}
+		rec := vm.VM{ID: id, Spec: vm.Spec{Name: "n" + id, Network: testNetwork}, State: st}
 		data, _ := json.Marshal(rec)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, vm.RecordFile), data, 0o600))
 	}
@@ -1103,7 +1097,7 @@ func TestConsoleAndForward(t *testing.T) {
 
 // sshServer serves one exec per connection over a loopback pair, accepting
 // the authorized key only.
-func sshServer(t *testing.T, authorized string, hostKey ssh.Signer, run func(cmd string) (string, uint32)) func(context.Context, uint32, uint32) (net.Conn, error) {
+func sshServer(t *testing.T, authorized string, hostKey ssh.Signer, run func(cmd string) (string, uint32)) func(context.Context, string, uint32, *proc.Identity) (net.Conn, error) {
 	t.Helper()
 	allowed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(authorized))
 	require.NoError(t, err)
@@ -1146,7 +1140,7 @@ func sshServer(t *testing.T, authorized string, hostKey ssh.Signer, run func(cmd
 		}
 		_ = sconn.Wait()
 	}
-	return func(_ context.Context, _, _ uint32) (net.Conn, error) {
+	return func(_ context.Context, _ string, _ uint32, _ *proc.Identity) (net.Conn, error) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return nil, err
@@ -1188,8 +1182,8 @@ func TestExecOverSSH(t *testing.T) {
 	res, err := h.svc.Exec(h.ctx, v.ID, []string{"echo", "it's here", "$HOME"})
 	require.NoError(t, err)
 	assert.Equal(t, `'echo' 'it'\''s here' '$HOME'`, got)
-	// The guest's sshd on its vsock CID, port 22; the network carries no ssh.
-	assert.Equal(t, []string{fmt.Sprintf("vsock/%d:22", v.CID)}, h.vsock.Dialed())
+	// The guest's sshd on its private socket, port 22; the network carries no ssh.
+	assert.Equal(t, []string{qemu.VsockPath(filepath.Dir(v.Paths.QMPSocket)) + ":22"}, h.vsock.Dialed())
 	assert.Equal(t, vm.ExecResult{Stdout: "hello\n", Stderr: "warn\n", ExitCode: 3}, res)
 	pinned, err := os.ReadFile(filepath.Join(v.Paths.Dir, vm.HostKeyFile))
 	require.NoError(t, err)
@@ -1226,43 +1220,10 @@ func newSigner(t *testing.T) ssh.Signer {
 
 func TestOptionsDefaults(t *testing.T) {
 	_, err := vm.New(vm.Options{})
-	require.ErrorContains(t, err, "Images, Networks, Notify, Runtime, StateDir, Storage, TPM")
+	require.ErrorContains(t, err, "Backend, Images, Networks, Runtime, StateDir, Storage, TPM")
 	code, vars := vm.FindOVMF()
 	assert.NotEmpty(t, code)
 	assert.NotEmpty(t, vars)
-}
-
-// vsock CIDs are host-global: when QEMU reports the guest CID in use by a VM
-// another vm-manager owns, the start is retried with the next free CID and
-// the record keeps the one that worked.
-func TestCreateRetriesWhenTheVsockCIDIsTaken(t *testing.T) {
-	h := newHarness(t)
-	var (
-		first    uint32
-		attempts atomic.Int32
-	)
-	h.rt.SetFailOn(func(spec qemu.Spec) error {
-		attempts.Add(1)
-		if first == 0 {
-			first = spec.VsockCID
-		}
-		if spec.VsockCID == first {
-			return errors.New("qemu-system-x86_64: -device vhost-vsock-pci,id=vsock0,guest-cid=" +
-				strconv.FormatUint(uint64(spec.VsockCID), 10) + ": vhost-vsock: unable to set guest cid: Address already in use")
-		}
-		return nil
-	})
-	v := h.create("cid-taken")
-	got := h.waitState(v.ID, vm.StateInstalling)
-	assert.NotEqual(t, first, got.CID, "the record holds the CID that started")
-	assert.Equal(t, first+1, got.CID, "the next free CID is tried")
-	assert.Equal(t, int32(2), attempts.Load(), "exactly one retry")
-	assert.Equal(t, 1, h.rt.Count(), "one instance running")
-	assert.Equal(t, 1, h.tpm.Running(), "one swtpm for the VM")
-
-	stored, err := h.svc.Get(v.ID)
-	require.NoError(t, err)
-	assert.Equal(t, got.CID, stored.CID)
 }
 
 // TestCreateKeepsTheImageCertificate: the VM keeps a copy of the image's
@@ -1314,7 +1275,7 @@ func TestGuestRebootStartsANewBoot(t *testing.T) {
 	h := newHarness(t)
 	v := h.create("node1")
 	b := h.install(v.ID)
-	h.ready(v.ID, v.CID)
+	h.ready(v.ID)
 
 	b.Reboot()
 	next := h.waitInstances(3)
@@ -1324,7 +1285,7 @@ func TestGuestRebootStartsANewBoot(t *testing.T) {
 	got := h.waitState(v.ID, vm.StateBooting)
 	assert.Nil(t, got.ReadyAt)
 	assert.Empty(t, got.LastError)
-	got = h.ready(v.ID, v.CID)
+	got = h.ready(v.ID)
 	assert.NotNil(t, got.ReadyAt)
 
 	next.Exit(0)

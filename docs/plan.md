@@ -10,7 +10,7 @@ return control to the parent.
 Waves 1-3 complete. Wave 4: #33 README/design doc, install guide and systemd unit; #35 clean
 var unmount with the sysext merged (exitrd waits for the ext4 superblock); #36 multi-version
 Kubernetes sysexts (1.36.4 and 1.35.4 from the Arch archive); #37 VMs survive vm-manager
-restarts (transient systemd services, persisted notify port, state-dir lock, reattach in
+restarts (transient systemd services, per-VM Unix notify sockets, state-dir lock, reattach in
 0.2 s); #34 GitHub Actions: `vet-e2e` on every PR, image build in an Arch container with
 caches (4 min on a cache hit), the fast KVM e2e subset on hosted runners on every PR (about
 10 min), the full suite nightly; #40/#41 made the last two intermittent tests deterministic.
@@ -77,7 +77,7 @@ Order: (12 ∥ 12b ∥ 13 ∥ 14) -> 13b -> 15 -> (16 ∥ 17).
 |---|---|---|---|---|
 | 18 | GitHub Actions: unit/lint with the `e2e` tag compiled, image build in an archlinux container with caches and artifacts, KVM e2e job, nightly full run; bounded waits | repo, Makefile targets | ~60k | workflow run links |
 | 19 | README as the design doc (sibling structure), `docs/development.md` refreshed to `main`, `deploy/systemd/vm-manager.service` + sysusers and `docs/install.md`, design.md and this plan brought up to date | all merged work, the e2e numbers above | ~90k | PR link |
-| 20 | Each VM as a transient systemd unit (`systemd-run` scope or service per VM with QEMU and swtpm), vm-manager re-dials the QMP socket and the notify stream on startup, `Load` reattaches instead of marking `stopped`; e2e: VMs survive a `vm-manager` restart | `internal/vm` invariants (`doc.go`), `internal/runtime/proc` | ~90k | PR link, restart e2e output |
+| 20 | Each VM as a transient systemd unit (`systemd-run` scope or service per VM process for QEMU, swtpm and vhost-device-vsock), vm-manager re-dials the QMP socket and the notify stream on startup, `Load` reattaches instead of marking `stopped`; e2e: VMs survive a `vm-manager` restart | `internal/vm` invariants (`doc.go`), `internal/runtime/proc` | ~90k | PR link, restart e2e output |
 | 21 | Multi-version publishing: `images/scripts/publish-sysupdate` accumulates `kubernetes_<kv>.raw` entries in one signed `SHA256SUMS`; the catalog and `get_image` list every version; e2e: two VMs on two Kubernetes versions from one image directory | images/README.md "Kubernetes sysext", `internal/images` | ~60k | PR link |
 
 Order: (18 ∥ 19 ∥ 20 ∥ 21); 20 and 21 touch different packages than 19 (docs only).

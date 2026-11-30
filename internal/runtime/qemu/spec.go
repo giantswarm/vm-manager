@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -48,7 +49,7 @@ const (
 //nolint:gosec // G101: these are credential names, not secrets
 const (
 	// CredentialNotifySocket is where PID 1 sends READY=1;
-	// NotifyListener.Credential renders the value.
+	// NotifyCredential renders the value.
 	CredentialNotifySocket = "vmm.notify_socket"
 	// CredentialInstallTarget names the disk systemd-sysinstall writes to;
 	// InstallTargetDevice is its value for Spec.Target.
@@ -64,12 +65,6 @@ const (
 // InstallTargetDevice is the guest path of the target disk, from its
 // virtio-blk serial.
 const InstallTargetDevice = "/dev/disk/by-id/virtio-" + SerialTarget
-
-// Vsock CID bounds: 0-2 are reserved (any, local, host).
-const (
-	MinCID = 3
-	MaxCID = 0xFFFFFFFE
-)
 
 // SMBIOS type 11 string prefixes systemd consumes: text and binary (base64)
 // credentials, and the extra kernel command line for systemd-stub.
@@ -159,8 +154,6 @@ type Spec struct {
 	// (io.systemd.stub.kernel-cmdline-extra); "ignition.firstboot" on the
 	// first installed boot.
 	KernelCmdlineExtra string
-	// VsockCID is the guest's vsock context id, MinCID..MaxCID.
-	VsockCID uint32
 	// TPMSocket is the swtpm control socket (tpm.Instance.SocketPath);
 	// empty runs the VM without a vTPM.
 	TPMSocket string
@@ -190,9 +183,10 @@ type Spec struct {
 	// User is the unprivileged identity QEMU runs as (proc.Cmd.User); nil
 	// runs it as vm-manager's own user. Runtime.Start hands it what QEMU
 	// writes: Target, the writable ExtraDrives, OVMFVars, SerialLog and the
-	// directory of QMPSocket, which must therefore hold nothing else. It
-	// adds the groups of /dev/kvm and /dev/vhost-vsock where those are not
-	// open to every user, and checks that the QMP socket is served by User.
+	// directory of QMPSocket, which must therefore hold nothing but the VM's
+	// own sockets (QMP, the vsock backend's). It adds the group of /dev/kvm
+	// where it is not open to every user, and checks that the QMP socket is
+	// served by User.
 	// Everything else QEMU opens (OVMFCode, UKI, Installer, read-only
 	// drives, the netdev sockets) must be reachable by it already.
 	User *proc.Identity
@@ -254,7 +248,8 @@ func Command(spec Spec) ([]string, error) {
 	install := spec.Phase == PhaseInstall
 	args := []string{
 		"-name", "guest=" + escape(spec.ID),
-		"-machine", "q35",
+		"-object", "memory-backend-memfd,id=mem,size=" + strconv.Itoa(spec.MemoryMiB) + "M,share=on",
+		"-machine", "q35,memory-backend=mem",
 		"-accel", "kvm",
 		"-cpu", "host",
 		"-smp", strconv.Itoa(spec.CPUs),
@@ -285,7 +280,8 @@ func Command(spec Spec) ([]string, error) {
 			"-device", "virtio-net-pci,netdev="+n.ID+",mac="+n.MAC+netDeviceOptions,
 		)
 	}
-	args = append(args, "-device", "vhost-vsock-pci,id=vsock0,guest-cid="+strconv.FormatUint(uint64(spec.VsockCID), 10))
+	args = append(args, "-chardev", "socket,id=vsock,path="+escape(filepath.Join(filepath.Dir(spec.QMPSocket), vhostSocket)),
+		"-device", "vhost-user-vsock-pci,chardev=vsock")
 	if spec.TPMSocket != "" {
 		args = append(args,
 			"-chardev", "socket,id=chrtpm,path="+escape(spec.TPMSocket),
@@ -403,8 +399,6 @@ func (s Spec) validate() error {
 		return invalid("install phase needs the installer DDI")
 	case s.Target == "":
 		return invalid("target disk is required")
-	case s.VsockCID < MinCID || s.VsockCID > MaxCID:
-		return invalid("vsock cid must be in %d..%d, got %d", MinCID, MaxCID, s.VsockCID)
 	case s.OVMFCode == "" || s.OVMFVars == "":
 		return invalid("OVMF code and vars paths are required")
 	case s.SerialLog == "":

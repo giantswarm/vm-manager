@@ -33,7 +33,7 @@ systemd-pcrextend (PCR 13), and observed through the guest's systemd-report uplo
 | Attestation | swtpm vTPM + measured boot; vm-manager verifies a TPM quote and gates user-data | The "shielded VM" story: only integrity-proven VMs get bootstrap secrets |
 | Code integrity | IPE: the kernel executes and loads code only from dm-verity volumes whose signature it verified (the root, the sysexts); vm-manager writes the image's certificate into each VM's UEFI db before every QEMU start (platform keyring), and a guest's reboot is a new QEMU; PID 1 and the kernel's usermode helpers lose `CAP_MAC_ADMIN` after the signed policy is loaded | Immutable for real: root on the node can write to `/var` and `/etc` but runs nothing the image did not ship, and cannot switch the policy off. No container runs until images arrive as signed dm-verity layers ([images/README.md](../images/README.md#ipe)) |
 | Guest image signatures | `image pull` always verifies the artifact before it writes anything. A released vm-manager accepts the release's cosign keyless signature alone. A local build is signed at push with a build key (`image push --sign-key`, an ECDSA P-256 key `image keygen` makes per machine) whose public key only a vm-manager built from source on that machine carries, compiled in with `-ldflags -X` (`make`); `image trust` prints what a binary trusts | The artifact decides what every VM trusts and what attestation accepts, so no flag, value or environment variable may accept an unverified one, and no setting of a released chart may add a signer: trust follows the binary's provenance. A lab boots its own builds with a vm-manager from the same source. The release pipeline checks that its binary trusts no build key. Trusting a file or a value at runtime would be a way around the release signature on any installation |
-| Pod privileges | Unprivileged pod: `/dev/kvm` and `/dev/vhost-vsock` from vm-manager's own kubelet device plugin (`vm-manager device-plugin`, a DaemonSet of the chart, resource `giantswarm.io/kvm`); root with CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETUID, SETGID and SETPCAP only; seccomp Unconfined with vm-manager's own filter, always installed (the runtime's default set plus `AF_VSOCK`; no switch turns it off, and vm-manager refuses to start without it) | The device cgroup admits a host device only through the kubelet, and the runtime's default seccomp profile refuses the vsock sockets the guests' READY=1 and ssh need, so the pod gains vsock over RuntimeDefault and nothing else. CDI (node configuration per installation) and a security-profiles-operator profile (another component) were the alternatives |
+| Pod privileges | Unprivileged pod: `/dev/kvm` from vm-manager's own kubelet device plugin (`vm-manager device-plugin`, a DaemonSet of the chart, resource `giantswarm.io/kvm`); root with CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETUID, SETGID and SETPCAP only; the runtime's default seccomp profile (RuntimeDefault), and vm-manager's own filter of the same set on itself and every VM process, always installed | The device cgroup admits a host device only through the kubelet. Each guest's vsock is a vhost-user backend of its own (vhost-device-vsock) on Unix sockets in the VM's run directory, so no process needs AF_VSOCK or `/dev/vhost-vsock`, guests leave the host's CID space, and another VM's user cannot reach them. CDI (node configuration per installation) and a security-profiles-operator profile (another component) were the alternatives |
 | Kubernetes | systemd-sysext layer pulled at boot as a systemd-sysupdate component | One base image, N Kubernetes versions, measured into PCR 13 |
 | User-data executor | Ignition in the mkosi initrd; cluster-manager sets KubeadmConfig `format: ignition` | The standard first-boot provisioner for immutable images (Flatcar, FCOS); the guest agent only attests |
 | CI | GitHub Actions with KVM for image build + boot e2e; unit/lint everywhere | Hosted runners expose /dev/kvm; no self-hosted infra to start |
@@ -62,17 +62,17 @@ Packages (sibling layering, see [development.md](development.md) "Layout"):
   attesting -> ready` with `running` (no `READY=1` within the boot timeout), `stopping`,
   `stopped`, `failed` and `deleting`, persisted as one JSON file per VM under the state dir
   (`$XDG_STATE_HOME/vm-manager`, `~/.local/state/vm-manager` or `/var/lib/vm-manager`).
-  Each VM's QEMU and swtpm run as transient systemd services (`internal/runtime/proc`) so
+  Each VM's QEMU, swtpm and vhost-device-vsock run as transient systemd services (`internal/runtime/proc`) so
   vm-manager restarts do not kill VMs: `vm.json` records their unit names and PIDs, `Load`
   reattaches, and QEMU reconnects its netdev with `reconnect-ms`.
 - `internal/runtime/qemu`: builds the QEMU command for phase A (installer) and phase B
   (installed), seeds the per-VM OVMF vars copy, talks QMP (status, powerdown, events),
-  captures the serial console to a file, listens on AF_VSOCK for `READY=1` from the guest
+  captures the serial console to a file, listens on the VM's `run/vsock.sock_4711` for `READY=1` from the guest
   (`vmm.notify_socket` credential). `internal/tpm` runs the per-VM swtpm process,
-  `internal/runtime/proc` supervises both. Every QEMU runs under its own seccomp filter
+  `internal/runtime/proc` supervises QEMU, swtpm and the vsock backend. Every QEMU runs under its own seccomp filter
   (`-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`)
   plus vm-manager's `io_uring_setup` denial, and when vm-manager runs as root (the chart's
-  pod) QEMU and swtpm of each VM run as a user of their own (`--vm-uid-base`, one uid per
+  pod) QEMU, swtpm and vhost-device-vsock of each VM run as a user of their own (`--vm-uid-base`, one uid per
   VM, one group per network), started that way rather than dropping privileges
   themselves (`-run-with user=` would be killed by `elevateprivileges=deny`), with no
   capability in any set and `no_new_privs`. The VM's user owns only what its processes
@@ -85,8 +85,7 @@ Packages (sibling layering, see [development.md](development.md) "Layout"):
   `-netdev stream,addr.type=unix`; port security drops every frame whose source MAC, IPv4
   source or ARP sender is not the VM's lease. `ListenIMDS` serves IMDS inside the stack and
   names the VM behind each connection, port-forwards expose 6443. ssh to a guest never
-  crosses the network: `exec_vm` dials the guest's sshd on its vsock CID, the only place it
-  listens.
+  crosses the network: `exec_vm` requests port 22 on the VM's `run/vsock.sock`. The guest's sshd listens on its virtio-vsock device.
 - `internal/imds`: HTTP handler for the Giant Swarm provider, VM identified by the port its
   connection came through on the network whose listener accepted it (one handler per network).
 - `internal/storage` + `internal/varlink`: minimal JSON-over-AF_UNIX Varlink client;
@@ -171,12 +170,12 @@ Phase A, installer boot (no persistent disk yet):
 1. `create_vm` acquires a target volume, creates the swtpm state dir and OVMF vars copy,
    keeps a copy of the image's certificate, which every QEMU start writes into db
    (`internal/uefivars`), allocates a MAC + DHCP lease, stores user-data.
-2. QEMU starts with `-kernel base_<v>.efi` (direct UKI boot under OVMF), the base DDI
+2. A fresh vhost-device-vsock process serves guest CID 3 on this VM's Unix sockets. QEMU shares its memory through a memfd and connects its vhost-user-vsock device to `run/vhost-vsock.sock`. QEMU starts with `-kernel base_<v>.efi` (direct UKI boot under OVMF), the base DDI
    attached read-only (`serial=installer`), the blank target (`serial=target`), swtpm via
    `tpm-crb`, `-smbios type=1,manufacturer=GiantSwarm,product=vm-manager,serial=<vm-id>`,
    and SMBIOS type 11 credentials: `vm.install-target=/dev/disk/by-id/virtio-target`,
    `firstboot.hostname`, `ssh.authorized_keys.root`, `system.machine_id`,
-   `vmm.notify_socket=vsock-stream:2:<port>`.
+   `vmm.notify_socket=vsock-stream:2:4711`.
 3. `vm-sysinstall.service` installs the booted OS onto the target: repart copies the
    root/verity/sig partitions bit-identically, creates the ESP and var (the B slots are
    deferred to the first installed boot), `bootctl link` installs the UKI plus
@@ -330,14 +329,14 @@ closed it; open follow-ups are scheduled in [plan.md](plan.md).
   installed system without ESP credentials (vm-manager passes them over SMBIOS on every
   boot) has no archive in PCR 12, and Secure Boot makes the stub ignore loader command
   lines.
-- **VM processes and vm-manager restarts.** Resolved: QEMU and swtpm run as transient
+- **VM processes and vm-manager restarts.** Resolved: QEMU, swtpm and vhost-device-vsock run as transient
   systemd *services* (`systemd-run --service-type=exec -p RemainAfterExit=yes`, units
-  `vm-manager-<id>-qemu` and `-swtpm` in `vm-manager.slice`), started under the user
+  `vm-manager-<id>-qemu`, `-swtpm` and `-vsock` in `vm-manager.slice`), started under the user
   manager when vm-manager is unprivileged and the system manager when it is root
   (`internal/runtime/proc.SystemdExec`). systemd is their parent, so a vm-manager exit
   leaves them running; `--detach-vms-on-exit` (default) makes `Close` hand them over and
-  `Load` reattaches through the handles in `vm.json` (`processes`): volume, lease, swtpm,
-  QEMU with QMP, notify subscription, supervisor. The exit status survives too:
+  `Load` reattaches through the handles in `vm.json` (`processes`): volume, lease, swtpm, vsock backend with its notify listener,
+  QEMU with QMP, and the supervisor. The exit status survives too:
   `RemainAfterExit` keeps `ExecMainCode`/`ExecMainStatus` until the watcher (a pidfd on
   the main process) has read them and releases the unit. `--scope` was rejected because a
   scope's process stays a child of vm-manager, its exit status is lost to a successor and
@@ -502,7 +501,7 @@ require_attestation, wait_for none|installed|attested|ready), `start_vm`, `stop_
 | T0 unit | every package with fakes (fake runtime, fake storage, httptest IMDS, CAPI Ignition fixtures, go-tpm simulator) | < 30 s | every PR | `test.yml`, `ubuntu-latest`; `make test vet-e2e` also compiles the `e2e` tag, `make lint lint-e2e` lints it |
 | T1 contract | in-process MCP client over httptest against the fake runtime; REST parity via `statusFor` | < 10 s | every PR | `test.yml`, `ubuntu-latest` |
 | T2 image | mkosi build + `image-verify`: `systemd-dissect`, `ukify inspect`, `systemd-measure calculate` | minutes | every PR touching images/, vm-agent or the workflow; push to main; nightly through e2e | `image.yml`, `archlinux:latest` container (`--privileged`) on `ubuntu-26.04`, no mkosi cache (the current Arch repositories, as the release's `guest-image` job); artifact `guest-image` |
-| T3 boot e2e | Go tests tagged `e2e` with the real runtime on KVM (`e2e/`): install + reboot + READY, IMDS + firstboot, Ignition files + units applied, persistent `/etc`, sysext merged and measured, IPE enforced and locked, attestation learn / golden / tamper, 1 CP + 1 worker from CAPI-shaped Ignition (skipped for an image with IPE) | < 90 s per test except the cluster (2.5 to 3 min) and attestation (111 s for three servers); about 6 min for the suite, 45 m `go test` ceiling | every PR and push to main: fast subset (install/boot, IMDS including networks with overlapping CIDRs, persistent `/etc`, sysext, IPE); nightly and manual: the full suite | `e2e.yml`, hosted `ubuntu-26.04` with nested KVM and `vhost_vsock`, qemu/swtpm/ovmf from apt, the `guest-image` artifact built in the run or reused from main; developers run `make e2e` on their KVM host |
+| T3 boot e2e | Go tests tagged `e2e` with the real runtime on KVM (`e2e/`): install + reboot + READY, IMDS + firstboot, Ignition files + units applied, persistent `/etc`, sysext merged and measured, IPE enforced and locked, attestation learn / golden / tamper, 1 CP + 1 worker from CAPI-shaped Ignition (skipped for an image with IPE) | < 90 s per test except the cluster (2.5 to 3 min) and attestation (111 s for three servers); about 6 min for the suite, 45 m `go test` ceiling | every PR and push to main: fast subset (install/boot, IMDS including networks with overlapping CIDRs, persistent `/etc`, sysext, IPE); nightly and manual: the full suite | `e2e.yml`, hosted `ubuntu-26.04` with nested KVM and `vhost-device-vsock`, qemu/swtpm/ovmf from apt, the `guest-image` artifact built in the run or reused from main; developers run `make e2e` on their KVM host |
 
 Boot-time budgets were set at installer phase to reboot < 60 s and installed boot to READY
 < 10 s; measured on the development host: install 12 s, installed boot to `READY=1` 11 to
@@ -513,8 +512,7 @@ The e2e tests print these as `install_seconds=`, `boot_to_ready_seconds=`,
 
 ## Host prerequisites
 
-For `vm-manager serve`: qemu-system-x86_64, an OVMF build (edk2-ovmf), swtpm, systemd
-(`systemd-ssh-proxy` only for a person's own `ssh root@vsock/<cid>`), `/dev/kvm` and `/dev/vhost-vsock` accessible by the
+For `vm-manager serve`: qemu-system-x86_64, an OVMF build (edk2-ovmf), swtpm, vhost-device-vsock 0.3.0, `/dev/kvm` accessible by the
 service user, optionally systemd 261's `io.systemd.StorageProvider` (plain files
 otherwise). For the image build: mkosi >= 27, erofs-utils, pefile, gnupg, util-linux
 (sfdisk), Go 1.26+. For the cluster e2e additionally kubectl and internet access from

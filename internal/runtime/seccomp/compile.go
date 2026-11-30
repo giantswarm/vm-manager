@@ -1,10 +1,8 @@
 // Package seccomp is the filter vm-manager installs on itself before it
-// serves, always (its pod runs without the container runtime's profile): the
-// runtime's default set (Docker's profile, which containerd's RuntimeDefault
-// mirrors), resolved for the process' own capabilities and the running
-// kernel, plus socket(AF_VSOCK), which that set leaves out and vm-manager
-// needs for the guests' READY=1 and ssh. Every process vm-manager starts
-// inherits it; QEMU stacks its -sandbox on top.
+// serves, always: the runtime's default set (Docker's profile, which
+// containerd's RuntimeDefault mirrors), resolved for the process' own
+// capabilities and the running kernel. Every process vm-manager starts runs
+// under it; QEMU stacks its -sandbox on top.
 //
 // The filter is compiled here into classic BPF for x86-64 alone: a syscall
 // of another ABI (i386, x32) is refused. Rules are found by a binary search

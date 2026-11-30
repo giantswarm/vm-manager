@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -74,7 +73,6 @@ type serveOptions struct {
 	stopTimeout    time.Duration
 	ovmfCode       string
 	ovmfVars       string
-	notifyPort     int
 	attestation    string
 	learnGolden    bool
 	launcher       string
@@ -124,9 +122,8 @@ environment variable named next to it; flags win over the environment.`,
 	f.DurationVar(&o.stopTimeout, "stop-timeout", envDuration("VM_MANAGER_STOP_TIMEOUT", vm.DefaultStopTimeout), "How long a guest gets to power down before it is killed, also on shutdown (VM_MANAGER_STOP_TIMEOUT)")
 	f.StringVar(&o.ovmfCode, "ovmf-code", envOr("VM_MANAGER_OVMF_CODE", ovmfCode), "OVMF firmware code image VMs boot with (VM_MANAGER_OVMF_CODE)")
 	f.StringVar(&o.ovmfVars, "ovmf-vars", envOr("VM_MANAGER_OVMF_VARS", ovmfVars), "OVMF variable store template copied per VM (VM_MANAGER_OVMF_VARS)")
-	f.IntVar(&o.notifyPort, "notify-port", envInt("VM_MANAGER_NOTIFY_PORT", 0), "vsock port guests send sd_notify messages (READY=1, STATUS=) to; 0 lets the kernel pick one (VM_MANAGER_NOTIFY_PORT)")
-	f.StringVar(&o.launcher, "launcher", envOr("VM_MANAGER_LAUNCHER", string(proc.LauncherAuto)), "How QEMU and swtpm are started: systemd runs each as a transient unit (vm-manager-<id>-qemu, -swtpm) under the system manager as root or the user's own manager otherwise, so VMs survive a vm-manager restart; process runs plain children that end with vm-manager; auto picks systemd when a manager is reachable (VM_MANAGER_LAUNCHER)")
-	f.Uint32Var(&o.vmUIDBase, "vm-uid-base", envUint32("VM_MANAGER_VM_UID_BASE", vm.DefaultUIDBase), "First of the user ids the QEMU and swtpm of each VM run as when vm-manager runs as root, one per VM; the next 2^24 ids above that range are the networks' groups. Two vm-managers on one host need different bases (VM_MANAGER_VM_UID_BASE)")
+	f.StringVar(&o.launcher, "launcher", envOr("VM_MANAGER_LAUNCHER", string(proc.LauncherAuto)), "How QEMU, swtpm and vhost-device-vsock are started: systemd runs each as a transient unit (vm-manager-<id>-qemu, -swtpm, -vsock) under the system manager as root or the user's own manager otherwise, so VMs survive a vm-manager restart; process runs plain children that end with vm-manager; auto picks systemd when a manager is reachable (VM_MANAGER_LAUNCHER)")
+	f.Uint32Var(&o.vmUIDBase, "vm-uid-base", envUint32("VM_MANAGER_VM_UID_BASE", vm.DefaultUIDBase), "First of the user ids the QEMU, swtpm and vhost-device-vsock of each VM run as when vm-manager runs as root, one per VM; the next 2^24 ids above that range are the networks' groups. Two vm-managers on one host need different bases (VM_MANAGER_VM_UID_BASE)")
 	f.BoolVar(&o.detachVMs, "detach-vms-on-exit", envBool("VM_MANAGER_DETACH_VMS_ON_EXIT", true), "Leave running VMs to the next vm-manager on shutdown instead of stopping them; effective with the systemd launcher only, which the next start reattaches to (VM_MANAGER_DETACH_VMS_ON_EXIT)")
 	f.BoolVar(&o.metricsEnabled, "metrics-enabled", envBool("VM_MANAGER_METRICS_ENABLED", true), "Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz: per-VM host metrics and the guests' systemd-report families (VM_MANAGER_METRICS_ENABLED)")
 	f.IntVar(&o.metricsGuestSeriesLimit, "metrics-guest-series-limit", envInt("VM_MANAGER_METRICS_GUEST_SERIES_LIMIT", metrics.DefaultMaxGuestSeries), "Series kept per VM from one systemd-report upload, at most the default; the rest are counted in vm_guest_report_series_dropped_total (VM_MANAGER_METRICS_GUEST_SERIES_LIMIT)")
@@ -174,9 +171,6 @@ func (o *serveOptions) complete() error {
 	if o.defaultNetwork == "" {
 		return errors.New("--default-network: name required")
 	}
-	if o.notifyPort < 0 || o.notifyPort > math.MaxUint32 {
-		return fmt.Errorf("--notify-port: %d is not a vsock port", o.notifyPort)
-	}
 	if o.metricsGuestSeriesLimit == 0 {
 		o.metricsGuestSeriesLimit = metrics.DefaultMaxGuestSeries
 	}
@@ -217,12 +211,12 @@ func (o *serveOptions) complete() error {
 	return nil
 }
 
-// installSeccompFilter puts the runtime's default seccomp set plus
-// socket(AF_VSOCK) on every thread of the process (internal/runtime/seccomp)
-// before anything else runs, always: there is no way to serve without it. It
-// proves the filter in force (a keyctl the set refuses fails with EPERM) and
-// vsock open (no filter around vm-manager refuses it, as the container
-// runtime's default profile does), and refuses to start otherwise.
+// installSeccompFilter puts the runtime's default seccomp set on every thread
+// of the process (internal/runtime/seccomp) before anything else runs,
+// always: there is no way to serve without it. It proves the filter in force
+// (a keyctl the set refuses fails with EPERM) and refuses to start otherwise.
+// exec-filtered runs it too, so a VM process in a transient unit is under
+// the same filter as one vm-manager forks.
 func installSeccompFilter(log *slog.Logger) error {
 	caps, err := seccomp.EffectiveCapabilities()
 	if err != nil {
@@ -242,10 +236,7 @@ func installSeccompFilter(log *slog.Logger) error {
 	if err := seccomp.Check(); err != nil {
 		return fmt.Errorf("seccomp filter: %w", err)
 	}
-	if err := seccomp.CheckVsock(); err != nil {
-		return fmt.Errorf("seccomp filter: %w", err)
-	}
-	log.Info("seccomp filter in force: the runtime's default set plus socket(AF_VSOCK); keyctl refused", "syscalls", profile.Syscalls, "rules", len(profile.Rules), "instructions", len(prog), "capabilities", caps)
+	log.Info("seccomp filter in force: the runtime's default set; keyctl refused", "syscalls", profile.Syscalls, "rules", len(profile.Rules), "instructions", len(prog), "capabilities", caps)
 	return nil
 }
 
@@ -253,10 +244,10 @@ func installSeccompFilter(log *slog.Logger) error {
 // and swtpm run as vm-manager's own user, shared by every VM.
 func (o *serveOptions) uidBase(log *slog.Logger) uint32 {
 	if uid := os.Geteuid(); uid != 0 {
-		log.Info("QEMU and swtpm of every VM run as vm-manager's own user; root gives each VM a user of its own", "uid", uid)
+		log.Info("QEMU, swtpm and vhost-device-vsock of every VM run as vm-manager's own user; root gives each VM a user of its own", "uid", uid)
 		return 0
 	}
-	log.Info("QEMU and swtpm of each VM run as a user of their own", "uidBase", o.vmUIDBase)
+	log.Info("QEMU, swtpm and vhost-device-vsock of each VM run as a user of their own", "uidBase", o.vmUIDBase)
 	return o.vmUIDBase
 }
 
@@ -330,8 +321,7 @@ func runServe(ctx context.Context, o *serveOptions) error {
 	defer stop()
 	err = srv.Run(ctx)
 	// The listener is down: leave the VMs to the next vm-manager or stop
-	// them (--detach-vms-on-exit), then the networks and the notify
-	// listener.
+	// them (--detach-vms-on-exit), then the networks.
 	return errors.Join(err, c.close(log))
 }
 
@@ -382,13 +372,11 @@ func warnStaleGolden(catalog *images.Catalog, fw *attest.Firmware, log *slog.Log
 }
 
 // components are the host services behind the VM service, built in the
-// order internal/vm documents: storage, networks, notify, swtpm and QEMU
-// runtimes, images, then the service itself.
+// order internal/vm documents: storage, networks, VM runtimes,
+// images, then the service itself.
 type components struct {
-	storage  storage.Provider
-	networks *network.Manager
-	// notify is nil when AF_VSOCK is unavailable.
-	notify      *qemu.NotifyListener
+	storage     storage.Provider
+	networks    *network.Manager
 	images      *images.Catalog
 	vm          *vm.Service
 	stopTimeout time.Duration
@@ -409,21 +397,6 @@ func newComponents(ctx context.Context, o *serveOptions, fw *attest.Firmware, re
 
 	c.networks = network.NewManager(o.stateDir, log)
 
-	// The port is part of the state dir contract: guests carry it in their
-	// vmm.notify_socket credential from boot, so a restarted vm-manager
-	// must listen on the port the earlier one recorded.
-	var notifier vm.Notifier = noNotify{}
-	notify, err := qemu.ListenNotifyPersistent(qemu.NotifyPortFile(o.stateDir), uint32(o.notifyPort), log) // #nosec G115 -- range checked in complete.
-	switch {
-	case errors.Is(err, qemu.ErrNotifyPortInUse):
-		return nil, err
-	case err != nil:
-		log.Warn("vsock notify listener unavailable: guests cannot report READY=1, VMs settle in state running instead of ready", "err", err)
-	default:
-		c.notify, notifier = notify, notify
-		log.Info("notify listener bound", "vsockPort", notify.Port(), "recordedIn", qemu.NotifyPortFile(o.stateDir))
-	}
-
 	c.images, err = images.Load(o.imageDir, log)
 	if err != nil {
 		return nil, fmt.Errorf("load images: %w", err)
@@ -443,6 +416,13 @@ func newComponents(ctx context.Context, o *serveOptions, fw *attest.Firmware, re
 	if err != nil {
 		return nil, fmt.Errorf("--launcher: %w", err)
 	}
+	if units, ok := launcher.Exec.(*proc.SystemdExec); ok {
+		binary, err := os.Executable()
+		if err != nil {
+			return nil, err
+		}
+		launcher.Exec = filteredUnits{Attacher: units, binary: binary}
+	}
 	detach := o.detachVMs && launcher.Persistent()
 	log.Info("vm launcher selected", "launcher", launcher.Mode(), "manager", launcher.Manager, "reason", launcher.Reason, "detachOnExit", detach)
 	if !launcher.Persistent() {
@@ -455,7 +435,7 @@ func newComponents(ctx context.Context, o *serveOptions, fw *attest.Firmware, re
 		TPM:              vm.TPM(tpm.New(tpm.Options{Exec: launcher.Exec, Logger: log})),
 		Runtime:          vm.QEMURuntime(qemu.New(qemu.Options{Exec: launcher.Exec, Logger: log, OVMFVarsTemplate: o.ovmfVars})),
 		Networks:         vm.Networks(c.networks),
-		Notify:           notifier,
+		Backend:          qemu.VsockDevice{Exec: launcher.Exec, Logger: log},
 		Attestor:         attestor,
 		OVMFCode:         o.ovmfCode,
 		OVMFVarsTemplate: o.ovmfVars,
@@ -524,7 +504,7 @@ func (c *components) ensureDefaultNetwork(ctx context.Context, name, cidr string
 }
 
 // close ends the VM service (detaching or stopping the VMs within the stop
-// timeout), then the networks and the notify listener. Safe on a partially
+// timeout), then the networks. Safe on a partially
 // built set.
 func (c *components) close(log *slog.Logger) error {
 	ctx, cancel := context.WithTimeout(context.Background(), c.stopTimeout+closeGrace)
@@ -540,23 +520,8 @@ func (c *components) close(log *slog.Logger) error {
 			errs = append(errs, fmt.Errorf("close networks: %w", err))
 		}
 	}
-	if c.notify != nil {
-		if err := c.notify.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close notify listener: %w", err))
-		}
-	}
 	if len(errs) > 0 {
 		log.Warn("shutdown finished with errors", "errors", errors.Join(errs...))
 	}
 	return errors.Join(errs...)
 }
-
-// noNotify stands in for the vsock listener on hosts without AF_VSOCK.
-// Subscribe returns a nil channel, which never delivers, so the VM service
-// times out into state running; Credential is empty, so guests get no
-// notify socket.
-type noNotify struct{}
-
-func (noNotify) Credential() string                        { return "" }
-func (noNotify) Subscribe(uint32) <-chan qemu.Notification { return nil }
-func (noNotify) Unsubscribe(uint32)                        {}

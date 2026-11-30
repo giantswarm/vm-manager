@@ -2,6 +2,7 @@ package deviceplugin
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -70,11 +71,10 @@ func pluginClient(t *testing.T, dir, socket string) pluginapi.DevicePluginClient
 func TestPlugin(t *testing.T) {
 	dir := shortDir(t)
 	kubelet := startKubelet(t, dir)
-	// /dev/null stands in for the device nodes: a character device every
-	// host has. The second device decides the health.
-	dev := filepath.Join(shortDir(t), "dev")
-	require.NoError(t, os.Symlink("/dev/null", dev))
-	p := New(Options{Dir: dir, Devices: []string{"/dev/null", dev}, Count: 3, CheckInterval: 20 * time.Millisecond, Instance: "pod-a",
+	// A misc device directory of the test's stands in for the kernel's: the
+	// second device decides the health.
+	misc := fakeMisc(t, "kvm")
+	p := New(Options{Dir: dir, Devices: []string{"/dev/kvm"}, SysClassMisc: misc, Count: 3, CheckInterval: 20 * time.Millisecond, Instance: "pod-a",
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -107,10 +107,11 @@ func TestPlugin(t *testing.T) {
 	for _, s := range alloc.GetContainerResponses()[0].GetDevices() {
 		specs = append(specs, s.GetHostPath()+"->"+s.GetContainerPath()+":"+s.GetPermissions())
 	}
-	assert.Equal(t, []string{"/dev/null->/dev/null:rw", dev + "->" + dev + ":rw"}, specs, "every device node, read-write, at its host path")
+	assert.Equal(t, []string{"/dev/kvm->/dev/kvm:rw"}, specs, "every device node, read-write, at its host path")
 
-	// A device node that disappears makes every device unhealthy.
-	require.NoError(t, os.Remove(dev))
+	// A device the kernel no longer has (its module unloaded) makes every
+	// device unhealthy.
+	require.NoError(t, os.RemoveAll(filepath.Join(misc, "kvm")))
 	next, err := stream.Recv()
 	require.NoError(t, err)
 	for _, d := range next.GetDevices() {
@@ -123,13 +124,28 @@ func TestPlugin(t *testing.T) {
 	require.Eventually(t, func() bool { return len(kubelet.registrations()) == 2 }, 5*time.Second, 10*time.Millisecond)
 }
 
+// fakeMisc is a misc device directory listing names, as sysfs does.
+func fakeMisc(t *testing.T, names ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for i, name := range names {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, name), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name, "dev"), []byte(fmt.Sprintf("10:%d\n", 232+i)), 0o600))
+	}
+	return dir
+}
+
 func TestDevicesPresent(t *testing.T) {
-	p := New(Options{Devices: []string{"/dev/null"}})
-	assert.True(t, p.devicesPresent())
-	p = New(Options{Devices: []string{"/dev/null"}, HostRoot: t.TempDir()})
-	assert.False(t, p.devicesPresent(), "the host root is where the nodes are looked up")
-	p = New(Options{Devices: []string{"/proc/self/status"}})
-	assert.False(t, p.devicesPresent(), "a regular file is no device node")
+	devices := []string{"/dev/kvm"}
+	assert.True(t, New(Options{Devices: devices, SysClassMisc: fakeMisc(t, "kvm")}).devicesPresent())
+	assert.False(t, New(Options{Devices: devices, SysClassMisc: fakeMisc(t)}).devicesPresent(), "a device the kernel lacks")
+	empty := fakeMisc(t, "kvm")
+	require.NoError(t, os.WriteFile(filepath.Join(empty, "kvm", "dev"), nil, 0o600))
+	assert.False(t, New(Options{Devices: devices, SysClassMisc: empty}).devicesPresent(), "a dev attribute without major:minor")
+	if _, err := os.Stat("/sys/class/misc"); err == nil {
+		// sysfs lists misc devices by name; /dev/null is a mem device.
+		assert.False(t, New(Options{Devices: []string{"/dev/null"}}).devicesPresent(), "the kernel's misc devices are the default")
+	}
 }
 
 // TestPluginRollout runs two instances in one kubelet directory, as a
@@ -140,8 +156,9 @@ func TestPluginRollout(t *testing.T) {
 	dir := shortDir(t)
 	kubelet := startKubelet(t, dir)
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	misc := fakeMisc(t, "kvm")
 	start := func(instance string) (*Plugin, context.CancelFunc, chan error) {
-		p := New(Options{Dir: dir, Devices: []string{"/dev/null"}, Count: 1, CheckInterval: 20 * time.Millisecond, Instance: instance, Logger: discard})
+		p := New(Options{Dir: dir, Devices: []string{"/dev/kvm"}, SysClassMisc: misc, Count: 1, CheckInterval: 20 * time.Millisecond, Instance: instance, Logger: discard})
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() { done <- p.Run(ctx) }()

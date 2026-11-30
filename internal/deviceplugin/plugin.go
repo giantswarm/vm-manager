@@ -1,12 +1,13 @@
-// Package deviceplugin is the kubelet device plugin that hands /dev/kvm and
-// /dev/vhost-vsock to an unprivileged vm-manager pod (`vm-manager
+// Package deviceplugin is the kubelet device plugin that hands /dev/kvm to an unprivileged vm-manager pod (`vm-manager
 // device-plugin`, a DaemonSet of the chart on the KVM nodes). A container
 // does not get a host device by mounting it: the device cgroup refuses the
 // open unless the runtime was told to admit it, which is what the kubelet
 // does for devices a device plugin allocates.
 //
 // The plugin advertises the resource ResourceName with Count devices while
-// every device node exists on the host; each allocation gives the container
+// the kernel has every device registered — a misc device's
+// /sys/class/misc/<name>, which sysfs shows in any container, so the plugin
+// mounts no device node of the host; each allocation gives the container
 // all the nodes, read-write (the devices are shared: a VM per allocation is
 // not the unit, a vm-manager pod is). It registers with the kubelet through
 // its registration socket and registers again whenever the kubelet removed
@@ -51,8 +52,11 @@ const (
 	DefaultCheckInterval = 5 * time.Second
 )
 
+// DefaultSysClassMisc lists the kernel's misc devices, /dev/kvm among them.
+const DefaultSysClassMisc = "/sys/class/misc"
+
 // DefaultDevices are the nodes every vm-manager needs.
-var DefaultDevices = []string{"/dev/kvm", "/dev/vhost-vsock"}
+var DefaultDevices = []string{"/dev/kvm"}
 
 // Options configure a Plugin.
 type Options struct {
@@ -61,9 +65,10 @@ type Options struct {
 	Dir string
 	// Devices are the host paths handed to each container, at the same path.
 	Devices []string
-	// HostRoot is where the host's root is seen to check the devices exist
-	// ("/" when the plugin sees the host's /dev, a mount of it otherwise).
-	HostRoot string
+	// SysClassMisc is where the kernel lists its misc devices
+	// (DefaultSysClassMisc): a device /dev/<name> is present while
+	// <SysClassMisc>/<name>/dev is.
+	SysClassMisc string
 	// Instance names this plugin's socket (the pod's name); the hostname
 	// when empty.
 	Instance string
@@ -93,8 +98,8 @@ func New(opts Options) *Plugin {
 	if len(opts.Devices) == 0 {
 		opts.Devices = DefaultDevices
 	}
-	if opts.HostRoot == "" {
-		opts.HostRoot = "/"
+	if opts.SysClassMisc == "" {
+		opts.SysClassMisc = DefaultSysClassMisc
 	}
 	if opts.Count <= 0 {
 		opts.Count = DefaultCount
@@ -208,12 +213,12 @@ func (p *Plugin) register(ctx context.Context) error {
 	return nil
 }
 
-// devicesPresent reports whether every device node exists on the host as a
-// character device.
+// devicesPresent reports whether the kernel has every device registered:
+// its misc device's dev attribute (major:minor) is there.
 func (p *Plugin) devicesPresent() bool {
 	for _, dev := range p.opts.Devices {
-		st, err := os.Stat(filepath.Join(p.opts.HostRoot, dev))
-		if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		raw, err := os.ReadFile(filepath.Join(p.opts.SysClassMisc, filepath.Base(dev), "dev")) // #nosec G304 -- sysfs
+		if err != nil || !strings.Contains(string(raw), ":") {
 			return false
 		}
 	}

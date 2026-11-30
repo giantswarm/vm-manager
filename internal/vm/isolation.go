@@ -13,10 +13,10 @@ import (
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
 )
 
-// Per-VM users. When vm-manager runs as root (the chart's pod), QEMU and
-// swtpm of every VM run as a user of their own, so a guest that takes over
-// its QEMU reaches neither the host nor another VM's disk, vTPM state or
-// files. Options.UIDBase starts the range:
+// Per-VM users. When vm-manager runs as root (the chart's pod), the QEMU,
+// swtpm and vsock backend of every VM run as a user of their own, so a guest
+// that takes over its QEMU reaches neither the host nor another VM's disk,
+// vTPM state, sockets or files. Options.UIDBase starts the range:
 //
 //	UIDBase + [0, 2^24)         one uid per VM (VM.UID), its primary group the same number
 //	UIDBase + 2^24 + [0, 2^24)  one group per network, from a hash of its name
@@ -31,16 +31,16 @@ import (
 //	<state>/, vms/, networks/, volumes/, images/   o+x: search, no listing
 //	<state>/vms/<id>/                  root:<uid> 0710
 //	<state>/vms/<id>/ovmf_vars.fd, console.log, the volume   <uid> 0600
-//	<state>/vms/<id>/tpm/, run/        <uid> 0700 (swtpm's state, the QMP socket)
+//	<state>/vms/<id>/tpm/, run/        <uid> 0700 (TPM state, QMP and vsock sockets)
 //	<state>/networks/<name>/           root:<network gid> 0710
 //	<state>/networks/<name>/<n>.sock   root:<uid> 0660 (the VM's port on the network)
 //
-// QEMU's processes carry the network's group, swtpm's none: the group lets
-// a VM's QEMU search its network's directory, and its own uid opens its own
-// port only, so no VM connects to another VM's port, on its network or any
-// other. Everything
-// vm-manager writes as root (vm.json, user-data, ssh keys, swtpm.log,
-// qemu.log) stays root's and lies in directories the VM's user cannot write.
+// QEMU's processes carry the network's group, swtpm's and the backend's
+// none: the group lets a VM's QEMU search its network's directory, and its
+// own uid opens its own port only, so no VM connects to another VM's port,
+// on its network or any other. Everything vm-manager writes as root
+// (vm.json, user-data, ssh keys, swtpm.log, qemu.log) stays root's and lies
+// in directories the VM's user cannot write.
 const (
 	// DefaultUIDBase is Options.UIDBase's default.
 	DefaultUIDBase uint32 = 0x70000000
@@ -84,9 +84,9 @@ func (s *Service) networkGID(name string) uint32 {
 	return s.opts.UIDBase + maxVMUsers + h.Sum32()%maxVMUsers
 }
 
-// tpmUser is the identity the VM's swtpm runs as; nil without per-VM users
+// vmUser is the identity the VM's swtpm and vsock backend run as; nil without per-VM users
 // and for a record from before them, whose processes run as root.
-func (s *Service) tpmUser(rec *VM) *proc.Identity {
+func (s *Service) vmUser(rec *VM) *proc.Identity {
 	if !s.isolated() || rec.UID == 0 {
 		return nil
 	}
@@ -96,7 +96,7 @@ func (s *Service) tpmUser(rec *VM) *proc.Identity {
 // qemuUser is the identity the VM's QEMU runs as: swtpm's plus the group of
 // its network.
 func (s *Service) qemuUser(rec *VM) *proc.Identity {
-	u := s.tpmUser(rec)
+	u := s.vmUser(rec)
 	if u != nil {
 		u.Groups = []uint32{s.networkGID(rec.Network)}
 	}
@@ -104,8 +104,8 @@ func (s *Service) qemuUser(rec *VM) *proc.Identity {
 }
 
 // isolate prepares a start of e's processes as the VM's user: a record
-// without a uid gets one, and the directories on the way to what QEMU and
-// swtpm open are made reachable for that user alone. The files themselves
+// without a uid gets one, and its processes can traverse the directories
+// leading to the files they use. The files themselves
 // are handed over by the runtime (qemu.Spec.User, tpm.Config.User).
 func (s *Service) isolate(e *entry, phase qemu.Phase, img images.Image, netSocket string) error {
 	if !s.isolated() {

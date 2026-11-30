@@ -29,22 +29,31 @@ done
 server_sc() { deployment "$@" | sed -n '/^ *- name: vm-manager$/,$p' | sed -n '/^ *securityContext:$/,/^ *image:/p'; }
 server_sc | grep -q '^ *privileged: false$' || fail "the server container must not be privileged"
 server_sc | grep -q '^ *allowPrivilegeEscalation: false$' || fail "the server container must not escalate privileges"
-server_sc | grep -q '^ *type: Unconfined$' || fail "the server container runs Unconfined under its own filter"
+server_sc | grep -q '^ *type: RuntimeDefault$' || fail "the server container needs RuntimeDefault"
+if render | grep 'Unconfined' >/dev/null; then fail "render contains Unconfined"; fi
 [ "$(server_sc | sed -n '/^ *add:$/,/^ *drop:$/p' | grep -c '^ *- [A-Z_]*$')" = 7 ] || fail "the server container adds exactly its seven capabilities"
 server_sc | sed -n '/^ *drop:$/,+1p' | grep -q '^ *- ALL$' || fail "the server container drops every other capability"
+server_sc | grep -q '^ *readOnlyRootFilesystem: true$' || fail "the server container writes its root filesystem"
+# The security context is the chart's, not a value: none adds a capability,
+# a profile or privileges.
+for key in securityContext podSecurityContext; do
+  if render --set "$key.privileged=true" >/dev/null 2>&1; then
+    fail "the chart still takes $key: the pod's security context is fixed"
+  fi
+done
 deployment | grep -q '^ *giantswarm.io/kvm: "1"$' || fail "the Deployment requests no device from the device plugin"
 if deployment | grep -q 'hostPath'; then
   fail "the Deployment mounts a hostPath: component inputs are artifacts and volumes, never node paths"
 fi
-# The device plugin: the only node paths of the chart, the kubelet's device
-# plugin directory and the two device nodes, as root without capabilities;
-# its pods carry a name of their own, outside the server's selector.
+# The device plugin: the only node path of the chart, the kubelet's device
+# plugin directory (the devices' health comes from sysfs), as root without
+# capabilities; its pods carry a name of their own, outside the server's
+# selector.
 plugin() { render --show-only templates/daemonset-device-plugin.yaml "$@"; }
-[ "$(plugin | grep -c '^ *path: ')" = 3 ] || fail "the device plugin mounts more than the kubelet's directory and the two devices"
-for p in /var/lib/kubelet/device-plugins /dev/kvm /dev/vhost-vsock; do
-  plugin | grep -qx " *path: $p" || fail "the device plugin does not mount $p"
-done
+[ "$(plugin | grep -c '^ *path: ')" = 1 ] || fail "the device plugin mounts more than the kubelet's directory"
+plugin | grep -qx ' *path: /var/lib/kubelet/device-plugins' || fail "the device plugin does not mount the kubelet's directory"
 plugin | grep -qx ' *- device-plugin' || fail "the DaemonSet does not run vm-manager device-plugin"
+plugin | grep -q -- '--host-root\|--device' && fail "the device plugin takes a host root or device list: it hands /dev/kvm alone"
 plugin | grep -q 'privileged: true' && fail "the device plugin must not be privileged"
 plugin | sed -n '/^ *drop:$/,+1p' | grep -q '^ *- ALL$' || fail "the device plugin keeps capabilities"
 plugin | grep -qx ' *app.kubernetes.io/name: vm-manager-device-plugin' || fail "the device plugin's pods must not carry the server's selector labels"
@@ -64,7 +73,7 @@ fi
 if render --set seccompFilter=false >/dev/null 2>&1; then
   fail "the chart still takes seccompFilter: there is no way to run without the filter"
 fi
-# The init container needs no vsock: the runtime's own seccomp profile.
+# The init container uses the runtime's own seccomp profile.
 init_sc() { deployment "$@" | sed -n '/^ *- name: guest-image$/,/^ *containers:$/p' | sed -n '/^ *securityContext:$/,/^ *resources:/p'; }
 init_sc | grep -q '^ *type: RuntimeDefault$' || fail "the guest-image init container runs without the runtime's seccomp profile"
 deployment | grep -q '^ *type: Recreate$' || fail "the Deployment must roll with Recreate"

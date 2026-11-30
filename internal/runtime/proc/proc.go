@@ -1,5 +1,5 @@
 // Package proc starts and supervises the long-running host processes the VM
-// runtime is made of: QEMU (internal/runtime/qemu) and swtpm (internal/tpm).
+// runtime is made of: QEMU and the vsock backend (internal/runtime/qemu), and swtpm (internal/tpm).
 // Exec is the injectable seam, the long-running counterpart of host.Runner.
 // There are three launchers:
 //
@@ -86,7 +86,7 @@ type Handle struct {
 	PID int `json:"pid"`
 }
 
-// UnitName is the transient unit for one role (qemu, swtpm) of one VM:
+// UnitName is the transient unit for one role (qemu, swtpm or vsock) of one VM:
 // vm-manager-<id>-<role>. Service names are flat, unlike slice names, so the
 // dashes carry no hierarchy.
 func UnitName(vmID, role string) string {

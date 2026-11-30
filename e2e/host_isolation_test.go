@@ -37,16 +37,18 @@ const (
 )
 
 // isolationRunFlags are the docker run flags of the container besides its
-// name, volumes and image: the chart's security context. The two device
-// nodes are what the device plugin allocates (internal/deviceplugin), the
-// capabilities and Unconfined with no_new_privs the container's
+// name, volumes and image: the chart's security context. The KVM device
+// is what the device plugin allocates (internal/deviceplugin), the
+// capabilities and no_new_privs the container's
 // securityContext; vm-manager filters itself, always.
 var isolationRunFlags = []string{
-	"--device", "/dev/kvm", "--device", "/dev/vhost-vsock",
+	"--device", "/dev/kvm",
 	"--cap-drop", "ALL",
 	"--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "KILL",
 	"--cap-add", "SETGID", "--cap-add", "SETUID", "--cap-add", "SETPCAP",
-	"--security-opt", "seccomp=unconfined", "--security-opt", "no-new-privileges",
+	"--security-opt", "no-new-privileges",
+	// readOnlyRootFilesystem, with /tmp the chart's emptyDir.
+	"--read-only", "--tmpfs", "/tmp",
 }
 
 // isolationCapBnd is the bounding set of those capabilities: CHOWN 0,
@@ -57,7 +59,7 @@ const isolationCapBnd = "00000000000001eb"
 type isolationVM struct {
 	name, network, cidr string
 	v                   vm.VM
-	qemu, swtpm         procStatus
+	qemu, swtpm, vsock  procStatus
 }
 
 // TestHostIsolation runs vm-manager as root in its own container image, as
@@ -119,16 +121,19 @@ func TestHostIsolation(t *testing.T) {
 	assert.Equal(t, "0 0 0 0", server.field("Uid"), "vm-manager runs as root, the per-VM users need it")
 	assert.Equal(t, isolationCapBnd, server.field("CapBnd"), "vm-manager's bounding set is its seven capabilities")
 	assert.Equal(t, "1", server.field("NoNewPrivs"))
-	assert.Equal(t, "2", server.field("Seccomp"), "vm-manager runs under its own filter in an Unconfined container")
-	assert.Equal(t, "1", server.field("Seccomp_filters"))
+	assert.Equal(t, "2", server.field("Seccomp"), "vm-manager runs under its own filter and the container runtime default")
+	serverFilters, err := strconv.Atoi(server.field("Seccomp_filters"))
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, serverFilters, 2)
 	assert.True(t, c.logged(ctx, "seccomp filter in force"), "vm-manager logs that the filter refused its probe")
 
 	children := childrenOf(t, c.pid(ctx))
 	for _, x := range vms {
 		x.qemu = findChild(t, children, "guest="+x.v.ID)
 		x.swtpm = findChild(t, children, "dir="+filepath.Join(isolationStateDir, "vms", x.v.ID, "tpm"))
-		t.Logf("vm %s: qemu pid %d %s; swtpm pid %d %s", x.name, x.qemu.pid, x.qemu.summary(), x.swtpm.pid, x.swtpm.summary())
-		for _, p := range []procStatus{x.qemu, x.swtpm} {
+		x.vsock = findChild(t, children, "uds-path="+qemu.VsockPath(x.v.Paths.RunDir()))
+		t.Logf("vm %s: qemu pid %d %s; swtpm pid %d %s; vsock pid %d %s", x.name, x.qemu.pid, x.qemu.summary(), x.swtpm.pid, x.swtpm.summary(), x.vsock.pid, x.vsock.summary())
+		for _, p := range []procStatus{x.qemu, x.swtpm, x.vsock} {
 			id := strconv.FormatUint(uint64(x.v.UID), 10)
 			assert.Equal(t, strings.Repeat(id+" ", 3)+id, p.field("Uid"), "pid %d (%s) runs as the VM's user, real, effective, saved and fs", p.pid, p.comm)
 			assert.Equal(t, strings.Repeat(id+" ", 3)+id, p.field("Gid"), "pid %d (%s) runs with the VM's group", p.pid, p.comm)
@@ -137,6 +142,9 @@ func TestHostIsolation(t *testing.T) {
 			}
 			assert.Equal(t, "1", p.field("NoNewPrivs"), "pid %d (%s)", p.pid, p.comm)
 		}
+		assert.Equal(t, "2", x.vsock.field("Seccomp"))
+		assert.Equal(t, server.field("Seccomp_filters"), x.vsock.field("Seccomp_filters"))
+		assert.Empty(t, x.vsock.field("Groups"))
 		assert.Empty(t, x.swtpm.field("Groups"), "swtpm has no supplementary group")
 		assert.Len(t, strings.Fields(x.qemu.field("Groups")), 1, "QEMU has its network's group")
 		assert.Equal(t, "2", x.qemu.field("Seccomp"), "QEMU runs under seccomp filters")
@@ -167,6 +175,12 @@ func TestHostIsolation(t *testing.T) {
 		"the VMs directory list":               "ls " + filepath.Join(isolationStateDir, "vms"),
 	} {
 		assert.Error(t, asA(script), "VM a's user must not reach %s (%s)", what, script)
+	}
+
+	// Check the errno from connect itself, before sending any protocol data.
+	for _, name := range []string{"vsock.sock", "vhost-vsock.sock", fmt.Sprintf("vsock.sock_%d", qemu.NotifyPort)} {
+		path := filepath.Join(bDir, "run", name)
+		require.NoError(t, asA(`perl -MSocket -e 'socket(my $s, AF_UNIX, SOCK_STREAM, 0) or die $!; connect($s, sockaddr_un($ARGV[0])) and die "connected"; exit($!{EACCES} ? 0 : 1)' `+path), "connect to %s", path)
 	}
 
 	var deleted api.DeletedResponse
@@ -240,7 +254,6 @@ func runContainer(ctx context.Context, t *testing.T, ref, imageDir string) *cont
 	args = append(args,
 		"-v", imageDir+":"+isolationImageDir+":ro",
 		"-v", volume+":"+isolationStateDir,
-		"--tmpfs", "/tmp",
 		ref, "-v", "serve",
 		"--listen", addr,
 		"--launcher", "process",

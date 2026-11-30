@@ -76,7 +76,7 @@ func newServices(t *testing.T) api.Services {
 		TPM:              d.TPM,
 		Runtime:          d.Runtime,
 		Networks:         d.Networks,
-		Notify:           d.Notifier,
+		Backend:          d.Backend,
 		OVMFCode:         filepath.Join(imageDir, "OVMF_CODE.fd"),
 		OVMFVarsTemplate: filepath.Join(imageDir, "OVMF_VARS.fd"),
 		Region:           "host1",

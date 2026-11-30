@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/giantswarm/vm-manager/internal/apierr"
+	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
 )
 
 const (
@@ -33,9 +34,8 @@ const (
 	MaxConsoleLines = 10000
 )
 
-// Exec runs cmd on the guest as root over ssh on AF_VSOCK, authenticated with
-// the key vm-manager generated for the VM. The connection goes to the vsock
-// CID of the VM's own QEMU, never through the virtual network, so another VM
+// Exec runs cmd as root over SSH through the VM's private vsock backend,
+// authenticated with the VM's key. It bypasses the virtual network, so another VM
 // cannot take it over by claiming the guest's address. The guest's host key
 // is pinned on first use. A non-zero exit is a result, not an error.
 func (s *Service) Exec(ctx context.Context, id string, cmd []string) (ExecResult, error) {
@@ -58,8 +58,8 @@ func (s *Service) Exec(ctx context.Context, id string, cmd []string) (ExecResult
 		return ExecResult{}, err
 	}
 
-	addr := fmt.Sprintf("vsock/%d", rec.CID)
-	conn, err := s.opts.Vsock.DialVsock(ctx, rec.CID, sshVsockPort)
+	addr := qemu.VsockPath(rec.Paths.RunDir())
+	conn, err := s.opts.DialVsock(ctx, addr, sshVsockPort, s.vmUser(rec))
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("dial %s port %d: %w", addr, sshVsockPort, err)
 	}

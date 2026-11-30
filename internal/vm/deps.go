@@ -102,19 +102,10 @@ type PortForward interface {
 	Close() error
 }
 
-// VsockDialer connects to a port of a guest over AF_VSOCK, addressed by the
-// vsock CID the guest's QEMU was started with (HostVsock). Only vm-manager's
-// own QEMU holds a CID, so no other VM or pod can answer in its place.
-type VsockDialer interface {
-	DialVsock(ctx context.Context, cid, port uint32) (net.Conn, error)
-}
-
-// Notifier delivers sd_notify messages from guests (qemu.NotifyListener).
-type Notifier interface {
-	// Credential is the value of the vmm.notify_socket credential.
-	Credential() string
-	Subscribe(cid uint32) <-chan qemu.Notification
-	Unsubscribe(cid uint32)
+// VsockBackend owns the process and notify listener of one QEMU run.
+type VsockBackend interface {
+	Start(context.Context, qemu.VsockConfig) (qemu.VsockInstance, error)
+	Attach(context.Context, qemu.VsockConfig, proc.Handle) (qemu.VsockInstance, error)
 }
 
 // ImageCatalog resolves image references (images.Catalog).

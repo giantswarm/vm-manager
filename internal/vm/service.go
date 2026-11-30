@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -73,7 +74,7 @@ func FindOVMF() (code, vars string) {
 }
 
 // Options configure the Service. Images, Storage, TPM, Runtime, Networks and
-// Notify are required.
+// Backend are required.
 type Options struct {
 	// StateDir holds vms/<id>/ and networks.json. Keep it short: unix socket
 	// paths below it are limited to qemu.MaxUnixSocketPath bytes.
@@ -83,9 +84,9 @@ type Options struct {
 	TPM      TPMManager
 	Runtime  Runtime
 	Networks NetworkManager
-	Notify   Notifier
-	// Vsock reaches the guests' sshd for Exec; nil uses HostVsock.
-	Vsock VsockDialer
+	Backend  VsockBackend
+	// DialVsock connects Exec to the guest through its private socket.
+	DialVsock func(context.Context, string, uint32, *proc.Identity) (net.Conn, error)
 	// Attestor judges guest quotes; nil uses imds.NoopAttestor, which accepts
 	// every quote and is for bring-up only.
 	Attestor imds.Attestor
@@ -99,7 +100,7 @@ type Options struct {
 	InstallTimeout time.Duration
 	BootTimeout    time.Duration
 	StopTimeout    time.Duration
-	// UIDBase, when not 0, runs the QEMU and swtpm of every VM as a user of
+	// UIDBase, when not 0, runs each VM's processes as a user of
 	// its own, from this uid up (isolation.go); vm-manager must be root.
 	// 0 runs them as vm-manager's own user.
 	UIDBase uint32
@@ -121,7 +122,7 @@ func (o *Options) defaults() error {
 	var missing []string
 	for name, ok := range map[string]bool{
 		"StateDir": o.StateDir != "", "Images": o.Images != nil, "Storage": o.Storage != nil,
-		"TPM": o.TPM != nil, "Runtime": o.Runtime != nil, "Networks": o.Networks != nil, "Notify": o.Notify != nil,
+		"TPM": o.TPM != nil, "Runtime": o.Runtime != nil, "Networks": o.Networks != nil, "Backend": o.Backend != nil,
 	} {
 		if !ok {
 			missing = append(missing, name)
@@ -137,8 +138,8 @@ func (o *Options) defaults() error {
 	if o.Attestor == nil {
 		o.Attestor = &imds.NoopAttestor{}
 	}
-	if o.Vsock == nil {
-		o.Vsock = HostVsock{}
+	if o.DialVsock == nil {
+		o.DialVsock = qemu.DialVsock
 	}
 	if o.OVMFCode == "" || o.OVMFVarsTemplate == "" {
 		code, vars := FindOVMF()
@@ -218,6 +219,7 @@ type entry struct {
 type process struct {
 	phase    qemu.Phase
 	tpm      TPMInstance
+	vsock    qemu.VsockInstance
 	inst     Instance
 	wait     <-chan proc.ExitStatus
 	notify   <-chan qemu.Notification
@@ -430,7 +432,7 @@ func (s *Service) detachAll(entries []*entry) {
 	for _, e := range entries {
 		s.mu.Lock()
 		p := e.proc
-		id, cid, state := e.rec.ID, e.rec.CID, e.rec.State
+		id, state := e.rec.ID, e.rec.State
 		s.mu.Unlock()
 		if p == nil {
 			continue
@@ -438,9 +440,7 @@ func (s *Service) detachAll(entries []*entry) {
 		if err := p.inst.Detach(); err != nil {
 			s.log.Warn("detaching vm", "id", id, "err", err)
 		}
-		if p.phase == qemu.PhaseBoot {
-			s.opts.Notify.Unsubscribe(cid)
-		}
+		p.vsock.Detach()
 		s.log.Info("vm left running", "id", id, "state", state, "pid", p.inst.PID())
 		detached++
 	}

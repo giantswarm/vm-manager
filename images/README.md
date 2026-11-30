@@ -155,12 +155,11 @@ cache, `make images verify` (everything, warm) ~30 s.
   `machines.target`. `systemd-pcrphase*` are the systemd defaults.
 - sshd answers on AF_VSOCK only: `systemd-ssh-generator` binds vsock port 22
   (`sshd-vsock.socket`) to Arch's per-connection `sshd@.service`, and `exec_vm` dials it
-  on the VM's vsock CID from the host. `sshd.service`, which would listen on TCP 22 of
+  through `run/vsock.sock` in that VM's state directory on the host. `sshd.service`, which would listen on TCP 22 of
   every address, reachable from every pod and peer VM, stays disabled.
   `/etc/ssh/sshd_config.d/10-vm-manager.conf` sets `PasswordAuthentication no` and
   `KbdInteractiveAuthentication no` (root's password is locked; vm-manager's per-VM key
-  is the way in). A person reaches a guest with `ssh -i <state-dir>/vms/<id>/ssh_key
-  root@vsock/<cid>` from the host.
+  is the way in).
 - `resolved.conf.d/10-vm-manager.conf` (root and initrd): `LLMNR=no` and `MulticastDNS=no`.
   systemd-resolved would otherwise answer and trust multicast names from every peer VM
   and pod on UDP and TCP 5355 and UDP 5353. DNS comes from the network's DHCP server.

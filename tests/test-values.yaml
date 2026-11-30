@@ -1,6 +1,5 @@
 # Values for the chart smoke on a KVM runner (.github/workflows/chart.yml,
-# job smoke): a kind cluster whose node has the runner's /dev/kvm and
-# /dev/vhost-vsock, the image built from the branch, the device plugin and
+# job smoke): a kind cluster whose node has the runner's /dev/kvm, the image built from the branch, the device plugin and
 # vm-manager's own seccomp filter as everywhere. The guest image fetch is off:
 # a branch build publishes no guest image artifact, releases do, so the pod
 # starts with an empty image directory (readiness does not depend on an

@@ -15,8 +15,8 @@ import (
 // reattach picks the processes of a VM recorded live back up after a
 // vm-manager restart, in the order a start would have created them: the
 // target volume is reopened, the network lease looked up (QEMU reconnects
-// its netdev by itself once its port on the network is back), swtpm and QEMU
-// are attached through the handles in the record, the notify subscription
+// its netdev by itself once its port on the network is back), swtpm, the vsock backend and QEMU
+// are attached through the handles in the record, the notify listener
 // is renewed for an installed boot, and the supervisor resumes, so a later
 // exit is handled exactly as it would have been before the restart. A stop
 // that was in flight is resumed. The record's state is left as it was.
@@ -46,7 +46,7 @@ func (s *Service) reattach(ctx context.Context, e *entry) (err error) {
 	if err != nil {
 		return fmt.Errorf("attach network: %w", err)
 	}
-	if s.tpmUser(rec) != nil {
+	if s.vmUser(rec) != nil {
 		// The VM's port is new: let the VM's QEMU reconnect.
 		if err := s.shareNetwork(att.SocketPath, rec.Network, rec.UID); err != nil {
 			return err
@@ -67,15 +67,25 @@ func (s *Service) reattach(ctx context.Context, e *entry) (err error) {
 		img, _ = s.opts.Images.Get(rec.Image)
 	}
 	spec := s.qemuSpec(rec, rec.Phase, img, att.SocketPath, att.MAC, t.SocketPath())
+	v, backendErr := s.opts.Backend.Attach(ctx, s.vsockConfig(rec), rec.Processes.Vsock)
 	inst, err := s.opts.Runtime.Attach(ctx, spec, rec.Processes.QEMU)
 	if err != nil {
 		s.stopTPM(rec.ID, t)
-		return err
+		if v != nil {
+			err = errors.Join(err, v.Stop())
+		}
+		return errors.Join(err, backendErr)
 	}
 
-	p := &process{phase: rec.Phase, tpm: t, inst: inst, wait: inst.Wait(), done: make(chan struct{})}
+	if backendErr != nil {
+		// A VM needs its private backend for both readiness and guest access.
+		err := inst.Kill()
+		s.stopTPM(rec.ID, t)
+		return errors.Join(fmt.Errorf("reattach vsock backend: %w", backendErr), err)
+	}
+	p := &process{vsock: v, phase: rec.Phase, tpm: t, inst: inst, wait: inst.Wait(), done: make(chan struct{})}
 	if rec.Phase == qemu.PhaseBoot {
-		p.notify = s.opts.Notify.Subscribe(rec.CID)
+		p.notify = v.Messages()
 	}
 	s.log.Info("vm reattached", "id", rec.ID, "state", rec.State, "pid", inst.PID())
 	id, stopping := rec.ID, rec.State == StateStopping

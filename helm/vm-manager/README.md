@@ -6,7 +6,7 @@ compatibility fallback; see the [OAuth registration guide](../../docs/oauth-clie
 VM provisioning service for the Agent Platform — KVM virtual machines with an instance metadata service, a vTPM with measured boot, an immutable image and attestation, exposed as REST and MCP
 
 vm-manager as a platform pod: the Deployment runs unprivileged on a KVM node,
-`/dev/kvm` and `/dev/vhost-vsock` handed to it by vm-manager's own kubelet
+`/dev/kvm` handed to it by vm-manager's own kubelet
 device plugin (a DaemonSet of the chart, `devicePlugin`), seven capabilities
 and its own seccomp filter, always installed, QEMU and swtpm as its children
 (`--launcher process`) each VM's under a user of its own, the state directory on
@@ -87,8 +87,6 @@ chart installs it as `components.vm-manager`.
 | serviceAccount.name | string | `""` | ServiceAccount name (generated when empty). |
 | podAnnotations | object | `{}` | Annotations on the pod. |
 | podLabels | object | `{}` | Labels on the pod. |
-| podSecurityContext | object | `{}` | Pod security context. |
-| securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"add":["CHOWN","DAC_OVERRIDE","FOWNER","KILL","SETGID","SETUID","SETPCAP"],"drop":["ALL"]},"privileged":false,"runAsGroup":0,"runAsUser":0,"seccompProfile":{"type":"Unconfined"}}` | Container security context: unprivileged. /dev/kvm and /dev/vhost-vsock come from the device plugin (devicePlugin), nothing is mounted from the node. Root with seven capabilities and nothing else: vm-manager starts the QEMU and swtpm of each VM as a user of their own (SETUID, SETGID, SETPCAP to empty their capability sets), hands them their files (CHOWN, FOWNER), reads and removes what those users own (DAC_OVERRIDE) and stops their processes (KILL). Unconfined, because the runtime's default seccomp profile refuses AF_VSOCK, which the guests' READY=1 and ssh need: vm-manager always installs that default set plus AF_VSOCK on itself, and on every process it starts, before it serves, and refuses to start when that filter is not in force or vsock is refused. No bridges, no tap devices, no CAP_NET_ADMIN: the networks are userspace. |
 | devicePlugin.count | int | `10` | How many pods of a node may hold the devices at once. |
 | devicePlugin.resources | object | `{"requests":{"cpu":"10m","memory":"32Mi"}}` | Resources of the device plugin. |
 | service.type | string | `"ClusterIP"` | Service type. |

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -24,7 +23,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/images"
 	"github.com/giantswarm/vm-manager/internal/imds"
 	"github.com/giantswarm/vm-manager/internal/metrics"
-	"github.com/giantswarm/vm-manager/internal/runtime/seccomp"
+	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 	"github.com/giantswarm/vm-manager/internal/vm"
 )
 
@@ -33,25 +32,16 @@ import (
 // runs in a process of its own rather than this test binary.
 const serveWiringHelperEnv = "VM_MANAGER_TEST_SERVE_WIRING"
 
-// TestServeWiring runs TestServeWiringHelper in a child process. Where a
-// seccomp filter around this process already refuses AF_VSOCK (a CI
-// container under its runtime's default profile), serve refuses to start and
-// names it; everywhere else the wiring must hold.
 func TestServeWiring(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestServeWiringHelper$", "-test.v") // #nosec G204 G702 -- the test binary itself
 	cmd.Env = append(os.Environ(), serveWiringHelperEnv+"=1")
 	out, err := cmd.CombinedOutput()
-	if errors.Is(seccomp.CheckVsock(), seccomp.ErrVsockRefused) {
-		require.Error(t, err, "serve ran under a filter that refuses vsock:\n%s", out)
-		assert.Contains(t, string(out), seccomp.ErrVsockRefused.Error())
-		return
-	}
 	require.NoError(t, err, "%s", out)
 	assert.Contains(t, string(out), "--- PASS: TestServeWiringHelper")
 }
 
 // TestServeWiringHelper runs serve the way CI does: a fresh state dir, no
-// images, no /dev/kvm and possibly no AF_VSOCK in the kernel. Every component
+// images and no /dev/kvm. Every component
 // must come up, the default network must exist, and cancelling the context
 // must shut it all down within a few seconds.
 func TestServeWiringHelper(t *testing.T) {
@@ -180,10 +170,6 @@ func TestServeOptionsComplete(t *testing.T) {
 	assert.ErrorContains(t, o.complete(), "--network-subnet")
 
 	o = base()
-	o.notifyPort = -1
-	assert.ErrorContains(t, o.complete(), "--notify-port")
-
-	o = base()
 	o.defaultNetwork = ""
 	assert.ErrorContains(t, o.complete(), "--default-network")
 
@@ -300,4 +286,21 @@ func TestWarnDeprecatedOAuthOptions(t *testing.T) {
 func TestAllowPrivateOAuthURLsFlagStillParses(t *testing.T) {
 	cmd := newServeCmd()
 	require.NoError(t, cmd.Flags().Parse([]string{"--allow-private-oauth-urls=true"}))
+}
+
+func TestFilteredUnits(t *testing.T) {
+	backend, err := exec.LookPath("true")
+	require.NoError(t, err)
+	fake := &proc.FakeExec{}
+	launcher := filteredUnits{Attacher: fake, binary: "/usr/local/bin/vm-manager"}
+	child := proc.Cmd{Path: "true", Args: []string{"--guest-cid", "3"}, Unit: proc.UnitName("test", "vsock"), User: &proc.Identity{UID: 123, GID: 123}}
+	p, err := launcher.Start(t.Context(), child)
+	require.NoError(t, err)
+	want := child
+	want.Path = launcher.binary
+	want.Args = []string{filteredExec, "--", backend, "--guest-cid", "3"}
+	assert.Equal(t, []proc.Cmd{want}, fake.Started())
+	attached, err := launcher.Attach(t.Context(), p.Handle())
+	require.NoError(t, err)
+	assert.Same(t, p, attached)
 }

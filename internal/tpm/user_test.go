@@ -2,8 +2,10 @@ package tpm
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -98,8 +100,16 @@ func gidOther(t *testing.T) uint32 {
 	t.Helper()
 	groups, err := os.Getgroups()
 	require.NoError(t, err)
+	probe := t.TempDir()
 	for _, g := range groups {
 		if g != os.Getgid() {
+			// A user namespace may report an unmapped supplementary group
+			// as the overflow gid. It cannot own a file in this namespace.
+			err := os.Chown(probe, -1, g)
+			if errors.Is(err, syscall.EINVAL) {
+				continue
+			}
+			require.NoError(t, err)
 			return uint32(g) // #nosec G115 -- an id
 		}
 	}
