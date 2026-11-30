@@ -2,9 +2,11 @@ package network
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -42,7 +44,6 @@ func TestManagerLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "dev", dev.Name())
 	assert.Equal(t, "10.42.0.1", dev.GatewayIP().String())
-	assert.Equal(t, "10.42.0.254", dev.HostIP().String())
 	assert.Equal(t, "10.42.0.0/24", dev.Prefix().String())
 
 	_, err = m.Create(ctx, Spec{Name: "dev", CIDR: "10.43.0.0/24"})
@@ -71,8 +72,6 @@ func TestManagerLifecycle(t *testing.T) {
 
 	_, err = dev.Attach(ctx, "vm-2")
 	require.ErrorIs(t, err, apierr.ErrConflict, "closed network refuses attachments")
-	_, err = dev.Dial(ctx, "10.42.0.2:22")
-	require.ErrorIs(t, err, apierr.ErrConflict)
 	_, err = dev.ListenIMDS()
 	require.ErrorIs(t, err, apierr.ErrConflict)
 	require.NoError(t, dev.Close(), "Close is idempotent")
@@ -256,13 +255,18 @@ func TestNetworkDirPermissions(t *testing.T) {
 	assert.Equal(t, os.FileMode(0o750), info.Mode().Perm()&0o750)
 }
 
-func TestHostAliasNATIsOptIn(t *testing.T) {
-	spec := Spec{Name: "dev", CIDR: "10.42.0.0/24"}
+func TestNothingTranslatesToLoopback(t *testing.T) {
+	spec := Spec{Name: "dev", CIDR: "10.42.0.0/24", EnableIMDS: true}
 	l, err := resolve(spec)
 	require.NoError(t, err)
+	cfg := configuration(spec, l)
 
-	assert.Empty(t, configuration(spec, l).NAT, "loopback is not exposed unless asked for")
+	assert.Empty(t, cfg.NAT, "no guest address leads to the host's loopback")
+	assert.Equal(t, []string{IMDSIP}, cfg.GatewayVirtualIPs, "the gateway answers for the IMDS alone")
+	assert.Contains(t, cfg.DHCPStaticLeases, "10.42.0.254", "the reserved address is never leased")
+	assert.False(t, l.poolContains(netip.MustParseAddr("10.42.0.254")))
 
-	spec.EnableHostAlias = true
-	assert.Equal(t, map[string]string{l.host.String(): loopback}, configuration(spec, l).NAT)
+	var restored Spec
+	require.NoError(t, json.Unmarshal([]byte(`{"name":"dev","cidr":"10.42.0.0/24","enableIMDS":true,"enableHostAlias":true}`), &restored))
+	assert.Empty(t, configuration(restored, l).NAT, "a state written with the removed host alias restores without it")
 }

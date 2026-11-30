@@ -47,19 +47,16 @@ type Spec struct {
 	// EnableIMDS makes 169.254.169.254 reachable from guests and allows
 	// ListenIMDS; without it, connections to the IMDS address are refused.
 	EnableIMDS bool `json:"enableIMDS"`
-	// EnableHostAlias translates the host alias address (HostIP) to the
-	// host's loopback, exposing every service bound to 127.0.0.1 on the host
-	// to every guest, vm-manager's own API included. Off by default; the
-	// address stays reserved either way.
-	EnableHostAlias bool `json:"enableHostAlias"`
 }
 
 // layout is the resolved addressing of a Spec.
 type layout struct {
-	prefix    netip.Prefix
-	network   netip.Addr
-	gateway   netip.Addr
-	host      netip.Addr
+	prefix  netip.Prefix
+	network netip.Addr
+	gateway netip.Addr
+	// reserved is the last host address: never leased, never answered, so
+	// no guest's address depends on whether it was ever in use.
+	reserved  netip.Addr
 	broadcast netip.Addr
 }
 
@@ -87,15 +84,15 @@ func resolve(spec Spec) (layout, error) {
 		network:   prefix.Addr(),
 		broadcast: lastAddr(prefix),
 	}
-	l.host = l.broadcast.Prev()
+	l.reserved = l.broadcast.Prev()
 	l.gateway = l.network.Next()
 	if spec.GatewayIP != "" {
 		gw, err := netip.ParseAddr(spec.GatewayIP)
 		if err != nil {
 			return layout{}, fmt.Errorf("%w: gateway %q: %v", apierr.ErrInvalid, spec.GatewayIP, err)
 		}
-		if !prefix.Contains(gw) || gw == l.network || gw == l.broadcast || gw == l.host {
-			return layout{}, fmt.Errorf("%w: gateway %q must be a host address of %s other than %s", apierr.ErrInvalid, spec.GatewayIP, prefix, l.host)
+		if !prefix.Contains(gw) || gw == l.network || gw == l.broadcast || gw == l.reserved {
+			return layout{}, fmt.Errorf("%w: gateway %q must be a host address of %s other than %s", apierr.ErrInvalid, spec.GatewayIP, prefix, l.reserved)
 		}
 		l.gateway = gw
 	}
@@ -109,7 +106,7 @@ func (l layout) hostNumber(ip netip.Addr) uint32 {
 
 // poolContains reports whether ip is an address Attach may hand out.
 func (l layout) poolContains(ip netip.Addr) bool {
-	return l.prefix.Contains(ip) && ip != l.network && ip != l.gateway && ip != l.host && ip != l.broadcast
+	return l.prefix.Contains(ip) && ip != l.network && ip != l.gateway && ip != l.reserved && ip != l.broadcast
 }
 
 // poolSize is the number of addresses Attach may hand out.

@@ -22,8 +22,6 @@ import (
 const (
 	// mtu is the guest MTU announced over DHCP.
 	mtu = 1500
-	// loopback is what the host alias address translates to.
-	loopback = "127.0.0.1"
 	// maxSocketPath is the unix socket path limit minus the terminator.
 	maxSocketPath = 107
 	// acceptRetry is the pause after an unexpected Accept error.
@@ -123,7 +121,7 @@ func newNetwork(ctx context.Context, dir string, spec Spec, leases map[string]st
 	if err != nil {
 		return nil, err
 	}
-	if longest := portSocket(dir, l, l.host); len(longest) > maxSocketPath {
+	if longest := portSocket(dir, l, l.reserved); len(longest) > maxSocketPath {
 		return nil, fmt.Errorf("%w: socket path %q exceeds %d bytes", apierr.ErrInvalid, longest, maxSocketPath)
 	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -154,24 +152,24 @@ func newNetwork(ctx context.Context, dir string, spec Spec, leases map[string]st
 		}
 	}
 	n.mu.Unlock()
-	n.log.Info("network up", "cidr", l.prefix, "gateway", l.gateway, "host", l.host, "dir", dir, "imds", spec.EnableIMDS, "hostAlias", spec.EnableHostAlias)
+	n.log.Info("network up", "cidr", l.prefix, "gateway", l.gateway, "dir", dir, "imds", spec.EnableIMDS)
 	return n, nil
 }
 
 // configuration builds the gvisor-tap-vsock configuration: the gateway with
-// its virtual IPs, the opt-in NAT of the host alias to loopback and the
-// complete static lease table.
+// the IMDS as its virtual IP and the complete static lease table. Nothing is
+// translated to the host's loopback, where vm-manager's own API listens.
 func configuration(spec Spec, l layout) *types.Configuration {
 	static := make(map[string]string, l.poolSize()+2)
 	l.eachPool(func(ip netip.Addr) bool {
 		static[ip.String()] = macFor(spec.Name, ip).String()
 		return true
 	})
-	// The library reserves the gateway itself but would lease the host alias
+	// The library reserves the gateway itself but would lease the reserved
 	// and even the broadcast address to a MAC it does not know; block both.
-	static[l.host.String()] = macFor(spec.Name, l.host).String()
+	static[l.reserved.String()] = macFor(spec.Name, l.reserved).String()
 	static[l.broadcast.String()] = macFor(spec.Name, l.broadcast).String()
-	virtualIPs := []string{l.host.String()}
+	var virtualIPs []string
 	if spec.EnableIMDS {
 		virtualIPs = append(virtualIPs, IMDSIP)
 	}
@@ -183,9 +181,6 @@ func configuration(spec Spec, l layout) *types.Configuration {
 		GatewayVirtualIPs: virtualIPs,
 		DHCPStaticLeases:  static,
 		Protocol:          types.QemuProtocol,
-	}
-	if spec.EnableHostAlias {
-		cfg.NAT = map[string]string{l.host.String(): loopback}
 	}
 	if spec.DNSSearchDomain != "" {
 		cfg.DNSSearchDomains = []string{spec.DNSSearchDomain}
@@ -226,9 +221,6 @@ func (n *Network) Spec() Spec { return n.spec }
 
 // GatewayIP is the gateway, DHCP and DNS address of the network.
 func (n *Network) GatewayIP() netip.Addr { return n.layout.gateway }
-
-// HostIP is the address on which guests reach the host's loopback services.
-func (n *Network) HostIP() netip.Addr { return n.layout.host }
 
 // Prefix is the network's CIDR.
 func (n *Network) Prefix() netip.Prefix { return n.layout.prefix }
@@ -333,15 +325,6 @@ func (n *Network) Stats() Stats {
 	attached := len(n.leases)
 	n.mu.Unlock()
 	return Stats{BytesSent: n.sent.Load(), BytesReceived: n.received.Load(), FramesDropped: n.dropped.Load(), Attachments: attached}
-}
-
-// Dial opens a TCP connection from the host into the network; addr is
-// "ip:port" of a guest.
-func (n *Network) Dial(ctx context.Context, addr string) (net.Conn, error) {
-	if n.isClosed() {
-		return nil, fmt.Errorf("%w: network %s is closed", apierr.ErrConflict, n.spec.Name)
-	}
-	return n.vn.DialContextTCP(ctx, addr)
 }
 
 // ListenIMDS returns a TCP listener on 169.254.169.254:80 inside the network.

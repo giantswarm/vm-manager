@@ -54,10 +54,6 @@ type Deps struct {
 	// Log is the request logger; nil means slog.Default(). One debug line per
 	// request, one info line per attestation outcome.
 	Log *slog.Logger
-	// ClientAddr extracts the caller's address. nil parses r.RemoteAddr, which
-	// is the net.Conn peer on the in-stack listener; X-Forwarded-For is never
-	// consulted. Inject it when the listener is fronted by something else.
-	ClientAddr func(*http.Request) (netip.Addr, bool)
 }
 
 type server struct {
@@ -104,9 +100,6 @@ func Handler(d Deps) http.Handler {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	if d.ClientAddr == nil {
-		d.ClientAddr = remoteAddr
-	}
 	s := &server{Deps: d}
 
 	mux := http.NewServeMux()
@@ -120,7 +113,9 @@ func Handler(d Deps) http.Handler {
 	return s.logged(mux)
 }
 
-// remoteAddr is the default Deps.ClientAddr: the net.Conn peer, IPv4-unmapped.
+// remoteAddr is the caller's address: the net.Conn peer on the in-stack
+// listener, IPv4-unmapped. Nothing the request carries (X-Forwarded-For, say)
+// is consulted, and nothing replaces the connection as the source.
 func remoteAddr(r *http.Request) (netip.Addr, bool) {
 	ap, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
@@ -149,7 +144,7 @@ func (s *server) logged(next http.Handler) http.Handler {
 }
 
 func (s *server) resolve(r *http.Request) (Instance, bool) {
-	ip, ok := s.ClientAddr(r)
+	ip, ok := remoteAddr(r)
 	if !ok {
 		return Instance{}, false
 	}
