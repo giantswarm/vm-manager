@@ -516,6 +516,11 @@ components:
           items:
             type: string
           description: Kubernetes sysext versions available, highest first.
+        cniVersions:
+          type: array
+          items:
+            type: string
+          description: CNI sysext versions available ("<cni>-<release>", e.g. "cilium-1.20.5"), highest first.
         policy:
           type: object
           description: The image's PCR policy as written by the image build; absent when none.
@@ -585,6 +590,9 @@ components:
         kubernetes_version:
           type: string
           description: Served as /kubernetes-version; default: the newest the image offers.
+        cni_version:
+          type: string
+          description: 'CNI sysext ("<cni>-<release>") served as /cni-version; its plugins are the only ones containerd runs besides the reference plugins of the Kubernetes sysext. Default: the newest cilium release the image offers; only with a Kubernetes version.'
         cpus:
           type: integer
           default: 2
@@ -598,9 +606,14 @@ components:
         network:
           type: string
           default: default
+          description: >-
+            Network to attach to. The default network is shared by every caller's VMs and refuses user_data
+            (400): a VM with user_data goes on a network its caller created, one per cluster.
         user_data:
           type: string
-          description: CAPI bootstrap data as Ignition JSON, served at /user-data only after attestation.
+          description: >-
+            CAPI bootstrap data as Ignition JSON, served at /user-data only after attestation and deleted once the
+            first boot is past Ignition. Refused on the default network.
         ssh_authorized_keys:
           type: array
           items:
@@ -615,6 +628,15 @@ components:
         require_attestation:
           type: boolean
           default: true
+        layer_certificates:
+          type: array
+          maxItems: 16
+          description: >-
+            Installation layer certificates, PEM X.509, one or more CERTIFICATE blocks per item and at most 16 certificates
+            in all; private keys, other PEM types, text outside the blocks and duplicates are rejected. Served in this order
+            as the IMDS key /layer-certificates; the ready attestation must measure exactly these into PCR 15.
+          items:
+            type: string
         wait_for:
           type: string
           enum: [none, installed, attested, ready]
@@ -643,6 +665,13 @@ components:
           description: PCR indexes accepted without a golden value in the image policy.
           items:
             type: integer
+        layerCertificates:
+          type: array
+          description: >-
+            sha256 digests of the layer certificates the ready quote measured into PCR 15, in order; set once the
+            userspace measurement log replayed to the quoted value, also when they differ from those served.
+          items:
+            type: string
     Attestation:
       type: object
       required: [required, userDataReleased]
@@ -693,6 +722,8 @@ components:
           description: The resolved image reference.
         kubernetesVersion:
           type: string
+        cniVersion:
+          type: string
         cpus:
           type: integer
         memoryMiB:
@@ -717,6 +748,11 @@ components:
           type: string
         requireAttestation:
           type: boolean
+        layerCertificates:
+          type: array
+          description: The installation layer certificates in canonical PEM, one certificate per item, in the order served.
+          items:
+            type: string
         state:
           type: string
           enum: [creating, installing, booting, attesting, ready, running, stopping, stopped, failed, deleting]
@@ -731,11 +767,24 @@ components:
         cid:
           type: integer
           description: vsock context id.
+        uid:
+          type: integer
+          description: The user and group the VM's QEMU and swtpm run as when vm-manager runs as root (`--vm-uid-base`); absent otherwise.
         machineID:
           type: string
         booted:
           type: boolean
           description: Whether an installed boot ever reached READY=1.
+        userDataConsumedAt:
+          type: string
+          format: date-time
+          description: >-
+            When the boot the user-data was released to was past Ignition (its verified ready-stage quote or
+            READY=1, whichever came first). The user-data was deleted then; the IMDS answers 410 for it and no
+            later boot runs Ignition. Absent for a VM without user-data.
+        kernelCmdlineExtra:
+          type: string
+          description: The command line the current (or last) installed boot passed to systemd-stub (io.systemd.stub.kernel-cmdline-extra), ignition.firstboot on a boot that runs Ignition; PCR 12 of that boot must measure exactly it.
         status:
           type: string
           description: The last STATUS= the guest sent.
@@ -846,7 +895,7 @@ components:
             network:
               type: object
               description: The VM's network; the counters are per network, shared by every VM on it.
-              required: [name, bytes_sent, bytes_received, leases]
+              required: [name, bytes_sent, bytes_received, frames_dropped, leases]
               properties:
                 name:
                   type: string
@@ -854,6 +903,9 @@ components:
                   type: integer
                 bytes_received:
                   type: integer
+                frames_dropped:
+                  type: integer
+                  description: Frames VMs on the network sent with another MAC or address than their lease's, dropped by port security.
                 leases:
                   type: integer
         guest:

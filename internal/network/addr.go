@@ -1,6 +1,7 @@
 package network
 
 import (
+	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"net"
@@ -99,6 +100,11 @@ func resolve(spec Spec) (layout, error) {
 		l.gateway = gw
 	}
 	return l, nil
+}
+
+// hostNumber is ip's offset from the network address.
+func (l layout) hostNumber(ip netip.Addr) uint32 {
+	return binary.BigEndian.Uint32(ip.AsSlice()) - binary.BigEndian.Uint32(l.network.AsSlice())
 }
 
 // poolContains reports whether ip is an address Attach may hand out.

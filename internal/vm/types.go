@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/giantswarm/vm-manager/internal/apierr"
+	"github.com/giantswarm/vm-manager/internal/layercert"
 	"github.com/giantswarm/vm-manager/internal/network"
 	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
@@ -88,9 +89,13 @@ type Spec struct {
 	// KubernetesVersion is served as /kubernetes-version; empty picks the
 	// highest version the image offers, none when it offers none.
 	KubernetesVersion string `json:"kubernetesVersion,omitempty"`
-	CPUs              int    `json:"cpus"`
-	MemoryMiB         int    `json:"memoryMiB"`
-	DiskGiB           int    `json:"diskGiB"`
+	// CNIVersion is served as /cni-version, the CNI sysext ("<cni>-<release>")
+	// merged next to the Kubernetes one; empty picks the image's default CNI
+	// when the VM has a Kubernetes version, none otherwise.
+	CNIVersion string `json:"cniVersion,omitempty"`
+	CPUs       int    `json:"cpus"`
+	MemoryMiB  int    `json:"memoryMiB"`
+	DiskGiB    int    `json:"diskGiB"`
 	// Network names the network the VM attaches to.
 	Network string `json:"network"`
 	// UserData is the CAPI bootstrap data (Ignition JSON) served as /user-data
@@ -109,6 +114,11 @@ type Spec struct {
 	Zone   string `json:"zone,omitempty"`
 	// RequireAttestation gates /user-data behind a verified initrd quote.
 	RequireAttestation bool `json:"requireAttestation"`
+	// LayerCertificates are the installation's layer certificates, one
+	// canonical PEM certificate per element in the caller's order
+	// (layercert.Normalize), served as /layer-certificates; the ready quote
+	// must measure exactly these into PCR 15.
+	LayerCertificates []string `json:"layerCertificates,omitempty"`
 	// WaitFor makes Create block until the milestone is reached.
 	WaitFor WaitFor `json:"-"`
 }
@@ -116,8 +126,8 @@ type Spec struct {
 // Quote is the recorded outcome of one attestation stage. AKFingerprint,
 // PCRs and Learned are filled when the configured Attestor is the verifier
 // (internal/attest): the sha256 fingerprint of the key that signed the
-// quote, the quoted sha256 PCR values by index, and the PCRs accepted
-// without a golden value in the image policy.
+// quote, the quoted sha256 PCR values by index, the PCRs accepted without a
+// golden value in the image policy, and the layer certificates measured.
 type Quote struct {
 	Verified      bool           `json:"verified"`
 	Message       string         `json:"message,omitempty"`
@@ -125,6 +135,9 @@ type Quote struct {
 	AKFingerprint string         `json:"akFingerprint,omitempty"`
 	PCRs          map[int]string `json:"pcrs,omitempty"`
 	Learned       []int          `json:"learned,omitempty"`
+	// LayerCertificates are the sha256 digests of the layer certificates
+	// the ready quote measured into PCR 15, in order.
+	LayerCertificates []string `json:"layerCertificates,omitempty"`
 }
 
 // Attestation summarizes the current boot's attestation; it is reset on every
@@ -154,8 +167,12 @@ type Paths struct {
 	UserData  string `json:"userData"`
 	Report    string `json:"report"`
 	// QEMULog is QEMU's own stdout/stderr (not the serial console); the
-	// swtpm log sits in TPMState.
+	// swtpm log (tpm.LogName) sits next to it in Dir.
 	QEMULog string `json:"qemuLog"`
+	// UEFIDB is the VM's copy of the certificate of the image it was
+	// created from, which every QEMU start writes into OVMFVars as db
+	// (qemu.Spec.UEFIDB); empty for an image without one.
+	UEFIDB string `json:"uefiDB,omitempty"`
 }
 
 // Processes are the host processes of the VM's current run, persisted so
@@ -178,11 +195,28 @@ type VM struct {
 	IP  string `json:"ip,omitempty"`
 	MAC string `json:"mac,omitempty"`
 	CID uint32 `json:"cid"`
+	// UID is the user, and group, the VM's QEMU and swtpm run as when
+	// vm-manager runs as root (Options.UIDBase, isolation.go); 0 otherwise,
+	// and on a record from before per-VM users until its next start.
+	UID uint32 `json:"uid,omitempty"`
 	// MachineID seeds /etc/machine-id; it must not change between phases.
 	MachineID string `json:"machineID"`
 	// Booted is set once an installed boot reached READY=1; only the first
 	// installed boot gets ignition.firstboot.
 	Booted bool `json:"booted"`
+	// UserDataConsumedAt is when the boot the user-data was released to was
+	// past Ignition, told by its verified ready-stage quote or its READY=1,
+	// whichever came first. The user-data was dropped from memory and from the state
+	// directory at that moment; the IMDS answers 410 for it from then on and
+	// no later boot runs Ignition. Unset for a VM without user-data.
+	UserDataConsumedAt *time.Time `json:"userDataConsumedAt,omitempty"`
+	// KernelCmdlineExtra is the command line the current (or last)
+	// installed boot passed to systemd-stub through the SMBIOS string
+	// io.systemd.stub.kernel-cmdline-extra: ignition.firstboot on a boot
+	// that runs Ignition (the first installed boot, until the user-data is
+	// consumed), empty otherwise. PCR 12 of that boot measures it
+	// (attest.Policy.KernelCmdlineExtra).
+	KernelCmdlineExtra string `json:"kernelCmdlineExtra,omitempty"`
 	// Status is the last STATUS= the guest sent over the notify socket.
 	Status string `json:"status,omitempty"`
 	// SSHPublicKey is vm-manager's per-VM key, the first root authorized key.
@@ -207,6 +241,7 @@ type VM struct {
 func (v *VM) clone() *VM {
 	c := *v
 	c.SSHAuthorizedKeys = append([]string(nil), v.SSHAuthorizedKeys...)
+	c.LayerCertificates = append([]string(nil), v.LayerCertificates...)
 	if v.Metadata != nil {
 		c.Metadata = make(map[string]string, len(v.Metadata))
 		for k, val := range v.Metadata {
@@ -246,6 +281,7 @@ const (
 var labelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 
 // validate checks the caller-controlled fields; defaults are applied first.
+// Layer certificates are kept in their canonical form (layercert.Normalize).
 func (s *Spec) validate() error {
 	var problems []string
 	if len(s.Name) > MaxNameLen || !labelRE.MatchString(s.Name) {
@@ -279,6 +315,11 @@ func (s *Spec) validate() error {
 			problems = append(problems, "ssh authorized keys must be single lines")
 			break
 		}
+	}
+	if certs, err := layercert.Normalize(s.LayerCertificates); err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		s.LayerCertificates = certs
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("%w: %s", apierr.ErrInvalid, strings.Join(problems, "; "))

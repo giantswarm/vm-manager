@@ -96,9 +96,16 @@ func (s *Sim) Flush(ak *AK) {
 func (s *Sim) Extend(index int, data string) {
 	s.t.Helper()
 	digest := sha256.Sum256([]byte(data))
+	s.ExtendDigest(index, digest[:])
+}
+
+// ExtendDigest extends PCR index in the sha256 bank with digest, what a
+// firmware event log records for an event.
+func (s *Sim) ExtendDigest(index int, digest []byte) {
+	s.t.Helper()
 	_, err := tpm2.PCRExtend{
 		PCRHandle: tpm2.AuthHandle{Handle: tpm2.TPMHandle(index), Auth: tpm2.PasswordAuth(nil)}, // #nosec G115 -- PCR indexes are small.
-		Digests:   tpm2.TPMLDigestValues{Digests: []tpm2.TPMTHA{{HashAlg: tpm2.TPMAlgSHA256, Digest: digest[:]}}},
+		Digests:   tpm2.TPMLDigestValues{Digests: []tpm2.TPMTHA{{HashAlg: tpm2.TPMAlgSHA256, Digest: digest}}},
 	}.Execute(s.tpm)
 	require.NoError(s.t, err, "extend pcr %d", index)
 }

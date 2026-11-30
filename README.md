@@ -28,6 +28,9 @@ system credentials and through `systemd-imdsd` from the IMDS; user-data is appli
 Ignition in the initrd; Kubernetes is a `systemd-sysext` pulled with `systemd-sysupdate`
 and measured into PCR 13; `/etc` persists through an overlay on the var partition;
 readiness is `READY=1` over vsock, and the guest reports back with `systemd-report`. The
+kernel runs only code from the image's signed dm-verity volumes: an IPE policy, locked for
+the boot, against the image certificate vm-manager enrolls into each VM's UEFI db. Until
+container images arrive as signed dm-verity layers, a node runs no container. The
 only Giant Swarm binary in the guest, `vm-agent`, does one thing: quote the TPM. A VM
 built this way behaves like an AWS or GCP instance from CAPI's point of view, on hardware
 you own, without a hypervisor management plane in between.
@@ -79,12 +82,12 @@ Design decisions and their reasons are in [docs/design.md](docs/design.md), the 
 | The current boot's attestation verdicts | `GET /api/v1/vms/{id}/attestation` | `get_vm_attestation` | no |
 | Create a network (`name`, `cidr`, `dns_search_domain`); IMDS always on | `POST /api/v1/networks` | `create_network` | yes |
 | Delete a network; `conflict` while a VM is attached | `DELETE /api/v1/networks/{name}` | `delete_network` | yes, destructive |
-| Create a VM (`name`, `image`, `kubernetes_version`, `cpus` 2, `memory_mib` 2048, `disk_gib` 20, `network` default, `user_data`, `ssh_authorized_keys`, `hostname`, `metadata`, `require_attestation` true, `wait_for` ready) | `POST /api/v1/vms` | `create_vm` | yes |
+| Create a VM (`name`, `image`, `kubernetes_version`, `cni_version`, `cpus` 2, `memory_mib` 2048, `disk_gib` 20, `network` default, `user_data` (not on the default network), `ssh_authorized_keys`, `hostname`, `metadata`, `require_attestation` true, `layer_certificates`, `wait_for` ready) | `POST /api/v1/vms` | `create_vm` | yes |
 | Boot a stopped or failed VM from its disk | `POST /api/v1/vms/{id}/start` | `start_vm` | yes |
 | Power a VM down (ACPI, then SIGTERM/SIGKILL after `--stop-timeout`) | `POST /api/v1/vms/{id}/stop` | `stop_vm` | yes |
 | Stop, then start | `POST /api/v1/vms/{id}/reboot` | `reboot_vm` | yes |
 | Stop if running, remove disk, vTPM state, lease, forwards and record | `DELETE /api/v1/vms/{id}` | `delete_vm` | yes, destructive |
-| Run a command as root in the guest over ssh (`command` array; non-zero exit is a result) | `POST /api/v1/vms/{id}/exec` | `exec_vm` | yes, destructive |
+| Run a command as root in the guest over ssh on its vsock (`command` array; non-zero exit is a result) | `POST /api/v1/vms/{id}/exec` | `exec_vm` | yes, destructive |
 | Expose a guest TCP port on a host loopback address (`port`) | `POST /api/v1/vms/{id}/forward` | `forward_port` | yes |
 | Prometheus exposition, health | `GET /metrics`, `GET /healthz`, `GET /readyz` | — | no |
 
@@ -109,7 +112,7 @@ runs two boots:
 |---|---|
 | `creating` | resources allocated, nothing running yet |
 | `installing` | **installer boot**: QEMU boots the image's UKI directly (`-kernel`) with the image attached read-only and the blank target disk; `vm-sysinstall.service` runs `systemd-sysinstall` onto the target and reboots; QEMU runs with `-no-reboot`, its exit ends the phase. About 12 s. |
-| `booting` | **installed boot**: OVMF, systemd-boot, the UKI from the target's ESP. Every later boot (`start_vm`, `reboot_vm`) is this phase. |
+| `booting` | **installed boot**: OVMF, systemd-boot, the UKI from the target's ESP. Every later boot (`start_vm`, `reboot_vm`, a reboot from inside the guest) is this phase, each a new QEMU process. |
 | `attesting` | `require_attestation` is set and the guest fetched its first nonce |
 | `ready` | the guest's service manager sent `READY=1` over vsock: 11 to 15 s after the installed boot starts for the bare image, longer when user-data runs `kubeadm`, which `READY=1` waits for |
 | `running` | the process is up but `READY=1` did not arrive within `--boot-timeout`; `lastError` says so, a late `READY=1` still moves it to `ready` |
@@ -137,7 +140,7 @@ does the following in order:
    `/root` and `/opt` as bind mounts from var, before `initrd-root-fs.target`. The root
    stays the read-only erofs.
 5. **Attestation, initrd stage.** `vm-agent attest --stage=initrd` posts a quote of PCRs
-   0-7 and 11 (phase path `enter-initrd`) with both event logs. A verified quote releases
+   0-7, 11 (phase path `enter-initrd`) and 12 with both event logs. A verified quote releases
    `/user-data`; until then it answers 503.
 6. **Ignition** (first installed boot only: vm-manager adds `ignition.firstboot` through the
    stub's `kernel-cmdline-extra` SMBIOS string) fetches `/user-data` and applies CAPI's
@@ -147,23 +150,30 @@ does the following in order:
 7. **Switch root.** `systemd-firstboot` applies hostname and friends once (the overlay keeps
    them), sshd comes up with `systemd-ssh-generator`'s AF_VSOCK listener and the per-VM key
    `exec_vm` uses, networkd on the virtio NIC.
-8. **Kubernetes sysext.** `vm-kubernetes.service` reads `/kubernetes-version` from the IMDS,
-   pulls `kubernetes_<kv>.raw` with `systemd-sysupdate --component=kubernetes` (2 s for the
-   206 MB, a no-op on later boots), merges it with `systemd-sysext refresh`, extends PCR 13
-   with the file's `SHA256SUMS` line, re-applies the extension's modules and sysctls and
+8. **Kubernetes and CNI sysexts.** `vm-kubernetes.service` reads `/kubernetes-version` and
+   `/cni-version` from the IMDS, pulls `kubernetes_<kv>.raw` with `systemd-sysupdate
+   --component=kubernetes` (2 s for the 206 MB, a no-op on later boots) and
+   `cni_<cni>-<release>.raw` with `--component=cni`, merges both with `systemd-sysext
+   refresh`, extends PCR 13 with each file's `SHA256SUMS` line, re-applies the extension's modules and sysctls and
    waits for containerd. A VM without a Kubernetes version skips it.
 9. **User-data's units.** CAPI's kubeadm unit, ordered `After=vm-kubernetes.service`, runs
    `kubeadm init|join`.
-10. **Attestation, ready stage.** `vm-agent attest --stage=ready` quotes PCRs 0-7, 11 and 13
+10. **Attestation, ready stage.** `vm-agent attest --stage=ready` quotes PCRs 0-7, 11, 12, 13 and 15
     once the phase path is `enter-initrd:leave-initrd:sysinit:ready`; recorded for
-    `get_vm_attestation`.
+    `get_vm_attestation`. A verified ready quote tells vm-manager that the boot is past
+    Ignition: it drops the user-data from memory and from the state directory
+    (`userDataConsumedAt` on the VM), and `/user-data` answers 410 for the rest of the VM's
+    life, so nothing that runs on the node later, pods included, can read it.
 11. **READY.** PID 1 sends `READY=1` over vsock when the boot transaction is complete, so
-    with user-data `ready` means `kubeadm` succeeded. `vm-report-upload.timer` posts
+    with user-data `ready` means `kubeadm` succeeded; it consumes the user-data as well
+    when no verified ready quote did. `vm-report-upload.timer` posts
     `systemd-report upload` to the IMDS every 15 s from then on.
 
 Attestation and the user-data gate reset on every installed boot, so `start_vm` and
-`reboot_vm` attest again. A reboot from inside the guest is invisible to vm-manager (only
-the installer runs with `-no-reboot`). A reboot to ready takes 11 s; what user-data and
+`reboot_vm` attest again (the user-data itself is gone after the first boot, which no
+later boot needs: none of them runs Ignition), as does a reboot from inside the guest: QEMU runs with
+`-no-reboot`, ends on it, and vm-manager starts the next boot as a new process, so that the
+firmware starts from a variable store vm-manager wrote. A reboot to ready takes 11 s; what user-data and
 firstboot wrote survives it, as do the machine ID and the ssh host key. vm-manager does not
 reattach to QEMU across its own restarts: on shutdown every VM is stopped gracefully, on
 startup such VMs are `stopped` with a note in `lastError`.
@@ -178,7 +188,7 @@ the contract of `--image-dir`:
 |---|---|
 | `giantswarm-vm-base_<v>.efi` | the UKI: kernel, initrd (systemd-networkd, systemd-imdsd, `vm-agent`, Ignition), command line with `roothash=`, `.pcrsig` / `.pcrpkey` for PCR 11 |
 | `giantswarm-vm-base_<v>.raw` | the disk image: ESP with systemd-boot and the UKI, erofs root, verity hash and signature partitions |
-| `policy.json` | `pcr11` per phase path (computed with `systemd-measure calculate` by `make -C images verify`), `pcr13` per Kubernetes version, `golden.sha256` for PCRs 0, 2-4, 6, 7, 13 and `golden_firmware` (the firmware build they belong to) once `vm-manager image golden` ran; a released guest image artifact carries them |
+| `policy.json` | `pcr11` per phase path (computed with `systemd-measure calculate` by `make -C images verify`), `sysexts` (the sha256 of every Kubernetes and CNI sysext, from which PCR 13 is computed), `golden.sha256` for PCRs 0, 2-4, 6, 7, 13 and `golden_firmware` (the firmware build they belong to) once `vm-manager image golden` ran; a released guest image artifact carries them |
 | `sysupdate/base/` | the A/B OS update artifacts the image's `/usr/lib/sysupdate.d/` transfers name, with `SHA256SUMS` and `SHA256SUMS.gpg` |
 | `sysupdate/kubernetes/` | `kubernetes_<kv>.raw` per Kubernetes version, `SHA256SUMS`, `SHA256SUMS.gpg` |
 
@@ -201,8 +211,10 @@ under the `/etc` and `/usr` overlays. The Kubernetes sysext
 (`images/mkosi.images/kubernetes`) is an erofs `/usr` delta with kubeadm, kubelet, kubectl,
 containerd, runc, crictl and the CNI plugins, signed with the verity certificate the base
 trusts, its units started through `Upholds=` on `multi-user.target` because a layer merged
-during boot cannot be enabled by presets; `/opt/cni/bin` stays a writable bind mount from
-var for CNI DaemonSets.
+during boot cannot be enabled by presets. A CNI's plugins come from a CNI sysext
+(`cni_<cni>-<release>.raw`, chosen per VM with `cni_version`, default the newest Cilium
+release): containerd's `bin_dirs` is `/usr/lib/cni` alone, and the copy a CNI DaemonSet
+still makes into `/opt/cni/bin` is ignored.
 
 Keys are generated per build (`make -C images keys`, git-ignored `images/keys/`): the
 verity certificate, the PCR signing key for the UKI, and the PGP key behind `SHA256SUMS`,
@@ -210,6 +222,11 @@ whose public half ships in the image as `/etc/systemd/import-pubring.pgp`. vm-ma
 serves signed artifacts and never holds a private key. PCR 11 values are reproducible from
 the UKI; PCR 13 from the sysext's `SHA256SUMS` line; the firmware PCRs are learned once
 per image and host firmware, see below.
+
+Container images for these guests carry a dm-verity signature per layer, since IPE lets
+the guest run code only from signed dm-verity devices: `vm-manager layers sign` signs an
+image's layers in its registry and `vm-manager layers verify` checks them as a node does
+([docs/layer-signing.md](docs/layer-signing.md)).
 
 ## Attestation
 
@@ -224,7 +241,9 @@ PCR digest matches the PCR values sent, and then the values:
 |---|---|---|
 | 11 | `policy.json` `pcr11[<phase path>]` | the exact UKI (kernel, initrd, command line) and its boot phase |
 | 0, 2, 3, 4, 6, 7 | `policy.json` `golden.sha256` | firmware code, option ROMs, boot loader and UKI, Secure Boot policy |
-| 13 (ready stage) | `policy.json` `pcr13[<kubernetes version>]`, golden 13 for a VM without one | the exact Kubernetes sysext, or none |
+| 12 | replay of `event_log` (systemd-boot's and systemd-stub's events) and then `userspace_log` (the initrd's `os-separator`), every event bound to what it claims: a command line's digest is that of its UTF-16 text, a credential archive is accepted by its description at most once per kind (systemd-boot's entry credentials, systemd-stub's per-UKI and global credentials), add-ons, UKI profiles and configuration extensions are rejected; the command lines must be exactly the one vm-manager passed through `io.systemd.stub.kernel-cmdline-extra` (`ignition.firstboot` on the first installed boot) or none | the kernel command line: a loader entry's `options` or any other command line that replaced or extended the UKI's own fails the boot's attestation |
+| 13 (ready stage) | computed from `policy.json` `sysexts` for the VM's Kubernetes and CNI versions, golden 13 for a VM without one | the exact Kubernetes and CNI sysexts, or none |
+| 15 (ready stage; required when `policy.json` has `"pcr15": "layer-certificates"`, which every image of this repository sets) | replay of `userspace_log`, every record bound to its word (sha256 of a `machine-id:`, `file-system:` or `layer-certificate:` word, anything else rejected); its `layer-certificate:<sha256>` words against the VM's `layer_certificates`, in order | the installation layer certificates the initrd enrolled, exactly those served |
 | 1, 5 | recorded, not compared | SMBIOS tables with per-VM credentials, the boot entry, the GPT with per-install UUIDs |
 
 The attestation key is pinned per VM on the first verified initrd quote (trust on first
@@ -242,14 +261,19 @@ the boot started and the verdict is on record only.
 Caveats. PCR 1 and 5 cannot be pinned across VMs, because EDK2 measures the SMBIOS tables
 (which carry vm-manager's per-VM credential strings) and the boot entry with the ESP's
 partition GUID into PCR 1, and PCR 5 holds the installed disk's GPT; both stay in every
-quote for forensics. PCR 12, where systemd-stub measures the extra command line
-(`ignition.firstboot`) and the credentials, is not quoted or predicted yet, so the policy's
-PCR 11 does not cover the command-line addition. The integrity story therefore rests on
-PCRs 0, 4, 7, 11 and 13, and on the verity signature and `SHA256SUMS.gpg` for the content
-itself.
+quote for forensics. In PCR 12, the credential archives the installed system loads from
+the ESP (the credentials `systemd-sysinstall` sealed next to the entry, the policy
+`systemd-pcrlock` keeps in `/loader/credentials/`) are TPM-sealed per install, so
+vm-manager cannot predict them; the verifier accepts them by their event description,
+which is not bound to their digest. A boot whose initrd an attacker controls could
+therefore relabel its command-line events as credential archives in the log it posts;
+the event log of an honest initrd cannot hide a command line. The integrity story rests on
+PCRs 0, 4, 7, 11, 12 and 13, and on the verity signature and `SHA256SUMS.gpg` for the
+content itself.
 
 Released golden values. The release pipeline records the golden values of every
-release before it pushes and signs the guest image artifact: the `guest-image` job of
+release before it pushes and signs the guest image artifact (which `vm-manager image
+pull`, the pod's init container, refuses without that signature): the `guest-image` job of
 `.circleci/custom.yml` runs `hack/guest-image-golden.sh`, which boots the release's guest
 image on the release's container image as a pod of the release does, with its
 vm-manager, QEMU, swtpm and OVMF (the firmware PCRs measure its OVMF code and variable
@@ -312,16 +336,28 @@ way on a laptop and a CI runner. For a network `a.b.c.0/24`: `.1` is the gateway
 the pool (MAC and IP derived from each other, so a lease is static for the VM's life and
 survives restarts through `networks.json`), `.254` the host alias, `.255` broadcast. VMs on
 different networks never see each other, even with overlapping CIDRs; a VM reaches whatever
-the host reaches.
+the host reaches. Every VM has its own port on its network's switch, a socket only its QEMU
+connects to, and every frame it sends must carry its lease: its MAC as the source, its
+address as the IPv4 source and the ARP sender (0.0.0.0 only for DHCP and address probes).
+The rest, IPv6 included, is dropped, a frame with another MAC or address than the lease's
+counted in `vm_manager_network_frames_dropped_total`, so a VM
+cannot take a peer's address or MAC, or poison another VM's or the gateway's ARP. A CNI
+therefore encapsulates pod traffic between nodes (Cilium's default VXLAN, which
+cilium-app keeps) or masquerades it: pod addresses routed natively on the network, and
+virtual addresses announced over ARP (kube-vip, MetalLB L2), are dropped.
 
 The IMDS lives at `169.254.169.254:80` as a virtual IP of the gateway, inside the stack,
-exactly where a cloud guest expects it; the guest is identified by its lease IP and
-nothing else (no token flow, `X-Forwarded-For` ignored, unknown addresses get 403). The
+exactly where a cloud guest expects it; the guest is identified by the port its connection
+came through on the network the request arrived on and nothing else (no token flow,
+`X-Forwarded-For` ignored, anything else gets 403). Every network's IMDS has its own handler
+that knows that network's VMs only, so networks with overlapping CIDRs never answer for
+each other's VMs. The
 host alias translates to the host's `127.0.0.1` and is **off by default**
 (`EnableHostAlias`): it would expose vm-manager's own API to guests that have not
-attested yet. In the other direction `exec_vm` dials into the network for ssh, and
-`forward_port` binds a `127.0.0.1:<port>` on the host and proxies it to the guest's port
-(6443 for `kubectl`, 22 for ssh); a forward lives until the VM is deleted. Expect hundreds
+attested yet. In the other direction `forward_port` binds a `127.0.0.1:<port>` on the host
+and proxies it to the guest's port (6443 for `kubectl`); a forward lives until the VM is
+deleted. `exec_vm` does not use the network: the guest's sshd listens on AF_VSOCK only, and
+vm-manager dials it on the VM's vsock CID, which no other VM or pod can answer for. Expect hundreds
 of Mbit/s, IPv4 only, no UDP or ICMP from the host into the network; a kernel tap/bridge
 backend behind the same interface is a listed follow-up.
 
@@ -335,12 +371,13 @@ Host side, per VM: `vm_manager_vm_state{vm,name,state}` (1/0), `vm_manager_vm_at
 `vm_manager_vm_install_seconds`, `vm_manager_vm_boot_to_ready_seconds` (plus
 `_duration_seconds` histograms), `vm_manager_vm_cpu_seconds_total` and
 `vm_manager_vm_memory_rss_bytes` of the QEMU process, `vm_manager_vm_disk_bytes`; per
-network `vm_manager_network_bytes_total{network,direction}` and
-`vm_manager_network_leases`; `vm_manager_vms{state}` and `vm_manager_build_info`.
+network `vm_manager_network_bytes_total{network,direction}`,
+`vm_manager_network_frames_dropped_total{network}` (frames a VM sent with another MAC or
+address than its lease's, which port security drops) and `vm_manager_network_leases`; `vm_manager_vms{state}` and `vm_manager_build_info`.
 
 Guest side, every entry of the guest's last `systemd-report upload` becomes a series:
-`io.systemd.Manager.UnitActiveState` for `sshd.service` is
-`vm_guest_io_systemd_manager_unit_active_state_info{vm,object="sshd.service",value="active"} 1`,
+`io.systemd.Manager.UnitActiveState` for `systemd-networkd.service` is
+`vm_guest_io_systemd_manager_unit_active_state_info{vm,object="systemd-networkd.service",value="active"} 1`,
 `io.systemd.Manager.NRestarts` is `vm_guest_io_systemd_manager_nrestarts_total{vm,object}`,
 the entry's `fields` are labels. Each upload replaces the previous one; at most
 `--metrics-guest-series-limit` series (default 1000) are kept per VM, the rest are counted
@@ -395,7 +432,7 @@ Every flag has an environment fallback named in `vm-manager serve --help`; flags
 | `--state-dir` | `VM_MANAGER_STATE_DIR` | `$XDG_STATE_HOME/vm-manager`, else `~/.local/state/vm-manager`, else `/var/lib/vm-manager` | VM records, consoles, vTPM state, sockets; keep it short (unix socket paths) |
 | `--image-dir` | `VM_MANAGER_IMAGE_DIR` | `<state-dir>/images` | the image directory of [Images](#images) |
 | `--network-subnet` | `VM_MANAGER_NETWORK_SUBNET` | `192.168.127.0/24` | CIDR of the default network, created at startup when missing |
-| `--default-network` | `VM_MANAGER_DEFAULT_NETWORK` | `default` | its name; `create_vm` attaches to it unless told otherwise |
+| `--default-network` | `VM_MANAGER_DEFAULT_NETWORK` | `default` | its name; `create_vm` attaches to it unless told otherwise, and refuses `user_data` on it: every caller's VMs share it, so a bootstrapped node goes on a network of its cluster's own |
 | `--install-timeout` | `VM_MANAGER_INSTALL_TIMEOUT` | `5m` | installer boot ceiling, then `failed` |
 | `--boot-timeout` | `VM_MANAGER_BOOT_TIMEOUT` | `4m` | `READY=1` ceiling, then `running`; raise it when user-data runs `kubeadm init` with image pulls |
 | `--stop-timeout` | `VM_MANAGER_STOP_TIMEOUT` | `30s` | graceful power-down before SIGKILL, also on shutdown |
@@ -423,9 +460,9 @@ needs no cgroup delegation; without a reachable service manager (`--launcher
 process`, or no `$XDG_RUNTIME_DIR/systemd` for an unprivileged run) the VMs
 are plain child processes and end with vm-manager, which logs a warning.
 
-The state directory holds `networks.json`, `networks/<name>/qemu.sock`, one `vms/<id>/`
+The state directory holds `networks.json`, `networks/<name>/<n>.sock` (a VM's port, `n` the host number of its address), one `vms/<id>/`
 per VM (`vm.json`, `console.log`, `user-data`, `ssh_key` and the pinned `ssh_host_key`,
-`ovmf_vars.fd`, `tpm/`, `qmp.sock`, `report.json`), `volumes/` when no systemd storage
+`ovmf_vars.fd`, `tpm/`, `swtpm.log`, `run/qmp.sock`, `report.json`), `volumes/` when no systemd storage
 provider is present, and by default `images/`. Startup order: storage detection (the
 `fs` provider's socket under `/run/systemd/io.systemd.StorageProvider/`, else files),
 networks restored with their leases, the vsock notify listener, the image catalog, the
@@ -454,9 +491,12 @@ the first VM, logs and upgrades.
 As a pod: the [chart](helm/vm-manager) (the image `gsoci.azurecr.io/giantswarm/vm-manager`
 with QEMU, swtpm and Ubuntu's OVMF; the chart in the giantswarm catalog,
 `oci://gsoci.azurecr.io/charts/giantswarm/vm-manager`; both released by the generated
-CircleCI pipeline on every tag) runs `serve --launcher process` privileged — the runtime
-hands a privileged container the node's `/dev/kvm` and `/dev/vhost-vsock`, nothing is
-mounted from the node — with the state directory on an emptyDir or a claim
+CircleCI pipeline on every tag) runs `serve --launcher process` unprivileged — `/dev/kvm`
+and `/dev/vhost-vsock` from vm-manager's own kubelet device plugin (`vm-manager
+device-plugin`, a DaemonSet of the chart), seven capabilities, vm-manager's own seccomp
+filter (the runtime's default set plus `AF_VSOCK`), nothing mounted from the node; QEMU
+and swtpm of each VM run as a user of their own, without capabilities, QEMU under its
+`-sandbox` — with the state directory on an emptyDir or a claim
 (`persistence`), the guest image fetched into it at pod start by an init container from
 the OCI artifact every release publishes (`guestImage`,
 `gsoci.azurecr.io/giantswarm/vm-manager-guest-image:<version>`; `vm-manager image pull` /
@@ -486,8 +526,7 @@ VMs as transient systemd units so that they survive vm-manager restarts, and
 multi-version publishing of the Kubernetes sysext directory.
 
 Follow-ups outside the prototype, in the order they are likely to matter: the CAPI
-infrastructure provider or cluster-manager glue that maps Machines to `create_vm`; a
-device plugin handing `/dev/kvm` and `/dev/vhost-vsock` to an unprivileged pod; a PCR 12
+infrastructure provider or cluster-manager glue that maps Machines to `create_vm`; a PCR 12
 prediction so the command-line addition is covered by the policy; EK-certified attestation
 keys and Secure Boot; a tap/bridge network backend; the host-side pre-install fast path
 (`systemd-repart` from the same definitions, skipping the installer boot); a multi

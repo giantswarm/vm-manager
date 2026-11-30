@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	sshUser        = "root"
-	sshPort        = "22"
+	sshUser = "root"
+	// sshVsockPort is where systemd-ssh-generator binds the guest's sshd on
+	// AF_VSOCK. The guest image runs no sshd on TCP.
+	sshVsockPort   = 22
 	sshTimeout     = 15 * time.Second
 	hostKeyFile    = "ssh_host_key"
 	forwardHost    = "127.0.0.1:0"
@@ -31,9 +33,11 @@ const (
 	MaxConsoleLines = 10000
 )
 
-// Exec runs cmd on the guest as root over ssh through the virtual network,
-// authenticated with the key vm-manager generated for the VM. The guest's
-// host key is pinned on first use. A non-zero exit is a result, not an error.
+// Exec runs cmd on the guest as root over ssh on AF_VSOCK, authenticated with
+// the key vm-manager generated for the VM. The connection goes to the vsock
+// CID of the VM's own QEMU, never through the virtual network, so another VM
+// cannot take it over by claiming the guest's address. The guest's host key
+// is pinned on first use. A non-zero exit is a result, not an error.
 func (s *Service) Exec(ctx context.Context, id string, cmd []string) (ExecResult, error) {
 	if len(cmd) == 0 {
 		return ExecResult{}, fmt.Errorf("%w: command is empty", apierr.ErrInvalid)
@@ -49,19 +53,15 @@ func (s *Service) Exec(ctx context.Context, id string, cmd []string) (ExecResult
 	if !live {
 		return ExecResult{}, fmt.Errorf("%w: vm %s is not running (%s)", apierr.ErrConflict, id, rec.State)
 	}
-	nw, err := s.opts.Networks.Get(rec.Network)
-	if err != nil {
-		return ExecResult{}, err
-	}
 	signer, err := loadSigner(rec.Paths.SSHKey)
 	if err != nil {
 		return ExecResult{}, err
 	}
 
-	addr := net.JoinHostPort(rec.IP, sshPort)
-	conn, err := nw.Dial(ctx, addr)
+	addr := fmt.Sprintf("vsock/%d", rec.CID)
+	conn, err := s.opts.Vsock.DialVsock(ctx, rec.CID, sshVsockPort)
 	if err != nil {
-		return ExecResult{}, fmt.Errorf("dial %s: %w", addr, err)
+		return ExecResult{}, fmt.Errorf("dial %s port %d: %w", addr, sshVsockPort, err)
 	}
 	defer func() { _ = conn.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })

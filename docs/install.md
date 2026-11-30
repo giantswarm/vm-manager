@@ -14,14 +14,14 @@ it works is in the [README](../README.md); local development loops are in
 | Need | Arch Linux | Notes |
 |---|---|---|
 | KVM | kernel module `kvm_intel` / `kvm_amd`, `/dev/kvm` | `get_host` reports `/dev/kvm` under `missing` when it is not accessible |
-| vsock | module `vhost_vsock`, `/dev/vhost-vsock` | carries `READY=1` and ssh from the guests; see the udev rule below |
+| vsock | module `vhost_vsock`, `/dev/vhost-vsock` | carries `READY=1` from the guests and `exec_vm`'s ssh to them; see the udev rule below |
 | QEMU | `qemu-system-x86` (or `qemu-full`) | `qemu-system-x86_64` on `$PATH` |
 | swtpm | `swtpm` | one vTPM process per VM |
 | OVMF | `edk2-ovmf` | searched at `/usr/share/edk2/x64/OVMF_CODE.4m.fd`, `/usr/share/OVMF/OVMF_CODE_4M.fd`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd`; other paths through `--ovmf-code` / `--ovmf-vars` |
 | systemd (optional) | `systemd` (any recent version) | transient units the VMs survive restarts in (`--launcher systemd`); without it VMs are child processes of `serve` |
 | storage provider (optional) | systemd 261 with `io.systemd.StorageProvider` | when the `fs` provider's socket answers under `/run/systemd/io.systemd.StorageProvider/`, VM disks are provider volumes; otherwise plain files below `<state-dir>/volumes/` |
-| ssh client | `openssh` | `exec_vm` and the e2e tests |
-| image build (optional) | `mkosi` >= 27, `erofs-utils`, `python-pefile`, `gnupg`, `go` 1.26+, `sfdisk` (util-linux) | only on the machine that builds images, see below |
+| ssh client (optional) | `openssh` | only for a person's own session with a guest, `ssh -i <state-dir>/vms/<id>/ssh_key root@vsock/<cid>` (systemd's `ssh_config.d/20-systemd-ssh-proxy.conf` resolves `vsock/<cid>`); `exec_vm` and the e2e tests speak ssh themselves |
+| image build (optional) | `mkosi` >= 27, `erofs-utils`, `python-pefile`, `gnupg`, `go` 1.26+, `sfdisk` (util-linux), `crane` (the CNI sysext's plugins) | only on the machine that builds images, see below |
 
 Any distribution with these packages works; the paths in the table are what the code
 probes. `vm-manager serve` starts on a host that lacks some of them and reports the gaps
@@ -130,7 +130,10 @@ systemd units (`vm-manager-<id>-qemu.service`, `vm-manager-<id>-swtpm.service`, 
 Stopping or restarting `vm-manager.service` leaves them running (`--detach-vms-on-exit`,
 default on); the next start reattaches through `vms/<id>/vm.json` in the state dir, exit
 status included, and the VMs stay `ready`. Package upgrades therefore need no maintenance
-window.
+window. The exception is the upgrade to per-VM network ports: a VM started before it
+reconnects to its network's former shared socket, `networks/<name>/qemu.sock`, which no
+longer exists, and has no network until `reboot_vm` (or `stop_vm` and `start_vm`) starts its
+QEMU on its own port.
 
 That user manager exists only while the user has a session or lingering is enabled, hence
 the `loginctl enable-linger vm-manager` above (it survives reboots; `loginctl show-user
@@ -243,14 +246,15 @@ State directory layout, all below `/var/lib/vm-manager`:
 
 ```text
 networks.json               network specs and leases
-networks/<name>/qemu.sock   the network's unix socket QEMU attaches to
+networks/<name>/<n>.sock    a VM's port: the unix socket its QEMU attaches to, n the host number of its address
 vms/<id>/vm.json            the VM record
 vms/<id>/console.log        serial console
-vms/<id>/user-data          Ignition JSON served as /user-data
+vms/<id>/user-data          Ignition JSON served as /user-data, removed once the first boot consumed it
 vms/<id>/ssh_key            vm-manager's per-VM key for exec_vm, ssh_host_key the pinned guest key
 vms/<id>/ovmf_vars.fd       per-VM OVMF variable store
 vms/<id>/tpm/               swtpm state (the vTPM's identity; delete_vm removes it)
-vms/<id>/qmp.sock           QMP socket while QEMU runs
+vms/<id>/swtpm.log          swtpm's own log, the previous run's in swtpm.prev.log
+vms/<id>/run/qmp.sock       QMP socket while QEMU runs
 vms/<id>/report.json        last guest report
 volumes/                    VM disks when no systemd storage provider is present
 images/                     the image directory of this guide
@@ -297,24 +301,47 @@ in the giantswarm catalog, and the guest image the pod boots as the OCI artifact
 What the chart renders, and why:
 
 - A **Deployment** (one replica, `Recreate`) running `serve --launcher process
-  --state-dir /var/lib/vm-manager --image-dir /var/lib/vm-manager/images`, **privileged**
-  with `runAsUser: 0`. The container runtime gives a privileged container the node's
-  devices with the device cgroup open, `/dev/kvm` and `/dev/vhost-vsock` among them, so
-  nothing is mounted from the node — the chart has no hostPath; nothing else of the
-  privilege is used (the networks are userspace: no bridges, no tap devices, no
-  `CAP_NET_ADMIN`). A node without the devices starts the pod all the same; the host
-  report names them under `missing`. A device plugin handing the two devices to an
-  unprivileged pod is the refinement.
+  --seccomp-filter --state-dir /var/lib/vm-manager --image-dir /var/lib/vm-manager/images`,
+  **unprivileged**: root with seven capabilities (CHOWN, DAC_OVERRIDE, FOWNER, KILL,
+  SETUID, SETGID, SETPCAP: starting each VM's processes as their own user and handing
+  them their files), `allowPrivilegeEscalation: false`, seccomp `Unconfined` with
+  vm-manager's own filter on itself and every process it starts — the container runtime's
+  default set plus `AF_VSOCK`, which that set refuses and the guests' READY=1 and ssh need;
+  vm-manager refuses to start when the filter is not in force. The pod requests one
+  `giantswarm.io/kvm`. Nothing is mounted from the node (the networks are userspace: no
+  bridges, no tap devices, no `CAP_NET_ADMIN`).
+- A **DaemonSet** `vm-manager device-plugin` on the same nodes (`nodeSelector`,
+  `affinity`, `tolerations`): a kubelet device plugin that advertises
+  `giantswarm.io/kvm` while the node has `/dev/kvm` and `/dev/vhost-vsock`, and hands both
+  to the pod that requests it, admitted by the device cgroup. The chart's only node paths:
+  the kubelet's `/var/lib/kubelet/device-plugins` and the two device nodes (seen for its
+  health check, never opened), as root without any capability. `devicePlugin.enabled:
+  false` drops it and the device request (a pod without the devices then reports them
+  under `missing`).
+- vm-manager runs as root in the pod, so QEMU and swtpm of each VM run as a user of
+  their own (`--vm-uid-base`, default 0x70000000: one uid per VM, then one group per
+  network), with no capability and QEMU under its `-sandbox`. A guest that takes over its
+  QEMU reaches neither the node nor another VM's disk, vTPM state or files. Two
+  vm-managers on one node need different bases.
 - No service manager in the pod, so QEMU and swtpm are children of the process and end
   with it: a pod restart stops the VMs. Their records, disks (plain files, no storage
   provider) and vTPM state survive on a claim (`persistence.existingClaim`, or
   `persistence.create: true`); without one the state is an emptyDir.
 - The **guest image** is a published artifact: an init container runs `vm-manager image
   pull` before the server starts and fetches `guestImage.registry/repository:tag` (the
-  chart's appVersion by default; `guestImage.digest` pins a manifest, `guestImage.plainHTTP`
+  chart's appVersion by default, the digest its release signed when the chart carries one
+  in `guest-image.digest`; `guestImage.digest` pins a manifest, `guestImage.plainHTTP`
   reaches a lab registry over HTTP, `guestImage.pullSecret` names a `dockerconfigjson`
   Secret for a private mirror) into `/var/lib/vm-manager/images` — the image directory is
-  part of the state volume. A released artifact's `policy.json` carries the golden PCR
+  part of the state volume. Before it writes anything the pull requires the release's
+  signature on that digest: cosign keyless, a Fulcio certificate issued to the CircleCI
+  project of giantswarm/vm-manager on a `v*` tag (the tag it pulls, when it pulls by tag),
+  logged in Sigstore's transparency log, the trust root fetched from Sigstore's TUF
+  repository (`tuf-repo-cdn.sigstore.dev`, HTTPS, like the registry). An unsigned
+  artifact, or one signed by anybody else or for another release, fails the init container
+  with that reason: the artifact decides the UEFI db certificate, the IPE policy, the
+  sysexts and the golden values attestation compares against. `guestImage.allowUnsigned`
+  accepts a lab's own builds. A released artifact's `policy.json` carries the golden PCR
   values its release pipeline recorded for the same release's container image, so the
   pod verifies its VMs' attestation quotes from the first boot. A directory that already
   holds that digest (`.guest-image.json`) is left alone, so golden values `vm-manager
@@ -346,15 +373,41 @@ What the chart renders, and why:
 
 Pod restarts and the golden values: the chart's default guest image is the artifact of
 its own release and brings values recorded for the container image's firmware. A guest
-image from elsewhere (a local build pushed to a lab registry, `guestImage.repository`)
-whose `policy.json` was recorded against another firmware needs `vm-manager image golden`
+image from elsewhere (a local build pushed to a lab registry, `guestImage.repository`,
+unsigned and therefore with `guestImage.allowUnsigned: true`) whose `policy.json` was recorded against another firmware needs `vm-manager image golden`
 once against a VM the pod booted in learn mode (`vm.learnGolden: true` for that one boot),
 run from a machine that has the image directory — the recipe of [First VM](#first-vm)
 with the pod's API behind a port-forward or the platform's muster — or
 `hack/guest-image-golden.sh <vm-manager image> <image dir>` on a KVM host before the push.
 
+### Pod Security and policy exceptions
+
+Against the Pod Security Standards (Kyverno's `restrict-*`, `require-*` and `disallow-*`
+policies on Giant Swarm clusters, which enforce the restricted one) the chart's pods need
+these exceptions, and nothing more; the chart ships none (on the Agent Platform the meta chart's connectivity chart
+carries its components' exceptions):
+
+| Workload | Rule (policy) | Why |
+|---|---|---|
+| Deployment `vm-manager` | `run-as-non-root` (`require-run-as-nonroot`), `run-as-non-root-user` (`require-run-as-non-root-user`) | root, to start each VM's QEMU and swtpm as a user of their own |
+| Deployment `vm-manager` | `adding-capabilities-strict` (`disallow-capabilities-strict`) | the seven capabilities above, all within the baseline standard |
+| Deployment `vm-manager` | `check-seccomp` (`restrict-seccomp`), `check-seccomp-strict` (`restrict-seccomp-strict`) | `Unconfined`, which the baseline standard refuses too: vm-manager installs the default set plus `AF_VSOCK` itself |
+| DaemonSet `vm-manager-device-plugin` | `host-path` (`disallow-host-path`), `restricted-volumes` (`restrict-volume-types`) | the kubelet's device plugin directory and the two device nodes |
+| DaemonSet `vm-manager-device-plugin` | `run-as-non-root` (`require-run-as-nonroot`), `run-as-non-root-user` (`require-run-as-non-root-user`) | its socket in the kubelet's root-owned directory |
+
+Match them by the pods' `app.kubernetes.io/name` (`vm-manager`,
+`vm-manager-device-plugin`) and `app.kubernetes.io/instance` labels, with the autogen
+copies for Deployments, DaemonSets and ReplicaSets. Neither pod is privileged, escalates
+privileges or uses the host's namespaces: Kyverno's audit reports these rules and no
+other Pod Security one for the two. Apart from the standards, Giant Swarm's
+`require-emptydir-requests-and-limits` reports the Deployment's `/tmp` emptyDir, which has
+no `ephemeral-storage` request or limit.
+
 ## Known limitations
 
+- Installed as above, vm-manager is unprivileged and QEMU and swtpm of every VM run as
+  the `vm-manager` user, under QEMU's `-sandbox` but shared by all VMs; a user of their
+  own per VM needs vm-manager to run as root, as the chart does.
 - VMs survive service restarts only with a service manager for the vm-manager user
   (lingering, see above); without one they are child processes and stop with the service.
   A swtpm whose unit cannot be queried at reattach is treated as gone and no longer

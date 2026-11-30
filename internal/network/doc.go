@@ -10,12 +10,34 @@
 // A [Manager] owns the networks of one vm-manager process. Each [Network] is
 // a separate L2 segment; VMs on different networks cannot see each other even
 // when their CIDRs overlap, because every network has its own switch and
-// stack. QEMU attaches to a network through a unix socket under the state
-// dir, <state>/networks/<name>/qemu.sock, speaking the QEMU "stream" netdev
-// framing (each Ethernet frame prefixed by its 32-bit big-endian length). A
-// goroutine accepts connections for the lifetime of the network, so any
-// number of VMs can join and a VM whose vm-manager restarted simply
-// reconnects (QEMU is started with reconnect-ms).
+// stack. A VM's QEMU attaches to a network through its own unix socket, the
+// VM's port, <state>/networks/<name>/<n>.sock with n the host number of its
+// lease (2.sock for a.b.c.2), speaking the QEMU "stream"
+// netdev framing (each Ethernet frame prefixed by its 32-bit big-endian
+// length). Attach opens the port with the lease, Detach closes it; a
+// goroutine accepts the port's connections until then, so a VM whose
+// vm-manager restarted simply reconnects (QEMU is started with
+// reconnect-ms). No other VM can connect to a port, so a connection is the
+// VM whose port it is.
+//
+// # Port security
+//
+// Every frame a VM sends passes its port's filter before the switch sees it
+// (port.go): the Ethernet source must be the lease's MAC; an IPv4 packet's
+// source the lease's address, or 0.0.0.0 for a DHCP request (UDP 68 to 67,
+// unfragmented) before the guest has one; an ARP packet's sender the lease's
+// MAC and address, or 0.0.0.0 for an address probe. Everything else, IPv6
+// and VLAN tags included, is dropped; a frame with another MAC or address
+// than the lease's is counted (Stats.FramesDropped) and a port's first one
+// logged as a warning. So a VM can take neither a peer's address
+// nor its MAC: the switch learns only the MAC of each port's own lease, and
+// the gateway's ARP table only the bindings the leases hand out, which also
+// keeps a VM from poisoning node-to-node or node-to-gateway traffic. The
+// switch floods broadcasts only and drops unicast to a MAC it has not
+// learned, so frames to a VM reach no other port. Kubernetes nodes on a
+// network therefore encapsulate pod traffic (Cilium's VXLAN) or masquerade
+// it: pod addresses routed natively, and virtual addresses announced over
+// ARP, are not the lease and are dropped.
 //
 // # Addressing
 //
@@ -31,7 +53,10 @@
 // gateway answers ARP for it, and [Network.ListenIMDS] opens a TCP listener
 // on 169.254.169.254:80 inside the stack, so the guest talks to the metadata
 // service exactly as it would on a cloud. Connections to the IMDS address
-// without a listener are refused rather than forwarded to the host.
+// without a listener are refused rather than forwarded to the host. Every
+// connection the listener accepts is an [IMDSConn] naming the VM whose port
+// it came through: port security binds a client address to the port leased
+// it, so the port's VM is the caller ([ConnContext], [CallerVM]).
 //
 // MAC addresses are derived, not random: 02:xx:aa:bb:cc:dd where 02 marks a
 // locally administered unicast address, xx hashes the network name and the
@@ -51,12 +76,14 @@
 //
 // # What the runtime passes to QEMU
 //
-// [Attachment.QEMUArgs] yields the two arguments the QEMU runtime appends:
+// The VM service turns an [Attachment] into the NIC of the VM's QEMU spec
+// (internal/runtime/qemu renders it):
 //
-//	-netdev stream,id=net0,addr.type=unix,addr.path=<state>/networks/<name>/qemu.sock,reconnect-ms=1000
-//	-device virtio-net-pci,netdev=net0,mac=02:xx:aa:bb:cc:dd
+//	-netdev stream,id=net0,addr.type=unix,addr.path=<state>/networks/<name>/<n>.sock,reconnect-ms=1000
+//	-device virtio-net-pci,netdev=net0,mac=02:xx:aa:bb:cc:dd,status=off
 //
-// The guest sees a plain virtio NIC and configures it with DHCP; the reply
+// The guest sees a plain virtio NIC whose link is always up and configures it
+// with DHCP; the reply
 // carries the gateway as router and DNS server, the subnet mask, the MTU and
 // Spec.DNSSearchDomain. DNS names are resolved by the host's resolver.
 //
@@ -67,7 +94,7 @@
 // host alias address is translated to 127.0.0.1 so a VM can also use services
 // bound to the host's loopback; it is off by default because that includes
 // vm-manager's own API. In the other direction [Network.Dial] opens a TCP connection into
-// the network from the host (ssh, kube-apiserver readiness) and
+// the network from the host (ssh does not: exec_vm uses the guest's vsock) and
 // [Network.Forward] exposes a VM port on a host address with a plain
 // accept-and-proxy loop.
 //

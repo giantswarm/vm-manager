@@ -5,11 +5,13 @@ compatibility fallback; see the [OAuth registration guide](../../docs/oauth-clie
 
 VM provisioning service for the Agent Platform — KVM virtual machines with an instance metadata service, a vTPM with measured boot, an immutable image and attestation, exposed as REST and MCP
 
-vm-manager as a platform pod: the Deployment runs privileged on a KVM node with
-`/dev/kvm` and `/dev/vhost-vsock` mounted from the node, QEMU and swtpm as its
-children (`--launcher process`), the state directory on an optional claim and
-the image directory (`make -C images` in a vm-manager checkout) mounted from a
-claim or a node path. With `oauth.enabled` it is an OAuth 2.1 resource server
+vm-manager as a platform pod: the Deployment runs unprivileged on a KVM node,
+`/dev/kvm` and `/dev/vhost-vsock` handed to it by vm-manager's own kubelet
+device plugin (a DaemonSet of the chart, `devicePlugin`), seven capabilities
+and its own seccomp filter (`seccompFilter`), QEMU and swtpm as its children
+(`--launcher process`) each VM's under a user of its own, the state directory on
+an optional claim and the guest image fetched into it at pod start
+(`guestImage`). Its Pod Security exceptions are listed in docs/install.md. With `oauth.enabled` it is an OAuth 2.1 resource server
 against the platform identity (`global.identity`), and with
 `muster.mcpServer.enabled` it registers with muster under the `agent-platform`
 tool group, next to agent-manager and model-manager. The agent-platform meta
@@ -37,8 +39,9 @@ chart installs it as `components.vm-manager`.
 | guestImage.registry | string | `"gsoci.azurecr.io"` | Registry of the artifact. |
 | guestImage.repository | string | `"giantswarm/vm-manager-guest-image"` | Repository of the artifact. |
 | guestImage.tag | string | `""` | Tag. Defaults to the chart appVersion: a release publishes its guest image next to its container image and chart. |
-| guestImage.digest | string | `""` | Manifest digest (`sha256:…`) to pull instead of the tag: exact content, and a changed digest rolls the pod (a lab pushing local builds). |
+| guestImage.digest | string | `""` | Manifest digest (`sha256:…`) to pull instead of the tag: exact content, and a changed digest rolls the pod (a lab pushing local builds). Empty, with the tag empty too, a released chart pulls the digest its release signed and recorded in the chart (guest-image.digest), else the tag. |
 | guestImage.plainHTTP | bool | `false` | Reach the registry over HTTP instead of HTTPS (a lab registry). |
+| guestImage.allowUnsigned | bool | `false` | Accept a guest image without a valid signature of a vm-manager release. The artifact decides what every VM trusts (the UEFI db certificate, the IPE policy, the sysexts) and what attestation accepts (the golden PCR values), so the init container refuses one the release did not sign: cosign keyless by the CircleCI project of giantswarm/vm-manager, on the tag it pulls. On for a lab's own builds only. |
 | guestImage.pullSecret | string | `""` | Secret of type kubernetes.io/dockerconfigjson with the registry's credentials, for a private mirror; empty pulls anonymously. |
 | guestImage.resources | object | `{"requests":{"cpu":"100m","memory":"128Mi"}}` | Resources of the init container. It streams the artifact's files to the volume, so its memory is the page cache of what it writes, and a memory limit turns a registry that delivers faster than the volume writes back into an OOM kill of the pull (seen at 256Mi with a registry on the node). The chart sets requests only; a limit is the installation's call. |
 | vm.networkSubnet | string | `"192.168.127.0/24"` | CIDR of the default network, created at startup when missing. |
@@ -84,8 +87,12 @@ chart installs it as `components.vm-manager`.
 | serviceAccount.name | string | `""` | ServiceAccount name (generated when empty). |
 | podAnnotations | object | `{}` | Annotations on the pod. |
 | podLabels | object | `{}` | Labels on the pod. |
-| podSecurityContext | object | `{}` | Pod security context. Root: /dev/kvm is root:kvm on every node and the process forks QEMU and swtpm as its own children. |
-| securityContext | object | `{"privileged":true,"runAsGroup":0,"runAsUser":0}` | Container security context. Privileged, on purpose: the container runtime gives a privileged container the node's devices, /dev/kvm (hardware virtualization) and /dev/vhost-vsock (the guests' READY=1 and ssh) among them, with the device cgroup open — nothing is mounted from the node. A device plugin handing out the two devices to an unprivileged pod is the refinement. No capability is used beyond that (no bridges, no tap devices, no CAP_NET_ADMIN: the networks are userspace). A node without the devices starts the pod all the same; GET /api/v1/host names them under `missing`. |
+| podSecurityContext | object | `{}` | Pod security context. |
+| securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"add":["CHOWN","DAC_OVERRIDE","FOWNER","KILL","SETGID","SETUID","SETPCAP"],"drop":["ALL"]},"privileged":false,"runAsGroup":0,"runAsUser":0,"seccompProfile":{"type":"Unconfined"}}` | Container security context: unprivileged. /dev/kvm and /dev/vhost-vsock come from the device plugin (devicePlugin), nothing is mounted from the node. Root with seven capabilities and nothing else: vm-manager starts the QEMU and swtpm of each VM as a user of their own (SETUID, SETGID, SETPCAP to empty their capability sets), hands them their files (CHOWN, FOWNER), reads and removes what those users own (DAC_OVERRIDE) and stops their processes (KILL). Unconfined, because the runtime's default seccomp profile refuses AF_VSOCK, which the guests' READY=1 and ssh need: vm-manager installs that default set plus AF_VSOCK on itself instead (seccompFilter). No bridges, no tap devices, no CAP_NET_ADMIN: the networks are userspace. |
+| seccompFilter | bool | `true` | Install the container runtime's default seccomp set plus socket(AF_VSOCK) on vm-manager and every process it starts (`--seccomp-filter`); it refuses to start when the filter is not in force. For the Unconfined container of securityContext; QEMU stacks its own -sandbox on top. |
+| devicePlugin.enabled | bool | `true` | Run `vm-manager device-plugin` as a DaemonSet on the nodes the Deployment may run on (nodeSelector, affinity, tolerations): a kubelet device plugin advertising the extended resource giantswarm.io/kvm while the node has /dev/kvm and /dev/vhost-vsock, which the Deployment requests. It mounts the kubelet's device plugin directory and the two device nodes (for its health check) from the node and runs as root without any capability. Off, the Deployment requests no device and needs another way to them (a privileged securityContext). |
+| devicePlugin.count | int | `10` | How many pods of a node may hold the devices at once. |
+| devicePlugin.resources | object | `{"requests":{"cpu":"10m","memory":"32Mi"}}` | Resources of the device plugin. |
 | service.type | string | `"ClusterIP"` | Service type. |
 | service.port | int | `8080` | Service port (container listens on 8080). |
 | serviceMonitor.enabled | bool | `false` | Render a ServiceMonitor for `GET /metrics` (`vm_manager_*` and `vm_guest_*`). Also needs `metrics.enabled`; the meta chart turns this on once the tenant label is set. |

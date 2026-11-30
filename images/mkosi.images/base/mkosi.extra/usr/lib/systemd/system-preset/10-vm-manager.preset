@@ -6,10 +6,19 @@ enable systemd-networkd-wait-online.service
 enable systemd-resolved.service
 enable systemd-timesyncd.service
 enable systemd-imdsd.socket
+# Forwarded traffic to the IMDS is refused: only the node's own processes
+# speak to it (vm-imds-filter.service).
+enable vm-imds-filter.service
 enable systemd-sysext.service
 enable vm-kubernetes.service
 enable vm-agent-attest.service
-enable sshd.service
+# sshd answers on AF_VSOCK only: systemd-ssh-generator binds vsock port 22 to
+# a per-connection sshd@.service, which exec_vm dials from the host by the
+# VM's CID. sshd.service would listen on TCP 22 of every address, reachable
+# from every pod and peer VM. The host keys are generated at boot, as
+# sshd.service did, so the first connection does not wait for them.
+disable sshd.service
+enable sshdgenkeys.service
 enable vm-sysinstall.service
 enable vm-report-upload.timer
 # The exitrd's view of the root file system, see run-initramfs-root.mount.
@@ -18,6 +27,13 @@ enable run-initramfs-usr.mount
 # vm-manager triggers OS and kubernetes updates itself.
 disable systemd-sysupdate.timer
 disable systemd-sysupdate-reboot.timer
+# vm-kubernetes merges the Kubernetes and CNI sysexts once, after it pulled
+# both. systemd-sysupdate notifies this socket after every update it installs,
+# and systemd-sysext would then refresh after each pull: the Kubernetes
+# extension alone first, whose manager reload lets Upholds= start containerd
+# and kubelet from a /usr without the CNI extension, then both, leaving the
+# first merge's loop and verity device to whatever was started from it.
+disable systemd-sysupdate-notify-sysext.socket
 # Not part of a single-purpose VM image.
 disable systemd-homed.service
 disable systemd-homed-activate.service

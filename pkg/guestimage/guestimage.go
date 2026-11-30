@@ -6,7 +6,7 @@
 // files of the image directory, one layer per file, each named by its path
 // relative to the directory (the org.opencontainers.image.title annotation):
 // the UKI and disk of every image (<id>_<version>.efi and .raw, the
-// .roothash and .repart.d/ next to them, a per-image .policy.json), the
+// .roothash, .crt and .repart.d/ next to them, a per-image .policy.json), the
 // shared policy.json with the expected PCR values, and the sysupdate/ tree
 // the guests update from. Nothing else of a build directory travels.
 //
@@ -34,9 +34,8 @@ import (
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/content/file"
 	"oras.land/oras-go/v2/registry/remote"
-	"oras.land/oras-go/v2/registry/remote/auth"
-	"oras.land/oras-go/v2/registry/remote/credentials"
-	"oras.land/oras-go/v2/registry/remote/retry"
+
+	"github.com/giantswarm/vm-manager/internal/registry"
 )
 
 const (
@@ -69,6 +68,10 @@ const (
 type Options struct {
 	// PlainHTTP talks to the registry over HTTP, for a lab registry.
 	PlainHTTP bool
+	// Verification is what Pull requires of the artifact's signature before
+	// it writes anything; nil accepts an unsigned artifact (a lab's own
+	// builds). Push ignores it.
+	Verification *Verification
 	// Logger receives a line per file; nil means slog.Default().
 	Logger *slog.Logger
 }
@@ -169,11 +172,29 @@ func Pull(ctx context.Context, reference, dir string, opts Options) (Result, err
 	if err != nil {
 		return Result{}, fmt.Errorf("resolve %s: %w", reference, err)
 	}
+	if v := opts.Verification; v != nil && v.Identity != nil {
+		tag := ""
+		if repo.Reference.ValidateReferenceAsTag() == nil {
+			tag = repo.Reference.Reference
+		}
+		sig, err := verifySignature(ctx, repo, desc, tag, v)
+		if err != nil {
+			return Result{}, fmt.Errorf("%s: %w", reference, err)
+		}
+		log.Info("guest image signature verified", "reference", reference, "digest", desc.Digest, "subject", sig.Subject, "issuer", sig.Issuer, "ref", sig.Ref)
+	} else {
+		log.Warn("guest image signature not checked", "reference", reference, "digest", desc.Digest)
+	}
 	files, err := artifactFiles(ctx, repo, desc)
 	if err != nil {
 		return Result{}, fmt.Errorf("%s: %w", reference, err)
 	}
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	// Public content, and QEMU reads the UKI and the disk image as each
+	// VM's own user when vm-manager runs as root: every user may enter.
+	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- see above
+		return Result{}, err
+	}
+	if err := os.Chmod(dir, 0o755); err != nil { // #nosec G302 -- see above
 		return Result{}, err
 	}
 	if marker, err := ReadMarker(dir); err == nil && marker.Digest == desc.Digest.String() {
@@ -197,7 +218,8 @@ func Pull(ctx context.Context, reference, dir string, opts Options) (Result, err
 		}
 		return nil
 	}
-	if _, err := oras.Copy(ctx, repo, tag, store, tag, copyOpts); err != nil {
+	// By the digest that was resolved and verified: the tag may have moved.
+	if _, err := oras.Copy(ctx, repo, desc.Digest.String(), store, tag, copyOpts); err != nil {
 		return Result{}, fmt.Errorf("pull %s: %w", reference, err)
 	}
 	marker := Marker{Reference: reference, Digest: desc.Digest.String(), Files: len(files), PulledAt: time.Now().UTC()}
@@ -210,8 +232,8 @@ func Pull(ctx context.Context, reference, dir string, opts Options) (Result, err
 
 // Contents lists, relative to dir and sorted, the files a guest image
 // artifact carries: for every <id>_<version>.efi with its .raw disk the two,
-// plus the .roothash, the .repart.d/ tree and the .policy.json next to them
-// when present; policy.json; and the sysupdate/ tree. At least one image and
+// plus the .roothash, the .crt (the image's signing certificate), the
+// .repart.d/ tree and the .policy.json next to them when present; policy.json; and the sysupdate/ tree. At least one image and
 // the policy are required.
 func Contents(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
@@ -230,7 +252,7 @@ func Contents(dir string) ([]string, error) {
 		}
 		images++
 		files = append(files, stem+".efi", stem+".raw")
-		for _, opt := range []string{stem + ".roothash", stem + ".policy.json"} {
+		for _, opt := range []string{stem + ".roothash", stem + ".crt", stem + ".policy.json"} {
 			if fileExists(filepath.Join(dir, opt)) {
 				files = append(files, opt)
 			}
@@ -350,41 +372,7 @@ func fileExists(path string) bool {
 }
 
 func repository(reference string, opts Options) (*remote.Repository, error) {
-	repo, err := remote.NewRepository(reference)
-	if err != nil {
-		return nil, fmt.Errorf("reference %q: %w", reference, err)
-	}
-	repo.PlainHTTP = opts.PlainHTTP
-	client := &auth.Client{Client: retry.DefaultClient, Cache: auth.NewCache()}
-	if store := dockerCredentials(); store != nil {
-		client.Credential = credentials.Credential(store)
-	}
-	repo.Client = client
-	return repo, nil
-}
-
-// dockerCredentials returns the Docker config credential store when a config
-// file exists ($DOCKER_CONFIG/config.json or ~/.docker/config.json), else nil
-// for anonymous access — the store is never created, so a read-only root
-// file system is fine.
-func dockerCredentials() credentials.Store {
-	configDir := os.Getenv("DOCKER_CONFIG")
-	if configDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil
-		}
-		configDir = filepath.Join(home, ".docker")
-	}
-	path := filepath.Join(configDir, "config.json")
-	if !fileExists(path) {
-		return nil
-	}
-	store, err := credentials.NewStore(path, credentials.StoreOptions{})
-	if err != nil {
-		return nil
-	}
-	return store
+	return registry.Repository(reference, opts.PlainHTTP)
 }
 
 func (o Options) logger() *slog.Logger {

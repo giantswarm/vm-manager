@@ -1,0 +1,85 @@
+{{- if .Values.devicePlugin.enabled }}
+{{- /*
+The kubelet device plugin that hands /dev/kvm and /dev/vhost-vsock to the
+Deployment's unprivileged pod (internal/deviceplugin): a container gets a host
+device through the device cgroup only for devices the kubelet allocated. On
+the nodes the Deployment may run on.
+*/}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "vm-manager.fullname" . }}-device-plugin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "vm-manager.devicePluginLabels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "vm-manager.devicePluginSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "vm-manager.devicePluginLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      containers:
+        - name: device-plugin
+          image: "{{ .Values.image.registry }}/{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - device-plugin
+            - --host-root=/host
+            - --count={{ .Values.devicePlugin.count }}
+          {{- /* Root to write its socket into the kubelet's root-owned directory; no capability. */}}
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.devicePlugin.resources | nindent 12 }}
+          volumeMounts:
+            - name: device-plugins
+              mountPath: /var/lib/kubelet/device-plugins
+            - name: kvm
+              mountPath: /host/dev/kvm
+              readOnly: true
+            - name: vhost-vsock
+              mountPath: /host/dev/vhost-vsock
+              readOnly: true
+      volumes:
+        - name: device-plugins
+          hostPath:
+            path: /var/lib/kubelet/device-plugins
+            type: Directory
+        {{- /* Seen, not opened: the health check stats them; a node without one does not start the plugin. */}}
+        - name: kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: vhost-vsock
+          hostPath:
+            path: /dev/vhost-vsock
+            type: CharDevice
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

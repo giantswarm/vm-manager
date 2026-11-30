@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/giantswarm/vm-manager/internal/apierr"
+	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 )
 
 // Phase is the boot flow a Spec describes.
@@ -80,6 +81,28 @@ const (
 	cmdlineExtraPrefix     = "io.systemd.stub.kernel-cmdline-extra="
 )
 
+// netDeviceOptions are what every virtio-net-pci device gets besides its
+// netdev and MAC. status=off withholds VIRTIO_NET_F_STATUS, the link state
+// the device reports: nothing in vm-manager changes a NIC's link (a stream
+// netdev that reconnects to a restarted vm-manager marks only its own side
+// down), and without the feature the guest's virtio_net raises the carrier
+// in probe and ndo_open. With it, the first open raises the carrier later,
+// from a config-change work item, and that races systemd-networkd's
+// RTM_GETLINK after it brings the link up: Linux answers GETLINK without
+// RTNL, so a reply filled before the carrier came up can arrive after the
+// carrier-up notification, networkd records a carrier loss no later message
+// corrects, the link never configures and the boot waits for
+// network-online.target.
+const netDeviceOptions = ",status=off"
+
+// Sandbox is the -sandbox value of every VM: QEMU's own seccomp filter
+// kills the process on the obsolete system calls, on changing its user or
+// group ids, on spawning a process (fork, execve) and on changing
+// scheduling or resource limits. QEMU therefore starts as the VM's
+// unprivileged user already (Spec.User): -run-with user= drops privileges
+// after the filter is in place, and elevateprivileges=deny kills it there.
+const Sandbox = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
+
 // virtioSerialMax is VIRTIO_BLK_ID_BYTES, the longest serial virtio-blk
 // reports to the guest.
 const virtioSerialMax = 20
@@ -145,6 +168,12 @@ type Spec struct {
 	// writable copy of the variable store (Runtime creates it).
 	OVMFCode string
 	OVMFVars string
+	// UEFIDB is a certificate file (PEM or DER) whose certificates Runtime
+	// writes into OVMFVars as db before every start, removing PK, KEK, dbx,
+	// dbt and dbr (uefivars.EnrollDB): the firmware stays in setup mode,
+	// where the guest can write them itself. Empty leaves the store as it
+	// is.
+	UEFIDB string
 	// SerialLog receives the guest serial console (the first serial port,
 	// ttyS0, which the image's kernel command line uses at 115200 baud).
 	SerialLog string
@@ -155,8 +184,18 @@ type Spec struct {
 	// keeps the output in memory, which is lost with the vm-manager that
 	// started the process.
 	ProcessLog string
-	// NoReboot makes a guest reboot end the process instead (PhaseInstall).
+	// NoReboot makes a guest reboot end the process instead, with a
+	// SHUTDOWN event of reason ShutdownGuestReset (Instance.ShutdownReason).
 	NoReboot bool
+	// User is the unprivileged identity QEMU runs as (proc.Cmd.User); nil
+	// runs it as vm-manager's own user. Runtime.Start hands it what QEMU
+	// writes: Target, the writable ExtraDrives, OVMFVars, SerialLog and the
+	// directory of QMPSocket, which must therefore hold nothing else. It
+	// adds the groups of /dev/kvm and /dev/vhost-vsock where those are not
+	// open to every user, and checks that the QMP socket is served by User.
+	// Everything else QEMU opens (OVMFCode, UKI, Installer, read-only
+	// drives, the netdev sockets) must be reachable by it already.
+	User *proc.Identity
 }
 
 // Drive is an additional virtio-blk disk.
@@ -221,6 +260,7 @@ func Command(spec Spec) ([]string, error) {
 		"-smp", strconv.Itoa(spec.CPUs),
 		"-m", strconv.Itoa(spec.MemoryMiB) + "M",
 		"-nodefaults",
+		"-sandbox", Sandbox,
 		"-display", "none",
 		"-serial", "file:" + escape(spec.SerialLog),
 		"-qmp", "unix:" + escape(spec.QMPSocket) + ",server=on,wait=off",
@@ -242,7 +282,7 @@ func Command(spec Spec) ([]string, error) {
 	for _, n := range spec.Netdevs {
 		args = append(args,
 			"-netdev", n.Backend+",id="+n.ID,
-			"-device", "virtio-net-pci,netdev="+n.ID+",mac="+n.MAC,
+			"-device", "virtio-net-pci,netdev="+n.ID+",mac="+n.MAC+netDeviceOptions,
 		)
 	}
 	args = append(args, "-device", "vhost-vsock-pci,id=vsock0,guest-cid="+strconv.FormatUint(uint64(spec.VsockCID), 10))

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/giantswarm/vm-manager/internal/runtime/proc"
+	"github.com/giantswarm/vm-manager/internal/uefivars"
 )
 
 // DefaultBinary is the QEMU executable looked up on PATH.
@@ -63,6 +64,9 @@ type Runtime struct {
 	startTimeout     time.Duration
 	powerdownTimeout time.Duration
 	stopGrace        time.Duration
+	// devices are the nodes whose groups a VM's user gets (Devices; tests
+	// point it at files of their own).
+	devices []string
 
 	// The binary's release, probed once on the first Start (compat.go);
 	// versionKnown is false when the probe failed, and args then go to
@@ -82,6 +86,7 @@ func New(opts Options) *Runtime {
 		startTimeout:     opts.StartTimeout,
 		powerdownTimeout: opts.PowerdownTimeout,
 		stopGrace:        opts.StopGrace,
+		devices:          Devices,
 	}
 	if r.exec == nil {
 		r.exec = proc.OSExec{}
@@ -157,8 +162,12 @@ func (r *Runtime) Start(ctx context.Context, spec Spec) (*Instance, error) {
 	// NoIOUring keeps QEMU's main loop off io_uring (epoll instead): since
 	// QEMU 10.2 its io_uring fd monitoring loses TPM emulator commands, which
 	// stalls the firmware for minutes and leaves PCR 11 unmeasured. No disk
-	// uses aio=io_uring (driveArgs), so nothing else needs io_uring.
+	// uses aio=io_uring (driveArgs), so nothing else needs io_uring. The
+	// filter stacks with QEMU's -sandbox; the stricter verdict wins.
 	cmd := proc.Cmd{Path: r.binary, Args: args, Stdout: stderr, Stderr: stderr, Log: spec.ProcessLog, Unit: proc.UnitName(spec.ID, UnitRole), NoIOUring: true}
+	if spec.User != nil {
+		cmd.User = withDeviceGroups(spec.User, r.devices)
+	}
 	p, err := r.exec.Start(ctx, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("qemu: %w", err)
@@ -230,6 +239,26 @@ func (i *Instance) setQMP(qmp *QMP) {
 	}()
 }
 
+// shutdownEventsWait bounds how long ShutdownReason waits for the QMP
+// connection of an exited QEMU to end.
+const shutdownEventsWait = 2 * time.Second
+
+// ShutdownReason is the reason of the last SHUTDOWN event QEMU sent
+// (ShutdownGuestReset, "guest-shutdown", "host-qmp-quit", ...), "" without
+// one or without QMP. Asked after Wait yielded, it first waits for the QMP
+// connection to end, so that an event QEMU sent right before it exited
+// counts.
+func (i *Instance) ShutdownReason() string {
+	if i.qmp == nil {
+		return ""
+	}
+	select {
+	case <-i.qmp.done:
+	case <-time.After(shutdownEventsWait):
+	}
+	return i.qmp.ShutdownReason()
+}
+
 // prepare creates the directories the VM writes into, seeds the OVMF
 // variable store and removes a QMP socket left by an earlier process.
 func (r *Runtime) prepare(spec Spec) error {
@@ -238,13 +267,40 @@ func (r *Runtime) prepare(spec Spec) error {
 			return fmt.Errorf("vm directory: %w", err)
 		}
 	}
+	fresh := !fileExists(spec.OVMFVars)
 	if err := copyIfMissing(r.varsTemplate, spec.OVMFVars); err != nil {
 		return fmt.Errorf("OVMF vars: %w", err)
+	}
+	if spec.UEFIDB != "" {
+		certs, err := uefivars.ReadCertificates(spec.UEFIDB)
+		if err != nil {
+			return fmt.Errorf("UEFI db certificate %s: %w", spec.UEFIDB, err)
+		}
+		changes, err := uefivars.EnrollDB(spec.OVMFVars, certs...)
+		if err != nil {
+			return fmt.Errorf("OVMF vars: %w", err)
+		}
+		switch {
+		case len(changes) == 0:
+		case fresh || (len(changes) == 1 && changes[0] == "db written"):
+			r.log.Info("UEFI db set from the image certificate", "vm", spec.ID, "changes", changes)
+		default:
+			r.log.Warn("the guest changed its UEFI Secure Boot variables, restored from the image certificate", "vm", spec.ID, "changes", changes)
+		}
 	}
 	if err := os.Remove(spec.QMPSocket); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stale QMP socket: %w", err)
 	}
+	if spec.User != nil {
+		return handOver(spec)
+	}
 	return nil
+}
+
+// fileExists reports whether path exists.
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // copyIfMissing copies src to dst (0600) unless dst exists.
@@ -278,10 +334,13 @@ func (i *Instance) connectQMP(ctx context.Context, timeout time.Duration) (*QMP,
 	defer deadline.Stop()
 	for {
 		dctx, cancel := context.WithTimeout(ctx, qmpDialTimeout)
-		q, err := dialQMP(dctx, i.spec.QMPSocket, i.log)
+		q, err := dialQMP(dctx, i.spec.QMPSocket, i.spec.User, i.log)
 		cancel()
 		if err == nil {
 			return q, nil
+		}
+		if errors.Is(err, errForeignQMP) {
+			return nil, err
 		}
 		select {
 		case <-i.exited:

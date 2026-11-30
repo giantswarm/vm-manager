@@ -20,7 +20,7 @@ func dialFake(t *testing.T) (*QMP, *fakeQMP) {
 	f := startFakeQMP(t, path)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	q, err := dialQMP(ctx, path, quiet)
+	q, err := dialQMP(ctx, path, nil, quiet)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = q.Close() })
 	return q, f

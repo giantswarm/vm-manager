@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 )
 
 // Event names the runtime reacts to. SHUTDOWN carries data.guest (true when
@@ -19,6 +21,10 @@ const (
 	EventReset     = "RESET"
 	EventStop      = "STOP"
 	EventPowerdown = "POWERDOWN"
+
+	// ShutdownGuestReset is the SHUTDOWN reason of a guest's reboot under
+	// -no-reboot; a power-off is "guest-shutdown".
+	ShutdownGuestReset = "guest-reset"
 )
 
 // eventBuffer is how many events queue before new ones are dropped.
@@ -39,7 +45,10 @@ type QMP struct {
 	dropped atomic.Uint64
 	done    chan struct{}
 	err     error
-	closer  sync.Once
+	// shutdownReason is data.reason of the last SHUTDOWN event, kept
+	// whether or not anyone reads Events.
+	shutdownReason string
+	closer         sync.Once
 }
 
 // Event is an asynchronous QMP message.
@@ -96,13 +105,19 @@ type qmpRequest struct {
 // DialQMP connects to the QMP socket at path, reads the greeting and
 // negotiates capabilities. ctx bounds the handshake.
 func DialQMP(ctx context.Context, path string) (*QMP, error) {
-	return dialQMP(ctx, path, slog.Default())
+	return dialQMP(ctx, path, nil, slog.Default())
 }
 
-func dialQMP(ctx context.Context, path string, log *slog.Logger) (*QMP, error) {
+// dialQMP connects to path and, before a byte is exchanged, checks that the
+// socket is served by peer (proc.Identity.VerifyPeer; nil checks nothing).
+func dialQMP(ctx context.Context, path string, peer *proc.Identity, log *slog.Logger) (*QMP, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if err != nil {
 		return nil, err
+	}
+	if err := peer.VerifyPeer(conn); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: %s: %w", errForeignQMP, path, err)
 	}
 	q := &QMP{
 		conn:    conn,
@@ -144,7 +159,17 @@ func (q *QMP) read(dec *json.Decoder) {
 		}
 		switch {
 		case m.Event != "":
-			q.deliver(Event{Name: m.Event, Data: m.Data, Timestamp: m.Timestamp})
+			ev := Event{Name: m.Event, Data: m.Data, Timestamp: m.Timestamp}
+			if ev.Name == EventShutdown {
+				var data struct {
+					Reason string `json:"reason"`
+				}
+				_ = json.Unmarshal(ev.Data, &data)
+				q.mu.Lock()
+				q.shutdownReason = data.Reason
+				q.mu.Unlock()
+			}
+			q.deliver(ev)
 		case m.ID != nil:
 			q.mu.Lock()
 			ch := q.pending[*m.ID]
@@ -263,6 +288,14 @@ func (q *QMP) SystemPowerdown(ctx context.Context) error {
 // Quit ends QEMU immediately, like SIGTERM but acknowledged.
 func (q *QMP) Quit(ctx context.Context) error {
 	return q.Execute(ctx, "quit", nil, nil)
+}
+
+// ShutdownReason is the reason of the last SHUTDOWN event QEMU sent
+// (ShutdownGuestReset, "guest-shutdown", ...), "" without one.
+func (q *QMP) ShutdownReason() string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.shutdownReason
 }
 
 // Events delivers asynchronous events; it is closed when the connection

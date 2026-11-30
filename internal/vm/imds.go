@@ -12,21 +12,37 @@ import (
 
 	"github.com/giantswarm/vm-manager/internal/attest"
 	"github.com/giantswarm/vm-manager/internal/imds"
+	"github.com/giantswarm/vm-manager/internal/layercert"
+	"github.com/giantswarm/vm-manager/internal/network"
 )
 
 const imdsHeaderTimeout = 10 * time.Second
 
-// LookupByIP implements imds.Resolver: the guest behind a lease address.
-func (s *Service) LookupByIP(_ context.Context, ip netip.Addr) (imds.Instance, bool) {
-	addr := ip.Unmap().String()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, e := range s.vms {
-		if e.rec.IP == addr && e.rec.State != StateDeleting {
-			return instanceOf(e), true
-		}
+// networkResolver is the imds.Resolver of one network's IMDS. The caller is
+// the VM the network's listener named for the connection (network.CallerVM),
+// the VM whose switch port the connection came through; it must be a VM of
+// this network holding the client address. Networks are separate L2
+// segments and may share a CIDR, so neither the address alone nor a VM of
+// another network ever resolves.
+type networkResolver struct {
+	s       *Service
+	network string
+}
+
+// LookupByIP implements imds.Resolver: the guest behind the request's
+// connection, cross-checked against ip.
+func (r networkResolver) LookupByIP(ctx context.Context, ip netip.Addr) (imds.Instance, bool) {
+	vmID, ok := network.CallerVM(ctx)
+	if !ok {
+		return imds.Instance{}, false
 	}
-	return imds.Instance{}, false
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	e, ok := r.s.vms[vmID]
+	if !ok || e.rec.Network != r.network || e.rec.IP != ip.Unmap().String() || e.rec.State == StateDeleting {
+		return imds.Instance{}, false
+	}
+	return instanceOf(e), true
 }
 
 func instanceOf(e *entry) imds.Instance {
@@ -39,9 +55,12 @@ func instanceOf(e *entry) imds.Instance {
 		Zone:              rec.Zone,
 		SSHAuthorizedKeys: append([]string{rec.SSHPublicKey}, rec.SSHAuthorizedKeys...),
 		KubernetesVersion: rec.KubernetesVersion,
+		CNIVersion:        rec.CNIVersion,
+		LayerCertificates: rec.LayerCertificates,
 		Metadata:          rec.Metadata,
 		UserData:          e.userData,
 		UserDataReleased:  rec.Attestation.UserDataReleased,
+		UserDataConsumed:  rec.UserDataConsumedAt != nil,
 	}
 }
 
@@ -70,7 +89,9 @@ func (s *Service) StoreReport(ctx context.Context, vmID string, report json.RawM
 
 // PolicyFor implements attest.PolicyProvider: the policy of the image the
 // VM was created from, with the VM's Kubernetes version selecting the PCR
-// 13 entry. Errors wrap attest.ErrNoPolicy when the image or its policy is
+// 13 entry, the digests of the layer certificates the IMDS serves it as
+// what PCR 15 must measure and the command line its current boot passed to
+// systemd-stub as what PCR 12 must. Errors wrap attest.ErrNoPolicy when the image or its policy is
 // missing or invalid, apierr.ErrNotFound for an unknown VM.
 func (s *Service) PolicyFor(_ context.Context, vmID string) (attest.Policy, error) {
 	v, err := s.Get(vmID)
@@ -89,6 +110,11 @@ func (s *Service) PolicyFor(_ context.Context, vmID string) (attest.Policy, erro
 		return attest.Policy{}, fmt.Errorf("%w: image %s: %v", attest.ErrNoPolicy, img.Ref(), err)
 	}
 	p.KubernetesVersion = v.KubernetesVersion
+	p.CNIVersion = v.CNIVersion
+	p.KernelCmdlineExtra = v.KernelCmdlineExtra
+	if p.LayerCertificates, err = layercert.Digests(v.LayerCertificates); err != nil {
+		return attest.Policy{}, fmt.Errorf("%w: vm %s: %v", attest.ErrNoPolicy, vmID, err)
+	}
 	return p, nil
 }
 
@@ -130,7 +156,7 @@ func (a recordingAttestor) SubmitQuote(ctx context.Context, vmID string, req imd
 	q := &Quote{Verified: res.Verified, Message: res.Message, At: a.s.clock.Now()}
 	if src, ok := a.inner.(ResultSource); ok {
 		if r, ok := src.Result(vmID, req.Stage); ok {
-			q.AKFingerprint, q.PCRs, q.Learned = r.AKFingerprint, r.PCRs, r.Learned
+			q.AKFingerprint, q.PCRs, q.Learned, q.LayerCertificates = r.AKFingerprint, r.PCRs, r.Learned, r.LayerCertificates
 		}
 	}
 	a.s.recordQuote(vmID, req.Stage, q)
@@ -154,8 +180,9 @@ func (s *Service) onNonce(vmID string) {
 	s.broadcastLocked()
 }
 
-// recordQuote stores the verdict, releases user-data when it applies and
-// keeps LastError on the first rejected quote of the boot (a retry that
+// recordQuote stores the verdict, releases user-data when it applies,
+// consumes it on a verified ready-stage quote of a boot it was released to
+// (that boot is past Ignition) and keeps LastError on the first rejected quote of the boot (a retry that
 // verifies clears the rejection it replaces).
 func (s *Service) recordQuote(vmID string, stage imds.Stage, q *Quote) {
 	s.mu.Lock()
@@ -177,9 +204,35 @@ func (s *Service) recordQuote(vmID string, stage imds.Stage, q *Quote) {
 	if imds.ReleasesUserData(stage, q.Verified) {
 		e.rec.Attestation.UserDataReleased = true
 	}
+	if stage == imds.StageReady && q.Verified && e.rec.Attestation.UserDataReleased {
+		s.consumeUserDataLocked(e)
+	}
 	s.save(e)
 	s.broadcastLocked()
 	s.log.Info("attestation quote", "id", vmID, "stage", stage, "verified", q.Verified, "ak", q.AKFingerprint, "userDataReleased", e.rec.Attestation.UserDataReleased)
+}
+
+// consumeUserDataLocked drops the user-data of a VM whose boot is past
+// Ignition: the record names the moment and is persisted first, then the
+// copy in memory and the file go, so a restart in between finds the record
+// consumed and removes the file on Load (loadEntry). A VM without user-data
+// or one that consumed it already is left alone. The caller holds s.mu.
+func (s *Service) consumeUserDataLocked(e *entry) {
+	if e.rec.UserDataConsumedAt != nil || len(e.userData) == 0 {
+		return
+	}
+	e.rec.UserDataConsumedAt = s.now()
+	e.userData = nil
+	s.save(e)
+	s.removeUserData(e)
+	s.log.Info("user-data consumed", "id", e.rec.ID)
+}
+
+// removeUserData removes the user-data file of a VM that consumed it.
+func (s *Service) removeUserData(e *entry) {
+	if err := os.Remove(e.rec.Paths.UserData); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.log.Error("removing consumed user-data", "id", e.rec.ID, "err", err)
+	}
 }
 
 // attestationError is LastError for the current boot's first rejected
@@ -200,15 +253,19 @@ func attestationError(e *entry) string {
 	return ""
 }
 
-// IMDSDeps is the imds.Handler wiring of this service: resolver, recording
-// attestor, report sink and the sysupdate tree of the image directory.
-func (s *Service) IMDSDeps() imds.Deps {
+// IMDSDeps is the imds.Handler wiring of the named network's IMDS: a
+// resolver that knows that network's leases only, the recording attestor,
+// the report sink and the sysupdate tree of the image directory. Every
+// network gets its own handler, so the VM ID a request resolves to, and
+// with it every nonce, quote and report it addresses, is that of the VM
+// holding the caller's address on the network the request arrived on.
+func (s *Service) IMDSDeps(networkName string) imds.Deps {
 	return imds.Deps{
-		Resolver:  s,
+		Resolver:  networkResolver{s: s, network: networkName},
 		Attestor:  recordingAttestor{s: s, inner: s.opts.Attestor},
 		Reports:   s,
 		Artifacts: imds.FSArtifacts{FS: os.DirFS(s.opts.Images.SysupdateDir())},
-		Log:       s.log,
+		Log:       s.log.With("network", networkName),
 	}
 }
 
@@ -230,7 +287,7 @@ func (s *Service) ServeIMDS(_ context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("listen imds on %s: %w", name, err)
 	}
-	srv := &http.Server{Handler: imds.Handler(s.IMDSDeps()), ReadHeaderTimeout: imdsHeaderTimeout}
+	srv := &http.Server{Handler: imds.Handler(s.IMDSDeps(name)), ConnContext: network.ConnContext, ReadHeaderTimeout: imdsHeaderTimeout}
 
 	s.mu.Lock()
 	if _, running := s.imds[name]; running {

@@ -3,11 +3,18 @@ package vm_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -53,6 +60,7 @@ type harness struct {
 	store    *vmtest.Storage
 	nets     *vmtest.Networks
 	notify   *vmtest.Notifier
+	vsock    *vmtest.Vsock
 	stateDir string
 	imageDir string
 	imgs     *vmtest.Images
@@ -134,18 +142,30 @@ func (m *metricsRecorder) snapshot() (installs, boots []time.Duration, forgotten
 // newHarness wires a vm.Service to fakes with one network "lan".
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, nil)
+}
+
+// newHarnessWith is newHarness with a hook that may change the image (and
+// the files in the image directory) before the service starts.
+func newHarnessWith(t *testing.T, prepare func(imageDir string, img *images.Image)) *harness {
+	t.Helper()
 	h := &harness{t: t, ctx: context.Background(), stateDir: t.TempDir(), imageDir: t.TempDir(), metrics: &metricsRecorder{}}
 	d := vmtest.NewDeps(t.TempDir(), time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC))
-	h.ev, h.clock, h.rt, h.tpm, h.store, h.nets, h.notify = d.Events, d.Clock, d.Runtime, d.TPM, d.Storage, d.Networks, d.Notifier
+	h.ev, h.clock, h.rt, h.tpm, h.store, h.nets, h.notify, h.vsock = d.Events, d.Clock, d.Runtime, d.TPM, d.Storage, d.Networks, d.Notifier, d.Vsock
 	for _, f := range []string{"giantswarm-vm-base_0.1.0.efi", "giantswarm-vm-base_0.1.0.raw", "OVMF_CODE.fd", "OVMF_VARS.fd"} {
 		require.NoError(t, os.WriteFile(filepath.Join(h.imageDir, f), []byte(f), 0o600))
 	}
-	h.imgs = vmtest.NewImages(h.imageDir, images.Image{
+	img := images.Image{
 		ID: "giantswarm-vm-base", Version: "0.1.0",
 		UKI:                filepath.Join(h.imageDir, "giantswarm-vm-base_0.1.0.efi"),
 		Disk:               filepath.Join(h.imageDir, "giantswarm-vm-base_0.1.0.raw"),
 		KubernetesVersions: []string{"1.32.0", "1.31.2"},
-	})
+		CNIVersions:        []string{"cilium-1.20.5", "cilium-1.19.4", "calico-3.31.0"},
+	}
+	if prepare != nil {
+		prepare(h.imageDir, &img)
+	}
+	h.imgs = vmtest.NewImages(h.imageDir, img)
 	h.start()
 	_, err := h.svc.CreateNetwork(h.ctx, network.Spec{Name: testNetwork, CIDR: "127.0.0.0/24"})
 	require.NoError(t, err)
@@ -167,6 +187,7 @@ func (h *harness) start() {
 		Runtime:          h.rt,
 		Networks:         h.nets,
 		Notify:           h.notify,
+		Vsock:            h.vsock,
 		Attestor:         h.attestor,
 		DetachOnClose:    h.detach,
 		OVMFCode:         filepath.Join(h.imageDir, "OVMF_CODE.fd"),
@@ -300,9 +321,11 @@ func TestCreateValidation(t *testing.T) {
 		{"unknown network", func(s *vm.Spec) { s.Network = "nope" }, apierr.ErrInvalid},
 		{"unknown image", func(s *vm.Spec) { s.Image = "nope" }, apierr.ErrInvalid},
 		{"unknown kubernetes version", func(s *vm.Spec) { s.KubernetesVersion = "9.9.9" }, apierr.ErrInvalid},
+		{"unknown cni version", func(s *vm.Spec) { s.CNIVersion = "cilium-0.0.1" }, apierr.ErrInvalid},
 		{"bad waitFor", func(s *vm.Spec) { s.WaitFor = "soon" }, apierr.ErrInvalid},
 		{"bad metadata key", func(s *vm.Spec) { s.Metadata = map[string]string{"a/b": "c"} }, apierr.ErrInvalid},
 		{"multiline ssh key", func(s *vm.Spec) { s.SSHAuthorizedKeys = []string{"a\nb"} }, apierr.ErrInvalid},
+		{"layer certificate garbage", func(s *vm.Spec) { s.LayerCertificates = []string{"junk"} }, apierr.ErrInvalid},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -320,6 +343,12 @@ func TestCreateValidation(t *testing.T) {
 	require.ErrorIs(t, err, apierr.ErrConflict, "duplicate name")
 	assert.Equal(t, testImageRef, v.Image, "image reference is pinned")
 	assert.Equal(t, "1.32.0", v.KubernetesVersion, "highest kubernetes version is the default")
+	assert.Equal(t, "cilium-1.20.5", v.CNIVersion, "newest cilium is the default cni")
+	s := h.spec("cilium")
+	s.CNIVersion = "calico-3.31.0"
+	c, err := h.svc.Create(h.ctx, s)
+	require.NoError(t, err)
+	assert.Equal(t, "calico-3.31.0", c.CNIVersion, "a cni the image offers is kept")
 	assert.Equal(t, "good", v.Hostname)
 	assert.Equal(t, "host1", v.Region)
 	assert.Equal(t, testNetwork, v.Zone)
@@ -354,7 +383,7 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	assert.Equal(t, v.MachineID, a.Credentials[qemu.CredentialMachineID])
 	assert.Equal(t, "node1", a.Credentials[qemu.CredentialHostname])
 	assert.Equal(t, v.SSHPublicKey+"\nssh-ed25519 AAAAuser user@laptop\n", a.Credentials[qemu.CredentialSSHAuthorizedKeysRoot])
-	assert.Equal(t, []qemu.Netdev{{ID: "net0", Backend: "stream,addr.type=unix,addr.path=/run/lan/qemu.sock,reconnect-ms=1000", MAC: v.MAC}}, a.Netdevs)
+	assert.Equal(t, []qemu.Netdev{{ID: "net0", Backend: "stream,addr.type=unix,addr.path=/run/lan/" + v.ID + ".sock,reconnect-ms=1000", MAC: v.MAC}}, a.Netdevs)
 	assert.Equal(t, filepath.Join(v.Paths.TPMState, "swtpm.sock"), a.TPMSocket)
 	assert.Equal(t, v.Paths.OVMFVars, a.OVMFVars)
 	assert.Equal(t, v.CID, a.VsockCID)
@@ -370,7 +399,7 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	assert.Equal(t, qemu.PhaseBoot, b.Phase)
 	assert.Empty(t, b.UKI)
 	assert.Empty(t, b.Installer)
-	assert.False(t, b.NoReboot)
+	assert.True(t, b.NoReboot, "a guest's reboot ends QEMU, so the next boot starts from a store vm-manager wrote")
 	assert.Equal(t, "ignition.firstboot", b.KernelCmdlineExtra)
 	assert.Equal(t, a.Target, b.Target)
 	assert.Equal(t, a.OVMFVars, b.OVMFVars)
@@ -721,7 +750,7 @@ func TestAttestationRejected(t *testing.T) {
 	}
 	quote := func(h *harness, id string, stage imds.Stage) *vm.VM {
 		h.t.Helper()
-		a := h.svc.IMDSDeps().Attestor
+		a := h.svc.IMDSDeps(testNetwork).Attestor
 		nonce, err := a.Nonce(h.ctx, id)
 		require.NoError(h.t, err)
 		_, err = a.SubmitQuote(h.ctx, id, imds.QuoteRequest{Stage: stage, Nonce: nonce})
@@ -823,18 +852,19 @@ func TestAttestationGating(t *testing.T) {
 	h.install(v.ID)
 
 	ip := netip.MustParseAddr(v.IP)
-	inst, ok := h.svc.LookupByIP(h.ctx, ip)
+	inst, ok := h.lookup(ip)
 	require.True(t, ok)
 	assert.Equal(t, v.ID, inst.ID)
 	assert.Equal(t, "attested", inst.Hostname)
 	assert.Equal(t, "host1", inst.Region)
 	assert.Equal(t, testNetwork, inst.Zone)
 	assert.Equal(t, "1.32.0", inst.KubernetesVersion)
+	assert.Equal(t, "cilium-1.20.5", inst.CNIVersion)
 	assert.Equal(t, []string{v.SSHPublicKey, "ssh-ed25519 AAAAuser user@laptop"}, inst.SSHAuthorizedKeys)
 	assert.Equal(t, map[string]string{"role": "control-plane"}, inst.Metadata)
 	assert.JSONEq(t, `{"ignition":{"version":"3.4.0"}}`, string(inst.UserData))
 	assert.False(t, inst.UserDataReleased, "gated until the initrd quote verifies")
-	_, ok = h.svc.LookupByIP(h.ctx, netip.MustParseAddr("127.0.0.99"))
+	_, ok = h.lookup(netip.MustParseAddr("127.0.0.99"))
 	assert.False(t, ok)
 
 	// Through the real handler on the network's IMDS listener, from the
@@ -864,7 +894,7 @@ func TestAttestationGating(t *testing.T) {
 	code, _ = get("/user-data")
 	assert.Equal(t, http.StatusServiceUnavailable, code, "gated user-data is retryable for Ignition")
 
-	att := h.svc.IMDSDeps().Attestor
+	att := h.svc.IMDSDeps(testNetwork).Attestor
 	nonce, err := att.Nonce(h.ctx, v.ID)
 	require.NoError(t, err)
 	v = h.waitState(v.ID, vm.StateAttesting)
@@ -962,9 +992,11 @@ func TestPersistenceRoundTripAndLoad(t *testing.T) {
 	assert.True(t, after.Booted)
 	rep, _ := h.svc.Report(v.ID)
 	assert.JSONEq(t, `{"a":1}`, string(rep))
-	inst, ok := h.svc.LookupByIP(h.ctx, netip.MustParseAddr(v.IP))
+	inst, ok := h.lookup(netip.MustParseAddr(v.IP))
 	require.True(t, ok)
-	assert.JSONEq(t, `{"ignition":{"version":"3.4.0"}}`, string(inst.UserData), "user-data reloaded")
+	assert.True(t, inst.UserDataConsumed, "consumed by the boot that reached READY=1")
+	assert.Empty(t, inst.UserData, "not reloaded once consumed")
+	assert.Equal(t, before.UserDataConsumedAt, after.UserDataConsumedAt)
 
 	// Start reopens the volume and boots phase B without ignition.firstboot.
 	h.ev.Reset()
@@ -1064,7 +1096,7 @@ func TestConsoleAndForward(t *testing.T) {
 
 // sshServer serves one exec per connection over a loopback pair, accepting
 // the authorized key only.
-func sshServer(t *testing.T, authorized string, hostKey ssh.Signer, run func(cmd string) (string, uint32)) func(context.Context, string) (net.Conn, error) {
+func sshServer(t *testing.T, authorized string, hostKey ssh.Signer, run func(cmd string) (string, uint32)) func(context.Context, uint32, uint32) (net.Conn, error) {
 	t.Helper()
 	allowed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(authorized))
 	require.NoError(t, err)
@@ -1107,7 +1139,7 @@ func sshServer(t *testing.T, authorized string, hostKey ssh.Signer, run func(cmd
 		}
 		_ = sconn.Wait()
 	}
-	return func(_ context.Context, _ string) (net.Conn, error) {
+	return func(_ context.Context, _, _ uint32) (net.Conn, error) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return nil, err
@@ -1142,13 +1174,15 @@ func TestExecOverSSH(t *testing.T) {
 
 	hostKey := newSigner(t)
 	var got string
-	h.lan().Dialer = sshServer(t, v.SSHPublicKey, hostKey, func(cmd string) (string, uint32) {
+	h.vsock.Dialer = sshServer(t, v.SSHPublicKey, hostKey, func(cmd string) (string, uint32) {
 		got = cmd
 		return "hello\n", 3
 	})
 	res, err := h.svc.Exec(h.ctx, v.ID, []string{"echo", "it's here", "$HOME"})
 	require.NoError(t, err)
 	assert.Equal(t, `'echo' 'it'\''s here' '$HOME'`, got)
+	// The guest's sshd on its vsock CID, port 22; the network carries no ssh.
+	assert.Equal(t, []string{fmt.Sprintf("vsock/%d:22", v.CID)}, h.vsock.Dialed())
 	assert.Equal(t, vm.ExecResult{Stdout: "hello\n", Stderr: "warn\n", ExitCode: 3}, res)
 	pinned, err := os.ReadFile(filepath.Join(v.Paths.Dir, vm.HostKeyFile))
 	require.NoError(t, err)
@@ -1158,12 +1192,12 @@ func TestExecOverSSH(t *testing.T) {
 	res, err = h.svc.Exec(h.ctx, v.ID, []string{"true"})
 	require.NoError(t, err)
 	assert.Equal(t, 3, res.ExitCode)
-	h.lan().Dialer = sshServer(t, v.SSHPublicKey, newSigner(t), func(string) (string, uint32) { return "", 0 })
+	h.vsock.Dialer = sshServer(t, v.SSHPublicKey, newSigner(t), func(string) (string, uint32) { return "", 0 })
 	_, err = h.svc.Exec(h.ctx, v.ID, []string{"true"})
 	require.ErrorContains(t, err, "host key of vm")
 
 	// A key that is not vm-manager's is rejected by the guest.
-	h.lan().Dialer = sshServer(t, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGb1vUmB8Uf9DR6vHCEwe8aSU2LLyOc0vHwwmN9Gpz1Y other", hostKey, nil)
+	h.vsock.Dialer = sshServer(t, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGb1vUmB8Uf9DR6vHCEwe8aSU2LLyOc0vHwwmN9Gpz1Y other", hostKey, nil)
 	_, err = h.svc.Exec(h.ctx, v.ID, []string{"true"})
 	require.ErrorContains(t, err, "ssh ")
 
@@ -1222,4 +1256,72 @@ func TestCreateRetriesWhenTheVsockCIDIsTaken(t *testing.T) {
 	stored, err := h.svc.Get(v.ID)
 	require.NoError(t, err)
 	assert.Equal(t, got.CID, stored.CID)
+}
+
+// TestCreateKeepsTheImageCertificate: the VM keeps a copy of the image's
+// signing certificate, and every QEMU start of it, installer and installed
+// boot, asks the runtime to write it into the variable store as db
+// (qemu.Spec.UEFIDB), which the guest kernel trusts for the image's verity
+// signatures and IPE policy. A certificate that does not parse fails the
+// create and leaves nothing behind.
+func TestCreateKeepsTheImageCertificate(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "image"}, NotBefore: time.Unix(0, 0), NotAfter: time.Unix(1<<31, 0)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+
+	var certPath string
+	h := newHarnessWith(t, func(dir string, img *images.Image) {
+		img.Certificate = filepath.Join(dir, "giantswarm-vm-base_0.1.0.crt")
+		certPath = img.Certificate
+		require.NoError(t, os.WriteFile(img.Certificate, certPEM, 0o600))
+	})
+	v := h.create("node1")
+	require.NotEmpty(t, v.Paths.UEFIDB)
+	assert.Equal(t, v.Paths.Dir, filepath.Dir(v.Paths.UEFIDB), "a copy in the VM's directory")
+	kept, err := os.ReadFile(v.Paths.UEFIDB)
+	require.NoError(t, err)
+	assert.Equal(t, certPEM, kept)
+	assert.Equal(t, v.Paths.UEFIDB, h.waitInstances(1).Spec().UEFIDB, "installer boot")
+	assert.Equal(t, v.Paths.UEFIDB, h.install(v.ID).Spec().UEFIDB, "installed boot")
+
+	// The catalog's file changing later does not change the VM's trust.
+	require.NoError(t, os.WriteFile(certPath, []byte("another image"), 0o600))
+	kept, err = os.ReadFile(v.Paths.UEFIDB)
+	require.NoError(t, err)
+	assert.Equal(t, certPEM, kept)
+
+	_, err = h.svc.Create(h.ctx, h.spec("node2"))
+	require.ErrorContains(t, err, "certificate")
+	assert.Len(t, h.svc.List(), 1, "node2 left nothing behind")
+}
+
+// TestGuestRebootStartsANewBoot: QEMU of the installed boot ends on the
+// guest's reboot (-no-reboot, SHUTDOWN reason guest-reset); vm-manager
+// starts the next boot as a new QEMU process, whose start writes the
+// variable store again, and the VM goes through booting to ready. A
+// power-off stays a stop.
+func TestGuestRebootStartsANewBoot(t *testing.T) {
+	h := newHarness(t)
+	v := h.create("node1")
+	b := h.install(v.ID)
+	h.ready(v.ID, v.CID)
+
+	b.Reboot()
+	next := h.waitInstances(3)
+	assert.Equal(t, qemu.PhaseBoot, next.Spec().Phase)
+	assert.True(t, next.Spec().NoReboot)
+	assert.Empty(t, next.Spec().KernelCmdlineExtra, "ignition.firstboot only on the first boot")
+	got := h.waitState(v.ID, vm.StateBooting)
+	assert.Nil(t, got.ReadyAt)
+	assert.Empty(t, got.LastError)
+	got = h.ready(v.ID, v.CID)
+	assert.NotNil(t, got.ReadyAt)
+
+	next.Exit(0)
+	got = h.waitState(v.ID, vm.StateStopped)
+	assert.Equal(t, "guest shut down", got.LastError)
+	assert.Equal(t, 3, h.rt.Count(), "a power-off starts nothing")
 }

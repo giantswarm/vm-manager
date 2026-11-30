@@ -41,7 +41,9 @@ const (
 	consoleFile  = "console.log"
 	tpmDir       = "tpm"
 	ovmfVarsFile = "ovmf_vars.fd"
+	uefiDBFile   = "uefi-db.crt"
 	qmpFile      = "qmp.sock"
+	runDir       = "run"
 	qemuLogFile  = "qemu.log"
 	sshKeyFile   = "ssh_key"
 	userDataFile = "user-data"
@@ -82,6 +84,8 @@ type Options struct {
 	Runtime  Runtime
 	Networks NetworkManager
 	Notify   Notifier
+	// Vsock reaches the guests' sshd for Exec; nil uses HostVsock.
+	Vsock VsockDialer
 	// Attestor judges guest quotes; nil uses imds.NoopAttestor, which accepts
 	// every quote and is for bring-up only.
 	Attestor imds.Attestor
@@ -95,6 +99,10 @@ type Options struct {
 	InstallTimeout time.Duration
 	BootTimeout    time.Duration
 	StopTimeout    time.Duration
+	// UIDBase, when not 0, runs the QEMU and swtpm of every VM as a user of
+	// its own, from this uid up (isolation.go); vm-manager must be root.
+	// 0 runs them as vm-manager's own user.
+	UIDBase uint32
 	// DetachOnClose makes Close leave the running VMs to the next
 	// vm-manager instead of stopping them: their records keep the process
 	// handles and Load reattaches. Only sound with a launcher whose
@@ -123,8 +131,14 @@ func (o *Options) defaults() error {
 		sort.Strings(missing)
 		return fmt.Errorf("vm: options missing %s", strings.Join(missing, ", "))
 	}
+	if o.UIDBase != 0 && (o.UIDBase < MinUIDBase || o.UIDBase > MaxUIDBase) {
+		return fmt.Errorf("vm: UIDBase %d is outside %d..%d", o.UIDBase, MinUIDBase, MaxUIDBase)
+	}
 	if o.Attestor == nil {
 		o.Attestor = &imds.NoopAttestor{}
+	}
+	if o.Vsock == nil {
+		o.Vsock = HostVsock{}
 	}
 	if o.OVMFCode == "" || o.OVMFVarsTemplate == "" {
 		code, vars := FindOVMF()
@@ -208,6 +222,9 @@ type process struct {
 	wait     <-chan proc.ExitStatus
 	notify   <-chan qemu.Notification
 	timedOut bool
+	// cmdlineExtra is the command line the process passed to systemd-stub
+	// (qemu.Spec.KernelCmdlineExtra); a reattached process leaves it empty.
+	cmdlineExtra string
 	// done is closed by the supervisor once the process exited and swtpm
 	// was stopped.
 	done chan struct{}
@@ -321,6 +338,16 @@ func (s *Service) loadEntry(id string) (*entry, error) {
 	e.rec.Paths = s.paths(id)
 	e.userData, _ = os.ReadFile(e.rec.Paths.UserData) // #nosec G304 -- state dir file.
 	e.report, _ = os.ReadFile(e.rec.Paths.Report)     // #nosec G304 -- state dir file.
+	switch {
+	case e.rec.UserDataConsumedAt != nil:
+		// A restart between persisting the record and removing the file.
+		e.userData = nil
+		s.removeUserData(e)
+	case e.rec.Booted:
+		// Booted under a vm-manager that kept user-data for the VM's life;
+		// e is not shared yet, so s.mu is not needed.
+		s.consumeUserDataLocked(e)
+	}
 	if e.rec.State == StateCreating || e.rec.State == StateDeleting {
 		e.rec.LastError = fmt.Sprintf("vm-manager restarted while the VM was %s; delete it", e.rec.State)
 		e.rec.State = StateFailed
@@ -576,7 +603,7 @@ func (s *Service) paths(id string) Paths {
 		Console:   filepath.Join(dir, consoleFile),
 		TPMState:  filepath.Join(dir, tpmDir),
 		OVMFVars:  filepath.Join(dir, ovmfVarsFile),
-		QMPSocket: filepath.Join(dir, qmpFile),
+		QMPSocket: filepath.Join(dir, runDir, qmpFile),
 		QEMULog:   filepath.Join(dir, qemuLogFile),
 		SSHKey:    filepath.Join(dir, sshKeyFile),
 		UserData:  filepath.Join(dir, userDataFile),

@@ -32,6 +32,12 @@ type Instance struct {
 	SSHAuthorizedKeys []string
 	// KubernetesVersion is served as /kubernetes-version.
 	KubernetesVersion string
+	// CNIVersion is served as /cni-version.
+	CNIVersion string
+	// LayerCertificates are the installation's layer certificates, one PEM
+	// certificate per element, served concatenated in this order as
+	// /layer-certificates.
+	LayerCertificates []string
 	// Metadata is served as /metadata/<k>.
 	Metadata map[string]string
 	// UserData is the CAPI bootstrap data (Ignition JSON), served as
@@ -40,10 +46,18 @@ type Instance struct {
 	// UserDataReleased is set by the VM service once an initrd-stage quote
 	// verified (see ReleasesUserData).
 	UserDataReleased bool
+	// UserDataConsumed is set by the VM service once the boot that applied
+	// the user-data is past Ignition; UserData is empty from then on and
+	// /user-data answers 410.
+	UserDataConsumed bool
 }
 
-// Resolver maps the client address of a request to the VM it belongs to.
-// The VM service implements it from the addresses it handed out.
+// Resolver maps the caller of a request to its VM on the network the Handler
+// serves. ctx is the request's context, which carries what the server's
+// ConnContext learnt about the connection: the VM service resolves the VM
+// the network named for it and checks it against ip, the client address.
+// Networks may share a CIDR, so a Resolver knows one network's VMs only and
+// every network gets its own Handler.
 type Resolver interface {
 	LookupByIP(ctx context.Context, ip netip.Addr) (Instance, bool)
 }

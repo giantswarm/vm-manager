@@ -14,6 +14,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/buildinfo"
 	"github.com/giantswarm/vm-manager/internal/host"
 	"github.com/giantswarm/vm-manager/internal/images"
+	"github.com/giantswarm/vm-manager/internal/layercert"
 	"github.com/giantswarm/vm-manager/internal/metrics"
 	"github.com/giantswarm/vm-manager/internal/vm"
 )
@@ -53,6 +54,7 @@ const (
 	argLines              = "lines"
 	argImage              = "image"
 	argKubernetesVersion  = "kubernetes_version"
+	argCNIVersion         = "cni_version"
 	argCPUs               = "cpus"
 	argMemoryMiB          = "memory_mib"
 	argDiskGiB            = "disk_gib"
@@ -62,6 +64,7 @@ const (
 	argHostname           = "hostname"
 	argMetadata           = "metadata"
 	argRequireAttestation = "require_attestation"
+	argLayerCertificates  = "layer_certificates"
 	argWaitFor            = "wait_for"
 	argCommand            = "command"
 	argPort               = "port"
@@ -104,7 +107,7 @@ func (s Services) defaultNetwork() string {
 // instructionsFormat takes the default network's name.
 const instructionsFormat = `Provision cloud-provider-like virtual machines on this KVM host: an instance metadata service (IMDS), a vTPM with measured boot, an immutable mkosi-built OS and Kubernetes as a sysext layer, so the VMs can be handed to the CAPI based cluster-manager. Call get_host first: it reports whether the host can run VMs (ready) and, if not, which prerequisites are missing — nothing else can succeed until they are met.
 
-Lifecycle: list_images shows the bootable images and get_image the Kubernetes versions one offers. A VM needs a network: call create_network, or use the network named %q that the server creates at startup (see list_networks), then create_vm. create_vm installs the image onto a fresh disk (state installing), reboots into it (booting), attests from the initrd when require_attestation is set (attesting) and is ready once the guest's service manager sent READY=1; running means the process is up but READY never arrived within the boot timeout. wait_for chooses how long create_vm blocks: none returns at once and you poll get_vm; installed, attested or ready block until that milestone (a timeout error still leaves the VM running). user_data is CAPI's bootstrap Secret as Ignition JSON; the IMDS releases it to the guest only after a verified attestation quote from the initrd (right after the installed boot starts when require_attestation is false), so a VM created without user_data boots the bare OS. get_vm reports state, IP, attestation and the last error; get_vm_console shows the serial console when something goes wrong; exec_vm runs a command as root over ssh through the virtual network; forward_port exposes a guest port such as 6443 on a loopback address of the host. stop_vm, start_vm and reboot_vm move a VM between stopped and running; delete_vm removes the VM with its disk, and delete_network succeeds only once no VM is attached.`
+Lifecycle: list_images shows the bootable images and get_image the Kubernetes and CNI sysext versions one offers. A VM needs a network: call create_network, or use the network named %[1]q that the server creates at startup (see list_networks), then create_vm; a VM with user_data needs a network of your own, since the %[1]s network, shared by every caller's VMs, refuses user_data. create_vm installs the image onto a fresh disk (state installing), reboots into it (booting), attests from the initrd when require_attestation is set (attesting) and is ready once the guest's service manager sent READY=1; running means the process is up but READY never arrived within the boot timeout. wait_for chooses how long create_vm blocks: none returns at once and you poll get_vm; installed, attested or ready block until that milestone (a timeout error still leaves the VM running). user_data is CAPI's bootstrap Secret as Ignition JSON; the IMDS releases it to the guest only after a verified attestation quote from the initrd (right after the installed boot starts when require_attestation is false), so a VM created without user_data boots the bare OS. get_vm reports state, IP, attestation and the last error; get_vm_console shows the serial console when something goes wrong; exec_vm runs a command as root over ssh on the VM's vsock; forward_port exposes a guest port such as 6443 on a loopback address of the host. stop_vm, start_vm and reboot_vm move a VM between stopped and running; delete_vm removes the VM with its disk, and delete_network succeeds only once no VM is attached.`
 
 // hints are the four MCP tool annotations.
 type hints struct{ readOnly, destructive, idempotent, openWorld bool }
@@ -173,7 +176,7 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 		"Empty means no image was built or --image-dir points elsewhere.",
 		hintRead), t.listImages)
 	s.AddTool(newTool(ToolGetImage,
-		"Describe one VM image: its artifacts, the Kubernetes versions it offers as a sysext and its PCR policy.",
+		"Describe one VM image: its artifacts, the Kubernetes and CNI versions it offers as sysexts and its PCR policy.",
 		"list_images has the references.",
 		hintRead,
 		mcp.WithString(argRef, mcp.Required(), mcp.Description(`Image reference: "<id>_<version>" or the bare id for its newest version`)),
@@ -226,21 +229,24 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 		"Create a VM from a catalog image: install it on a fresh disk and boot it; user_data is served once attestation passed.",
 		"It allocates a disk on the storage provider, a vTPM, a network lease and a vsock id. "+
 			"Call get_host, list_images and create_network (or list_networks) first. "+
+			fmt.Sprintf("With user_data, use a network of your own: the shared %s network refuses it. ", defaultNetwork)+
 			"wait_for ready (the default) blocks until the guest is up, up to the install and boot timeouts; none returns at once and get_vm follows the progress. "+
 			"A failure returns the VM id in the error: get_vm_console shows why, delete_vm cleans up.",
 		hintWrite,
 		mcp.WithString(argName, mcp.Required(), mcp.Description(fmt.Sprintf("VM name, a DNS label of at most %d characters; also the default hostname", vm.MaxNameLen))),
 		mcp.WithString(argImage, mcp.Description(`Image reference ("<id>_<version>" or bare id); default: the catalog's newest image`)),
 		mcp.WithString(argKubernetesVersion, mcp.Description("Kubernetes sysext version served as /kubernetes-version; default: the newest the image offers. See get_image")),
+		mcp.WithString(argCNIVersion, mcp.Description(`CNI sysext "cilium-<release>" served as /cni-version, the only CNI plugins besides the reference ones; default: the newest cilium. See get_image`)),
 		mcp.WithNumber(argCPUs, mcp.Description(fmt.Sprintf("Virtual CPUs, default %d", DefaultCPUs))),
 		mcp.WithNumber(argMemoryMiB, mcp.Description(fmt.Sprintf("Memory in MiB, default %d, at least %d", DefaultMemoryMiB, vm.MinMemoryMiB))),
 		mcp.WithNumber(argDiskGiB, mcp.Description(fmt.Sprintf("Disk size in GiB, default %d", DefaultDiskGiB))),
-		mcp.WithString(argNetwork, mcp.Description(fmt.Sprintf("Network to attach to, default %q", defaultNetwork))),
-		mcp.WithString(argUserData, mcp.Description("CAPI bootstrap data as Ignition JSON, served at /user-data by the IMDS only after attestation; omit to boot the bare OS")),
+		mcp.WithString(argNetwork, mcp.Description(fmt.Sprintf("Network to attach to, default %q, which every caller shares and which refuses user_data", defaultNetwork))),
+		mcp.WithString(argUserData, mcp.Description("CAPI bootstrap data as Ignition JSON, served at /user-data after attestation, deleted once the first boot is past Ignition; omit for the bare OS")),
 		mcp.WithArray(argSSHAuthorizedKeys, mcp.Description("Public keys appended to root's authorized keys, after vm-manager's own per-VM key"), mcp.WithStringItems()),
 		mcp.WithString(argHostname, mcp.Description("Guest hostname, default: the name")),
 		mcp.WithObject(argMetadata, mcp.Description("String key/value pairs served as /metadata/<key>"), mcp.AdditionalProperties(map[string]any{"type": "string"})),
 		mcp.WithBoolean(argRequireAttestation, mcp.Description("Release user-data only after a verified initrd quote, default true; false releases it as soon as the installed boot starts")),
+		mcp.WithArray(argLayerCertificates, mcp.Description(fmt.Sprintf("Installation layer certificates, PEM X.509, at most %d; served in order as /layer-certificates, which the ready attestation must measure exactly", layercert.MaxCertificates)), mcp.WithStringItems()),
 		mcp.WithString(argWaitFor, mcp.Description("Milestone to block on: none, installed, attested or ready (default)"), mcp.Enum(string(vm.WaitNone), string(vm.WaitInstalled), string(vm.WaitAttested), string(vm.WaitReady))),
 	), t.createVM)
 	s.AddTool(newTool(ToolStartVM,
@@ -260,15 +266,16 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 		"Call it for failed VMs too; afterwards delete_network can succeed.",
 		hintDestructive, idArg), t.deleteVM)
 	s.AddTool(newTool(ToolExecVM,
-		"Run a command as root inside a VM over ssh through the virtual network. Anything the command does happens for real.",
+		"Run a command as root inside a VM over ssh on the VM's vsock. Anything the command does happens for real.",
 		"Authenticated with vm-manager's per-VM key; the guest's host key is pinned on first use. "+
 			"Needs a VM that is ready or running with sshd up. A non-zero exit is a result (exitCode), not an error.",
 		hintExec, idArg,
 		mcp.WithArray(argCommand, mcp.Required(), mcp.Description(`Program and arguments, e.g. ["systemctl", "is-system-running"]`), mcp.WithStringItems()),
 	), t.execVM)
 	s.AddTool(newTool(ToolForwardPort,
-		"Expose one guest TCP port (e.g. 6443 for the API server, 22 for ssh) on a loopback address of the host.",
-		"Returns that address. Each call opens a new forward, which lives until the VM is deleted; the VM needs an IP, which it has once created.",
+		"Expose one guest TCP port (e.g. 6443 for the API server) on a loopback address of the host.",
+		"Returns that address. Each call opens a new forward, which lives until the VM is deleted; the VM needs an IP, which it has once created. "+
+			"The guest's sshd listens on vsock only, not on TCP 22: use exec_vm.",
 		hintWrite, idArg,
 		mcp.WithNumber(argPort, mcp.Required(), mcp.Description("Guest TCP port, 1-65535")),
 	), t.forwardPort)

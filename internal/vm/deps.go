@@ -44,6 +44,10 @@ type Instance interface {
 	PID() int
 	// Handle is what the record persists for Runtime.Attach.
 	Handle() proc.Handle
+	// ShutdownReason is the reason of QEMU's last SHUTDOWN event
+	// (qemu.ShutdownGuestReset when the guest rebooted), "" without one;
+	// asked after Wait yielded.
+	ShutdownReason() string
 }
 
 // TPMManager starts swtpm processes (tpm.Manager through TPM).
@@ -88,7 +92,6 @@ type Network interface {
 	Stats() network.Stats
 	Attach(ctx context.Context, vmID string) (*network.Attachment, error)
 	Detach(vmID string) error
-	Dial(ctx context.Context, addr string) (net.Conn, error)
 	ListenIMDS() (net.Listener, error)
 	Forward(ctx context.Context, hostAddr, vmIP string, port int) (PortForward, error)
 }
@@ -97,6 +100,13 @@ type Network interface {
 type PortForward interface {
 	Addr() net.Addr
 	Close() error
+}
+
+// VsockDialer connects to a port of a guest over AF_VSOCK, addressed by the
+// vsock CID the guest's QEMU was started with (HostVsock). Only vm-manager's
+// own QEMU holds a CID, so no other VM or pod can answer in its place.
+type VsockDialer interface {
+	DialVsock(ctx context.Context, cid, port uint32) (net.Conn, error)
 }
 
 // Notifier delivers sd_notify messages from guests (qemu.NotifyListener).

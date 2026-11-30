@@ -62,12 +62,16 @@ Rootless (gvisor-tap-vsock). Needed before create_vm unless the default network 
 ```text
 Create a VM from a catalog image: install it on a fresh disk and boot it; user_data is served once attestation passed.
 
-It allocates a disk on the storage provider, a vTPM, a network lease and a vsock id. Call get_host, list_images and create_network (or list_networks) first. wait_for ready (the default) blocks until the guest is up, up to the install and boot timeouts; none returns at once and get_vm follows the progress. A failure returns the VM id in the error: get_vm_console shows why, delete_vm cleans up.
+It allocates a disk on the storage provider, a vTPM, a network lease and a vsock id. Call get_host, list_images and create_network (or list_networks) first. With user_data, use a network of your own: the shared default network refuses it. wait_for ready (the default) blocks until the guest is up, up to the install and boot timeouts; none returns at once and get_vm follows the progress. A failure returns the VM id in the error: get_vm_console shows why, delete_vm cleans up.
 ```
 
 ```json
 {
   "properties": {
+    "cni_version": {
+      "description": "CNI sysext \"cilium-<release>\" served as /cni-version, the only CNI plugins besides the reference ones; default: the newest cilium. See get_image",
+      "type": "string"
+    },
     "cpus": {
       "description": "Virtual CPUs, default 2",
       "type": "number"
@@ -88,6 +92,13 @@ It allocates a disk on the storage provider, a vTPM, a network lease and a vsock
       "description": "Kubernetes sysext version served as /kubernetes-version; default: the newest the image offers. See get_image",
       "type": "string"
     },
+    "layer_certificates": {
+      "description": "Installation layer certificates, PEM X.509, at most 16; served in order as /layer-certificates, which the ready attestation must measure exactly",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "memory_mib": {
       "description": "Memory in MiB, default 2048, at least 256",
       "type": "number"
@@ -105,7 +116,7 @@ It allocates a disk on the storage provider, a vTPM, a network lease and a vsock
       "type": "string"
     },
     "network": {
-      "description": "Network to attach to, default \"default\"",
+      "description": "Network to attach to, default \"default\", which every caller shares and which refuses user_data",
       "type": "string"
     },
     "require_attestation": {
@@ -120,7 +131,7 @@ It allocates a disk on the storage provider, a vTPM, a network lease and a vsock
       "type": "array"
     },
     "user_data": {
-      "description": "CAPI bootstrap data as Ignition JSON, served at /user-data by the IMDS only after attestation; omit to boot the bare OS",
+      "description": "CAPI bootstrap data as Ignition JSON, served at /user-data after attestation, deleted once the first boot is past Ignition; omit for the bare OS",
       "type": "string"
     },
     "wait_for": {
@@ -190,7 +201,7 @@ Call it for failed VMs too; afterwards delete_network can succeed.
 ## `exec_vm`
 
 ```text
-Run a command as root inside a VM over ssh through the virtual network. Anything the command does happens for real.
+Run a command as root inside a VM over ssh on the VM's vsock. Anything the command does happens for real.
 
 Authenticated with vm-manager's per-VM key; the guest's host key is pinned on first use. Needs a VM that is ready or running with sshd up. A non-zero exit is a result (exitCode), not an error.
 ```
@@ -221,9 +232,9 @@ Authenticated with vm-manager's per-VM key; the guest's host key is pinned on fi
 ## `forward_port`
 
 ```text
-Expose one guest TCP port (e.g. 6443 for the API server, 22 for ssh) on a loopback address of the host.
+Expose one guest TCP port (e.g. 6443 for the API server) on a loopback address of the host.
 
-Returns that address. Each call opens a new forward, which lives until the VM is deleted; the VM needs an IP, which it has once created.
+Returns that address. Each call opens a new forward, which lives until the VM is deleted; the VM needs an IP, which it has once created. The guest's sshd listens on vsock only, not on TCP 22: use exec_vm.
 ```
 
 ```json
@@ -265,7 +276,7 @@ Also the hostname, kernel, CPUs and memory; access to /dev/kvm and /dev/vhost-vs
 ## `get_image`
 
 ```text
-Describe one VM image: its artifacts, the Kubernetes versions it offers as a sysext and its PCR policy.
+Describe one VM image: its artifacts, the Kubernetes and CNI versions it offers as sysexts and its PCR policy.
 
 list_images has the references.
 ```

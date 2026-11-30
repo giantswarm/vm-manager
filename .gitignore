@@ -14,3 +14,4 @@ coverage.out
 /vm-manager-*
 .idea/
 .vscode/
+/helm/vm-manager/guest-image.digest

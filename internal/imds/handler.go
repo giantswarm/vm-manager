@@ -28,6 +28,9 @@ const (
 	// userDataGatedBody is the one-line reason sent with the 503 while
 	// /user-data is locked. Ignition discards it; it is for people with curl.
 	userDataGatedBody = "user-data is released after the initrd-stage attestation verifies"
+	// userDataConsumedBody is the one-line reason sent with the 410 once the
+	// VM's first boot consumed its user-data.
+	userDataConsumedBody = "user-data was consumed by the VM's first boot and is no longer served"
 	// userDataRetryAfter is the Retry-After header of that 503, in seconds.
 	// Ignition uses its own backoff (200 ms doubling to 5 s); this is for
 	// clients that honour the header.
@@ -65,6 +68,8 @@ var routes = map[string]handlerFunc{
 	"/zone":               plain(func(i Instance) string { return i.Zone }),
 	"/instance-id":        plain(func(i Instance) string { return i.ID }),
 	"/kubernetes-version": plain(func(i Instance) string { return i.KubernetesVersion }),
+	"/cni-version":        plain(func(i Instance) string { return i.CNIVersion }),
+	"/layer-certificates": plain(func(i Instance) string { return strings.Join(i.LayerCertificates, "") }),
 	"/public-keys/":       (*server).publicKeyIndex,
 	"/public-keys/0":      (*server).publicKey,
 	"/metadata/":          (*server).metadata,
@@ -200,8 +205,12 @@ func (s *server) metadata(w http.ResponseWriter, r *http.Request, inst Instance)
 // /user-data is 503; a 204 (empty body) parses as ErrEmpty, "no config", and
 // the stages run with an empty config, whereas 404 (ErrNotFound) and 403
 // (ErrFailed) fail the fetch stage and drop the boot into emergency.target.
+// Once consumed, user-data is gone for good: 410, which no boot asks for
+// because only the boot that consumed it ran Ignition.
 func (s *server) userData(w http.ResponseWriter, _ *http.Request, inst Instance) {
 	switch {
+	case inst.UserDataConsumed:
+		writeText(w, http.StatusGone, userDataConsumedBody)
 	case len(inst.UserData) == 0:
 		noContent(w)
 	case !inst.UserDataReleased:

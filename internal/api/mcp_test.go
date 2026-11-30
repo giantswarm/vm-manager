@@ -23,6 +23,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/buildinfo"
 	"github.com/giantswarm/vm-manager/internal/host"
 	"github.com/giantswarm/vm-manager/internal/images"
+	"github.com/giantswarm/vm-manager/internal/layercert/layercerttest"
 	"github.com/giantswarm/vm-manager/internal/metrics"
 	"github.com/giantswarm/vm-manager/internal/server"
 	"github.com/giantswarm/vm-manager/internal/vm"
@@ -270,10 +271,12 @@ func TestMCPContract(t *testing.T) {
 	// VM lifecycle with wait_for none: the installer is started and the
 	// call returns at once.
 	var v vm.VM
+	cert := layercerttest.New(t, "installation")
 	s.call(api.ToolCreateVM, map[string]any{
 		"name": "node-1", "network": testNetwork, "wait_for": "none",
 		"user_data": `{"ignition":{"version":"3.4.0"}}`, "metadata": map[string]any{"role": "control-plane"},
 		"ssh_authorized_keys": []string{"ssh-ed25519 AAAA user@laptop"},
+		"layer_certificates":  []string{cert.PEM},
 	}, &v)
 	assert.NotEmpty(t, v.ID)
 	assert.Equal(t, vm.StateInstalling, v.State)
@@ -286,6 +289,9 @@ func TestMCPContract(t *testing.T) {
 	assert.True(t, v.RequireAttestation)
 	assert.Equal(t, "10.10.0.2", v.IP)
 	assert.Equal(t, map[string]string{"role": "control-plane"}, v.Metadata)
+	assert.Equal(t, []string{cert.PEM}, v.LayerCertificates)
+	assert.Regexp(t, `^invalid_request: .*layer certificate 0: block 0 is a "EC PRIVATE KEY" block`,
+		s.errText(api.ToolCreateVM, map[string]any{"name": "node-2", "network": testNetwork, "wait_for": "none", "layer_certificates": []string{cert.KeyPEM}}))
 
 	var got, restGot vm.VM
 	s.call(api.ToolGetVM, map[string]any{"id": v.ID}, &got)
@@ -367,7 +373,7 @@ func TestCreateVMAttachesToConfiguredDefaultNetwork(t *testing.T) {
 		if tool.Name == api.ToolCreateVM {
 			networkArg, ok := tool.InputSchema.Properties["network"].(map[string]any)
 			require.True(t, ok)
-			assert.Equal(t, `Network to attach to, default "lan"`, networkArg["description"])
+			assert.Equal(t, `Network to attach to, default "lan", which every caller shares and which refuses user_data`, networkArg["description"])
 		}
 	}
 	assert.Contains(t, descriptions[api.ToolListNetworks], "a network named lan at startup")
@@ -381,4 +387,22 @@ func TestCreateVMAttachesToConfiguredDefaultNetwork(t *testing.T) {
 	session.call(api.ToolCreateVM, map[string]any{"name": "node-1", "wait_for": "none"}, &created)
 	assert.Equal(t, testNetwork, created.Network)
 	assert.Equal(t, "10.10.0.2", created.IP)
+
+	// User-data is refused on the shared network, named or implied, and
+	// accepted on a network of the caller's own.
+	assert.Contains(t, initRes.Instructions, "a VM with user_data needs a network of your own, since the lan network, shared by every caller's VMs, refuses user_data")
+	userData := `{"ignition":{"version":"3.4.0"}}`
+	for _, args := range []map[string]any{
+		{"name": "node-2", "wait_for": "none", "user_data": userData},
+		{"name": "node-2", "wait_for": "none", "user_data": userData, "network": testNetwork},
+	} {
+		assert.Regexp(t, `^invalid_request: invalid request: user_data is refused on the lan network, which every caller's VMs share: create_network a network of your own \(one per cluster\) and pass its name as network$`,
+			session.errText(api.ToolCreateVM, args))
+	}
+	var vms []vm.VM
+	session.call(api.ToolListVMs, nil, &vms)
+	assert.Len(t, vms, 1, "nothing was created for the refused calls")
+	session.call(api.ToolCreateNetwork, map[string]any{"name": "cluster-a", "cidr": "10.11.0.0/24"}, nil)
+	session.call(api.ToolCreateVM, map[string]any{"name": "node-2", "wait_for": "none", "user_data": userData, "network": "cluster-a"}, &created)
+	assert.Equal(t, "cluster-a", created.Network)
 }

@@ -2,15 +2,12 @@ package network
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,13 +20,6 @@ import (
 
 // QEMU attachment parameters.
 const (
-	// SocketName is the unix socket QEMU connects to, inside the network dir.
-	SocketName = "qemu.sock"
-	// netdevID is the QEMU netdev/device pairing id; one NIC per VM.
-	netdevID = "net0"
-	// reconnectMS is how fast QEMU re-dials the socket after vm-manager
-	// restarts.
-	reconnectMS = 1000
 	// mtu is the guest MTU announced over DHCP.
 	mtu = 1500
 	// loopback is what the host alias address translates to.
@@ -46,24 +36,9 @@ type Attachment struct {
 	VMID string     `json:"vmID"`
 	MAC  string     `json:"mac"`
 	IP   netip.Addr `json:"ip"`
-	// SocketPath is the network's QEMU unix socket.
+	// SocketPath is the VM's own QEMU unix socket on the network, its
+	// port: <network dir>/<n>.sock, n the host number of IP.
 	SocketPath string `json:"socketPath"`
-}
-
-// QEMUArgs returns the -netdev/-device pair the runtime appends to the QEMU
-// command line. QEMU dials the socket as a client and re-dials it every
-// reconnect-ms while it is gone, so a vm-manager restart does not unplug the
-// NIC.
-func (a Attachment) QEMUArgs() []string {
-	return []string{
-		"-netdev", fmt.Sprintf("stream,id=%s,addr.type=unix,addr.path=%s,reconnect-ms=%d", netdevID, qemuEscape(a.SocketPath), reconnectMS),
-		"-device", fmt.Sprintf("virtio-net-pci,netdev=%s,mac=%s", netdevID, a.MAC),
-	}
-}
-
-// qemuEscape doubles commas, QEMU's option separator.
-func qemuEscape(s string) string {
-	return strings.ReplaceAll(s, ",", ",,")
 }
 
 // Lease is one VM's address on a network.
@@ -79,6 +54,9 @@ type Stats struct {
 	BytesSent uint64 `json:"bytesSent"`
 	// BytesReceived is the byte count received from VMs over their QEMU sockets.
 	BytesReceived uint64 `json:"bytesReceived"`
+	// FramesDropped counts the frames VMs sent with another MAC or address
+	// than their lease's, which port security dropped before the switch.
+	FramesDropped uint64 `json:"framesDropped"`
 	// Attachments is the number of VMs holding a lease.
 	Attachments int `json:"attachments"`
 }
@@ -96,23 +74,23 @@ type Network struct {
 	layout layout
 	log    *slog.Logger
 	dir    string
-	socket string
 	vn     *virtualnetwork.VirtualNetwork
 
 	// ctx ends when the network closes; QEMU connections and forwards hang
 	// off it.
 	ctx    context.Context
 	cancel context.CancelFunc
-	ln     net.Listener
 	wg     sync.WaitGroup
 
 	// sent and received count frame bytes to and from VMs, including the
-	// four-byte length prefix of every frame.
-	sent, received atomic.Uint64
+	// four-byte length prefix of every frame; dropped counts the frames
+	// port security refused.
+	sent, received, dropped atomic.Uint64
 
 	mu     sync.Mutex
 	leases map[string]netip.Addr
-	conns  map[net.Conn]struct{}
+	// ports are the open ports by VM ID: one per lease.
+	ports  map[string]*port
 	closed bool
 }
 
@@ -134,8 +112,8 @@ func (c countingConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// newNetwork validates spec and leases, builds the gateway stack and starts
-// accepting QEMU connections on the network's socket under dir.
+// newNetwork validates spec and leases, builds the gateway stack and opens
+// the port of every restored lease under dir.
 func newNetwork(ctx context.Context, dir string, spec Spec, leases map[string]string, log *slog.Logger) (*Network, error) {
 	l, err := resolve(spec)
 	if err != nil {
@@ -145,9 +123,8 @@ func newNetwork(ctx context.Context, dir string, spec Spec, leases map[string]st
 	if err != nil {
 		return nil, err
 	}
-	socket := filepath.Join(dir, SocketName)
-	if len(socket) > maxSocketPath {
-		return nil, fmt.Errorf("%w: socket path %q exceeds %d bytes", apierr.ErrInvalid, socket, maxSocketPath)
+	if longest := portSocket(dir, l, l.host); len(longest) > maxSocketPath {
+		return nil, fmt.Errorf("%w: socket path %q exceeds %d bytes", apierr.ErrInvalid, longest, maxSocketPath)
 	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, fmt.Errorf("create network dir: %w", err)
@@ -156,31 +133,28 @@ func newNetwork(ctx context.Context, dir string, spec Spec, leases map[string]st
 	if err != nil {
 		return nil, fmt.Errorf("create virtual network: %w", err)
 	}
-	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("remove stale socket: %w", err)
-	}
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "unix", socket)
-	if err != nil {
-		return nil, fmt.Errorf("listen on %s: %w", socket, err)
-	}
 	serveCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	n := &Network{
 		spec:   spec,
 		layout: l,
 		log:    log.With("network", spec.Name),
 		dir:    dir,
-		socket: socket,
 		vn:     vn,
 		ctx:    serveCtx,
 		cancel: cancel,
-		ln:     ln,
 		leases: restored,
-		conns:  make(map[net.Conn]struct{}),
+		ports:  make(map[string]*port),
 	}
-	n.wg.Add(1)
-	go n.serve(serveCtx)
-	n.log.Info("network up", "cidr", l.prefix, "gateway", l.gateway, "host", l.host, "socket", socket, "imds", spec.EnableIMDS, "hostAlias", spec.EnableHostAlias)
+	n.mu.Lock()
+	for vmID, ip := range restored {
+		if _, err := n.openPortLocked(vmID, ip); err != nil {
+			n.mu.Unlock()
+			_ = n.Close()
+			return nil, err
+		}
+	}
+	n.mu.Unlock()
+	n.log.Info("network up", "cidr", l.prefix, "gateway", l.gateway, "host", l.host, "dir", dir, "imds", spec.EnableIMDS, "hostAlias", spec.EnableHostAlias)
 	return n, nil
 }
 
@@ -244,62 +218,11 @@ func parseLeases(l layout, leases map[string]string) (map[string]netip.Addr, err
 	return out, nil
 }
 
-// serve accepts QEMU connections until the network closes and plugs each one
-// into the switch.
-func (n *Network) serve(ctx context.Context) {
-	defer n.wg.Done()
-	for {
-		raw, err := n.ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return
-			}
-			n.log.Error("accept qemu connection", "err", err)
-			time.Sleep(acceptRetry)
-			continue
-		}
-		conn := countingConn{Conn: raw, read: &n.received, written: &n.sent}
-		if !n.track(conn) {
-			_ = conn.Close()
-			return
-		}
-		n.wg.Add(1)
-		go func() {
-			defer n.wg.Done()
-			defer n.untrack(conn)
-			n.log.Debug("qemu connected")
-			if err := n.vn.AcceptQemu(ctx, conn); err != nil && ctx.Err() == nil {
-				n.log.Debug("qemu disconnected", "err", err)
-			}
-		}()
-	}
-}
-
-func (n *Network) track(conn net.Conn) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.closed {
-		return false
-	}
-	n.conns[conn] = struct{}{}
-	return true
-}
-
-func (n *Network) untrack(conn net.Conn) {
-	n.mu.Lock()
-	delete(n.conns, conn)
-	n.mu.Unlock()
-	_ = conn.Close()
-}
-
 // Name is the network name.
 func (n *Network) Name() string { return n.spec.Name }
 
 // Spec is the network's specification.
 func (n *Network) Spec() Spec { return n.spec }
-
-// SocketPath is the unix socket QEMU connects to.
-func (n *Network) SocketPath() string { return n.socket }
 
 // GatewayIP is the gateway, DHCP and DNS address of the network.
 func (n *Network) GatewayIP() netip.Addr { return n.layout.gateway }
@@ -321,9 +244,10 @@ func (n *Network) State() State {
 	return s
 }
 
-// Attach gives vmID the lowest free pool address; a VM that already holds a
-// lease gets it back. It fails with apierr.ErrConflict when the pool is
-// exhausted or the network is closed.
+// Attach gives vmID the lowest free pool address and opens its port; a VM
+// that already holds a lease gets it back. It fails with apierr.ErrConflict
+// when the pool is exhausted or the network is closed, apierr.ErrInvalid for
+// an empty ID.
 func (n *Network) Attach(ctx context.Context, vmID string) (*Attachment, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -336,14 +260,20 @@ func (n *Network) Attach(ctx context.Context, vmID string) (*Attachment, error) 
 	if n.closed {
 		return nil, fmt.Errorf("%w: network %s is closed", apierr.ErrConflict, n.spec.Name)
 	}
-	ip, ok := n.leases[vmID]
-	if !ok {
-		ip, ok = n.freeAddrLocked()
-		if !ok {
+	ip, leased := n.leases[vmID]
+	if !leased {
+		var ok bool
+		if ip, ok = n.freeAddrLocked(); !ok {
 			return nil, fmt.Errorf("%w: network %s has no free address", apierr.ErrConflict, n.spec.Name)
 		}
+	}
+	p, err := n.openPortLocked(vmID, ip)
+	if err != nil {
+		return nil, err
+	}
+	if !leased {
 		n.leases[vmID] = ip
-		n.log.Info("attached", "vm", vmID, "ip", ip, "mac", macFor(n.spec.Name, ip))
+		n.log.Info("attached", "vm", vmID, "ip", ip, "mac", p.mac, "socket", p.socket)
 	}
 	return n.attachment(vmID, ip), nil
 }
@@ -365,11 +295,11 @@ func (n *Network) freeAddrLocked() (netip.Addr, bool) {
 }
 
 func (n *Network) attachment(vmID string, ip netip.Addr) *Attachment {
-	return &Attachment{VMID: vmID, MAC: macFor(n.spec.Name, ip).String(), IP: ip, SocketPath: n.socket}
+	return &Attachment{VMID: vmID, MAC: macFor(n.spec.Name, ip).String(), IP: ip, SocketPath: portSocket(n.dir, n.layout, ip)}
 }
 
-// Detach releases vmID's address. The QEMU connection, if any, is unaffected;
-// stop the VM first.
+// Detach releases vmID's address and closes its port, dropping a QEMU
+// connection that is still there; stop the VM first.
 func (n *Network) Detach(vmID string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -378,6 +308,9 @@ func (n *Network) Detach(vmID string) error {
 		return fmt.Errorf("%w: vm %s is not attached to %s", apierr.ErrNotFound, vmID, n.spec.Name)
 	}
 	delete(n.leases, vmID)
+	if p, ok := n.ports[vmID]; ok {
+		n.closePortLocked(p)
+	}
 	n.log.Info("detached", "vm", vmID, "ip", ip)
 	return nil
 }
@@ -399,7 +332,7 @@ func (n *Network) Stats() Stats {
 	n.mu.Lock()
 	attached := len(n.leases)
 	n.mu.Unlock()
-	return Stats{BytesSent: n.sent.Load(), BytesReceived: n.received.Load(), Attachments: attached}
+	return Stats{BytesSent: n.sent.Load(), BytesReceived: n.received.Load(), FramesDropped: n.dropped.Load(), Attachments: attached}
 }
 
 // Dial opens a TCP connection from the host into the network; addr is
@@ -412,8 +345,10 @@ func (n *Network) Dial(ctx context.Context, addr string) (net.Conn, error) {
 }
 
 // ListenIMDS returns a TCP listener on 169.254.169.254:80 inside the network.
-// Accepted connections report the guest's IP as RemoteAddr, which is how the
-// metadata service identifies the VM. The listener is bound to the IMDS IP
+// Every accepted connection is an *IMDSConn naming the VM whose port it came
+// through, which is how the metadata service identifies its caller (serve
+// it with ConnContext; CallerVM reads it back); a connection no connected
+// port can have sent names no VM. The listener is bound to the IMDS IP
 // itself (not the unspecified address), so it never shadows other services
 // on the gateway; the gateway stack accepts it because it runs with address
 // spoofing enabled and answers ARP for the IMDS IP as a virtual address.
@@ -424,7 +359,11 @@ func (n *Network) ListenIMDS() (net.Listener, error) {
 	if n.isClosed() {
 		return nil, fmt.Errorf("%w: network %s is closed", apierr.ErrConflict, n.spec.Name)
 	}
-	return n.vn.Listen("tcp", IMDSAddress)
+	ln, err := n.vn.Listen("tcp", IMDSAddress)
+	if err != nil {
+		return nil, err
+	}
+	return imdsListener{Listener: ln, n: n}, nil
 }
 
 func (n *Network) isClosed() bool {
@@ -434,7 +373,7 @@ func (n *Network) isClosed() bool {
 }
 
 // Close stops accepting QEMU connections, drops the existing ones and removes
-// the socket. Leases are kept so State stays valid for persistence.
+// the port sockets. Leases are kept so State stays valid for persistence.
 func (n *Network) Close() error {
 	n.mu.Lock()
 	if n.closed {
@@ -442,21 +381,13 @@ func (n *Network) Close() error {
 		return nil
 	}
 	n.closed = true
-	conns := make([]net.Conn, 0, len(n.conns))
-	for c := range n.conns {
-		conns = append(conns, c)
+	for _, p := range n.ports {
+		n.closePortLocked(p)
 	}
 	n.mu.Unlock()
 
 	n.cancel()
-	err := n.ln.Close()
-	for _, c := range conns {
-		_ = c.Close()
-	}
 	n.wg.Wait()
-	if rmErr := os.Remove(n.socket); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-		err = errors.Join(err, rmErr)
-	}
 	n.log.Info("network down")
-	return err
+	return nil
 }

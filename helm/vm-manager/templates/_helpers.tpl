@@ -52,6 +52,32 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
+The device plugin's labels: a name of its own, so neither the Deployment's
+selector nor the Service's (nor a network policy on vm-manager) takes in its
+pods.
+*/}}
+{{- define "vm-manager.devicePluginSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "vm-manager.name" . }}-device-plugin
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "vm-manager.devicePluginLabels" -}}
+helm.sh/chart: {{ include "vm-manager.chart" . }}
+{{ include "vm-manager.devicePluginSelectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/component: device-plugin
+application.giantswarm.io/team: {{ index .Chart.Annotations "io.giantswarm.application.team" | quote }}
+{{- end }}
+
+{{/*
+The device plugin's extended resource (internal/deviceplugin.ResourceName).
+*/}}
+{{- define "vm-manager.deviceResource" -}}giantswarm.io/kvm{{- end }}
+
+{{/*
 ServiceAccount name.
 */}}
 {{- define "vm-manager.serviceAccountName" -}}
@@ -70,13 +96,20 @@ the container. Short on purpose: unix socket paths live below the state dir.
 {{- define "vm-manager.imageDir" -}}/var/lib/vm-manager/images{{- end }}
 
 {{/*
-The guest image artifact the init container pulls: by digest when one is set,
-else by tag, the chart appVersion by default.
+The guest image artifact the init container pulls: by digest when one is set;
+else, with no tag set either, by the digest the release signed and recorded in
+the chart's guest-image.digest (the release pipeline writes it before it
+packages the chart; a branch build has none); else by tag, the chart
+appVersion by default.
 */}}
 {{- define "vm-manager.guestImageRef" -}}
 {{- $g := .Values.guestImage -}}
-{{- if $g.digest -}}
-{{ $g.registry }}/{{ $g.repository }}@{{ $g.digest }}
+{{- $digest := $g.digest -}}
+{{- if and (not $digest) (not $g.tag) -}}
+{{- $digest = .Files.Get "guest-image.digest" | trim -}}
+{{- end -}}
+{{- if $digest -}}
+{{ $g.registry }}/{{ $g.repository }}@{{ $digest }}
 {{- else -}}
 {{ $g.registry }}/{{ $g.repository }}:{{ $g.tag | default .Chart.AppVersion }}
 {{- end -}}

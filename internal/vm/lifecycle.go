@@ -2,6 +2,9 @@ package vm
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -16,6 +19,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
 	"github.com/giantswarm/vm-manager/internal/storage"
 	"github.com/giantswarm/vm-manager/internal/tpm"
+	"github.com/giantswarm/vm-manager/internal/uefivars"
 )
 
 const (
@@ -70,7 +74,7 @@ func (s *Service) Create(ctx context.Context, spec Spec) (*VM, error) {
 func (s *Service) launch(ctx context.Context, e *entry, img images.Image, nw Network) error {
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
-	if err := s.provision(ctx, e, nw); err != nil {
+	if err := s.provision(ctx, e, img, nw); err != nil {
 		s.discard(ctx, e)
 		return err
 	}
@@ -107,8 +111,9 @@ func (s *Service) applyDefaults(spec *Spec) {
 	}
 }
 
-// resolveImage pins spec.Image to a full reference and spec.KubernetesVersion
-// to one the image offers.
+// resolveImage pins spec.Image to a full reference, spec.KubernetesVersion
+// to one the image offers and spec.CNIVersion to one of its CNI sysexts when
+// the VM has Kubernetes.
 func (s *Service) resolveImage(spec *Spec) (images.Image, error) {
 	var (
 		img images.Image
@@ -129,6 +134,16 @@ func (s *Service) resolveImage(spec *Spec) (images.Image, error) {
 	case spec.KubernetesVersion != "" && !img.HasKubernetesVersion(spec.KubernetesVersion):
 		return img, fmt.Errorf("%w: kubernetes version %q is not available for image %s (available: %s)",
 			apierr.ErrInvalid, spec.KubernetesVersion, img.Ref(), strings.Join(img.KubernetesVersions, ", "))
+	}
+	switch {
+	case spec.CNIVersion != "" && spec.KubernetesVersion == "":
+		return img, fmt.Errorf("%w: cni version %q needs a kubernetes version, image %s offers none",
+			apierr.ErrInvalid, spec.CNIVersion, img.Ref())
+	case spec.CNIVersion == "" && spec.KubernetesVersion != "":
+		spec.CNIVersion = img.DefaultCNIVersion()
+	case spec.CNIVersion != "" && !img.HasCNIVersion(spec.CNIVersion):
+		return img, fmt.Errorf("%w: cni version %q is not available for image %s (available: %s)",
+			apierr.ErrInvalid, spec.CNIVersion, img.Ref(), strings.Join(img.CNIVersions, ", "))
 	}
 	return img, nil
 }
@@ -255,7 +270,7 @@ func isCIDInUse(err error) bool {
 
 // provision creates the per-VM files and takes the volume and the lease.
 // Each handle is recorded as soon as it exists so discard can release it.
-func (s *Service) provision(ctx context.Context, e *entry, nw Network) error {
+func (s *Service) provision(ctx context.Context, e *entry, img images.Image, nw Network) error {
 	p := e.rec.Paths
 	pub, err := generateSSHKey(p.SSHKey, e.rec.ID)
 	if err != nil {
@@ -268,6 +283,9 @@ func (s *Service) provision(ctx context.Context, e *entry, nw Network) error {
 	}
 	if err := copyFile(s.opts.OVMFVarsTemplate, p.OVMFVars); err != nil {
 		return fmt.Errorf("copy OVMF variable store: %w", err)
+	}
+	if err := s.keepCertificate(e, img); err != nil {
+		return err
 	}
 	vol, err := s.opts.Storage.Acquire(ctx, storage.AcquireSpec{
 		Name:      volumeName(e.rec.ID),
@@ -293,6 +311,40 @@ func (s *Service) provision(ctx context.Context, e *entry, nw Network) error {
 	s.save(e)
 	s.mu.Unlock()
 	return s.persistNetworks()
+}
+
+// keepCertificate copies the image's signing certificate into the VM's
+// directory: every start of the VM's QEMU writes it into the UEFI variable
+// store as db (qemu.Spec.UEFIDB), where the guest kernel takes it onto its
+// platform keyring and checks the image's dm-verity root hash signatures and
+// its IPE policy against it; an image with an IPE policy does not boot
+// without it (images/README.md, IPE). The copy keeps the VM on the image it
+// was installed from, whatever image the catalog offers later. An image
+// without a certificate leaves db alone.
+func (s *Service) keepCertificate(e *entry, img images.Image) error {
+	if img.Certificate == "" {
+		return nil
+	}
+	data, err := os.ReadFile(img.Certificate) // #nosec G304 -- a certificate of the image directory
+	if err != nil {
+		return fmt.Errorf("image %s certificate: %w", img.Ref(), err)
+	}
+	certs, err := uefivars.ParseCertificates(data)
+	if err != nil {
+		return fmt.Errorf("image %s certificate %s: %w", img.Ref(), img.Certificate, err)
+	}
+	path := filepath.Join(e.rec.Paths.Dir, uefiDBFile)
+	if err := writeAtomic(path, data, 0o600); err != nil {
+		return fmt.Errorf("keep the image certificate: %w", err)
+	}
+	s.mu.Lock()
+	e.rec.Paths.UEFIDB = path
+	s.save(e)
+	s.mu.Unlock()
+	for _, c := range certs {
+		s.log.Info("image certificate kept for the VM's UEFI db", "id", e.rec.ID, "image", img.Ref(), "subject", c.Subject.String(), "sha256", certFingerprint(c))
+	}
+	return nil
 }
 
 // discard undoes a Create that failed before the installer was up.
@@ -352,17 +404,22 @@ func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, 
 	if err != nil {
 		return nil, fmt.Errorf("attach network: %w", err)
 	}
-	t, err := s.opts.TPM.Start(ctx, tpmConfig(rec))
+	if err := s.prepareRun(e, phase, img, att.SocketPath); err != nil {
+		return nil, err
+	}
+	rec = s.snapshot(e)
+	t, err := s.opts.TPM.Start(ctx, s.tpmConfig(rec))
 	if err != nil {
 		return nil, fmt.Errorf("start swtpm: %w", err)
 	}
 	p := &process{phase: phase, tpm: t, done: make(chan struct{})}
+	var spec qemu.Spec
 	if phase == qemu.PhaseBoot {
 		p.notify = s.opts.Notify.Subscribe(rec.CID)
 	}
 	var inst Instance
 	for attempt := 0; ; attempt++ {
-		spec := s.qemuSpec(rec, phase, img, att.SocketPath, att.MAC, t.SocketPath())
+		spec = s.qemuSpec(rec, phase, img, att.SocketPath, att.MAC, t.SocketPath())
 		inst, err = s.opts.Runtime.Start(ctx, spec)
 		if err == nil {
 			break
@@ -393,13 +450,32 @@ func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, 
 	}
 	p.inst = inst
 	p.wait = inst.Wait()
+	p.cmdlineExtra = spec.KernelCmdlineExtra
 	return p, nil
 }
 
-// tpmConfig is the swtpm of a VM: state and log in Paths.TPMState, the
-// unit named after the VM.
-func tpmConfig(rec *VM) tpm.Config {
-	return tpm.Config{ID: rec.ID, StateDir: rec.Paths.TPMState, Log: filepath.Join(rec.Paths.TPMState, tpm.LogName)}
+// prepareRun readies the VM's directory for a fresh start of its processes:
+// the QMP socket moves to the layout's place (records from before run/
+// had it in the VM's directory, which QEMU as the VM's user cannot write),
+// and the processes get the VM's user (isolate).
+func (s *Service) prepareRun(e *entry, phase qemu.Phase, img images.Image, netSocket string) error {
+	s.mu.Lock()
+	if qmp := s.paths(e.rec.ID).QMPSocket; e.rec.Paths.QMPSocket != qmp {
+		e.rec.Paths.QMPSocket = qmp
+		if err := s.persist(e); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+	}
+	s.mu.Unlock()
+	return s.isolate(e, phase, img, netSocket)
+}
+
+// tpmConfig is the swtpm of a VM: state in Paths.TPMState, its log next to
+// it in the VM's directory, which the VM's user cannot write, the unit
+// named after the VM, and the VM's user.
+func (s *Service) tpmConfig(rec *VM) tpm.Config {
+	return tpm.Config{ID: rec.ID, StateDir: rec.Paths.TPMState, Log: filepath.Join(rec.Paths.Dir, tpm.LogName), User: s.tpmUser(rec)}
 }
 
 // handles are the process handles the record persists for reattaching.
@@ -432,9 +508,11 @@ func (s *Service) qemuSpec(rec *VM, phase qemu.Phase, img images.Image, netSocke
 		TPMSocket:   tpmSocket,
 		OVMFCode:    s.opts.OVMFCode,
 		OVMFVars:    rec.Paths.OVMFVars,
+		UEFIDB:      rec.Paths.UEFIDB,
 		SerialLog:   rec.Paths.Console,
 		QMPSocket:   rec.Paths.QMPSocket,
 		ProcessLog:  rec.Paths.QEMULog,
+		User:        s.qemuUser(rec),
 	}
 	switch phase {
 	case qemu.PhaseInstall:
@@ -443,9 +521,17 @@ func (s *Service) qemuSpec(rec *VM, phase qemu.Phase, img images.Image, netSocke
 		spec.NoReboot = true
 		creds[qemu.CredentialInstallTarget] = qemu.InstallTargetDevice
 	case qemu.PhaseBoot:
-		if !rec.Booted {
+		// Ignition runs until an installed boot reached READY=1, and never
+		// once the user-data was consumed: a boot that got past Ignition
+		// and then failed comes back on what it applied.
+		if !rec.Booted && rec.UserDataConsumedAt == nil {
 			spec.KernelCmdlineExtra = firstBootCmdline
 		}
+		// A guest's reboot ends QEMU, and onExit starts it again: a reset of
+		// the same process would boot from the variable store as the guest
+		// left it, which setup mode lets it write (db included), instead of
+		// the one Spec.UEFIDB restores before every start.
+		spec.NoReboot = true
 	}
 	return spec
 }
@@ -519,7 +605,8 @@ func (s *Service) onTimeout(e *entry, p *process, timeout time.Duration) {
 }
 
 // onNotify records STATUS= and turns READY=1 into StateReady, which clears
-// LastError but for a rejected attestation quote.
+// LastError but for a rejected attestation quote and consumes the
+// user-data: the boot is past Ignition.
 func (s *Service) onNotify(e *entry, n qemu.Notification) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -533,6 +620,7 @@ func (s *Service) onNotify(e *entry, n qemu.Notification) {
 			e.rec.ReadyAt = s.now()
 			e.rec.Booted = true
 			e.rec.LastError = attestationError(e)
+			s.consumeUserDataLocked(e)
 			if e.rec.BootedAt != nil {
 				s.opts.Metrics.ObserveBootToReady(e.rec.ReadyAt.Sub(*e.rec.BootedAt))
 			}
@@ -547,6 +635,11 @@ func (s *Service) onNotify(e *entry, n qemu.Notification) {
 // run, starts the installed boot.
 func (s *Service) onExit(e *entry, p *process, exit proc.ExitStatus, timeout time.Duration) {
 	id := e.rec.ID
+	// QEMU of the installed boot runs with -no-reboot (qemuSpec): it ends
+	// on the guest's reboot as on its power-off, and only the SHUTDOWN
+	// event's reason tells the two apart.
+	guestReboot := p.phase == qemu.PhaseBoot && exit.Code == 0 && !p.timedOut &&
+		p.inst != nil && p.inst.ShutdownReason() == qemu.ShutdownGuestReset
 	s.stopTPM(id, p.tpm)
 	if p.phase == qemu.PhaseBoot {
 		s.opts.Notify.Unsubscribe(e.rec.CID)
@@ -569,6 +662,10 @@ func (s *Service) onExit(e *entry, p *process, exit proc.ExitStatus, timeout tim
 	case p.phase == qemu.PhaseInstall && prev == StateInstalling:
 		e.rec.State = StateFailed
 		e.rec.LastError = s.failureMessage(e, "installer", exit, p.timedOut, timeout)
+	case guestReboot:
+		// rebootAfterGuest starts the next boot.
+		e.rec.State = StateBooting
+		e.rec.ReadyAt = nil
 	case exit.Code == 0:
 		e.rec.State = StateStopped
 		e.rec.LastError = "guest shut down"
@@ -584,6 +681,35 @@ func (s *Service) onExit(e *entry, p *process, exit proc.ExitStatus, timeout tim
 
 	if installed {
 		s.boot(e)
+	}
+	if guestReboot {
+		s.rebootAfterGuest(e)
+	}
+}
+
+// rebootAfterGuest starts the installed boot again after the guest rebooted
+// (onExit), unless the VM was stopped, deleted or vm-manager is closing in
+// between: a new QEMU process, whose start writes the UEFI variable store
+// from the image's certificate again.
+func (s *Service) rebootAfterGuest(e *entry) {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	s.mu.Lock()
+	ok := e.proc == nil && e.rec.State == StateBooting
+	if ok && s.closing {
+		ok = false
+		e.rec.State = StateStopped
+		e.rec.LastError = "vm-manager shut down while the guest rebooted; start the VM"
+		s.save(e)
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.log.Info("guest rebooted, starting its next boot", "id", e.rec.ID)
+	if err := s.startBoot(s.ctx, e); err != nil {
+		s.fail(e, fmt.Errorf("start the boot after the guest's reboot: %w", err))
 	}
 }
 
@@ -652,6 +778,7 @@ func (s *Service) startBoot(ctx context.Context, e *entry) error {
 	e.rec.Processes = p.handles()
 	e.rec.State = StateBooting
 	e.rec.Phase = qemu.PhaseBoot
+	e.rec.KernelCmdlineExtra = p.cmdlineExtra
 	e.rec.BootedAt = s.now()
 	e.rec.ReadyAt = nil
 	e.rec.Status = ""
@@ -905,3 +1032,10 @@ func (s *Service) snapshot(e *entry) *VM {
 }
 
 func volumeName(id string) string { return volumePrefix + id }
+
+// certFingerprint is the SHA-256 of a certificate's DER, as
+// `openssl x509 -fingerprint -sha256` prints it without the colons.
+func certFingerprint(c *x509.Certificate) string {
+	sum := sha256.Sum256(c.Raw)
+	return hex.EncodeToString(sum[:])
+}

@@ -42,6 +42,20 @@ func envInt(key string, def int) int {
 	return n
 }
 
+// envUint32 also takes 0x-prefixed hexadecimal, how id ranges are usually
+// written.
+func envUint32(key string, def uint32) uint32 {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return def
+	}
+	n, err := strconv.ParseUint(v, 0, 32)
+	if err != nil {
+		return def
+	}
+	return uint32(n)
+}
+
 func envDuration(key string, def time.Duration) time.Duration {
 	v, ok := os.LookupEnv(key)
 	if !ok || v == "" {

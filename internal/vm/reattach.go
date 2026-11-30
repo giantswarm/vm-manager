@@ -15,7 +15,7 @@ import (
 // reattach picks the processes of a VM recorded live back up after a
 // vm-manager restart, in the order a start would have created them: the
 // target volume is reopened, the network lease looked up (QEMU reconnects
-// its netdev by itself once the network's socket is back), swtpm and QEMU
+// its netdev by itself once its port on the network is back), swtpm and QEMU
 // are attached through the handles in the record, the notify subscription
 // is renewed for an installed boot, and the supervisor resumes, so a later
 // exit is handled exactly as it would have been before the restart. A stop
@@ -46,8 +46,14 @@ func (s *Service) reattach(ctx context.Context, e *entry) (err error) {
 	if err != nil {
 		return fmt.Errorf("attach network: %w", err)
 	}
+	if s.tpmUser(rec) != nil {
+		// The VM's port is new: let the VM's QEMU reconnect.
+		if err := s.shareNetwork(att.SocketPath, rec.Network, rec.UID); err != nil {
+			return err
+		}
+	}
 
-	t, err := s.opts.TPM.Attach(ctx, tpmConfig(rec), rec.Processes.TPM)
+	t, err := s.opts.TPM.Attach(ctx, s.tpmConfig(rec), rec.Processes.TPM)
 	if err != nil {
 		// QEMU runs on without its TPM; the guest sees a device that no
 		// longer answers. Track the VM regardless. Known limitation: a

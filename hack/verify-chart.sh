@@ -19,16 +19,43 @@ DEX=(--set oauth.enabled=true --set global.domain=example.test
      --set global.identity.existingSecret=idp
      --set global.identity.ca.secretName=dex-ca)
 
-# The pod shape: privileged (the runtime hands a privileged container the
-# node's devices), nothing mounted from the node, the process launcher, the
+# The pod shape: unprivileged, the devices from the device plugin, nothing
+# mounted from the node, its own seccomp filter, the process launcher, the
 # state and image directories.
 got=$(args)
-for flag in '--launcher=process' '--state-dir=/var/lib/vm-manager' '--image-dir=/var/lib/vm-manager/images' '--listen=:8080' '--attestation=verify'; do
+for flag in '--launcher=process' '--seccomp-filter=true' '--state-dir=/var/lib/vm-manager' '--image-dir=/var/lib/vm-manager/images' '--listen=:8080' '--attestation=verify'; do
   echo "$got" | grep -qx -- "$flag" || fail "default render lacks $flag, got: $got"
 done
-deployment | grep -q '^ *privileged: true$' || fail "default render is not privileged"
-if render | grep -q 'hostPath'; then
-  fail "the chart mounts a hostPath: component inputs are artifacts and volumes, never node paths"
+server_sc() { deployment "$@" | sed -n '/^ *- name: vm-manager$/,$p' | sed -n '/^ *securityContext:$/,/^ *image:/p'; }
+server_sc | grep -q '^ *privileged: false$' || fail "the server container must not be privileged"
+server_sc | grep -q '^ *allowPrivilegeEscalation: false$' || fail "the server container must not escalate privileges"
+server_sc | grep -q '^ *type: Unconfined$' || fail "the server container runs Unconfined under its own filter"
+[ "$(server_sc | sed -n '/^ *add:$/,/^ *drop:$/p' | grep -c '^ *- [A-Z_]*$')" = 7 ] || fail "the server container adds exactly its seven capabilities"
+server_sc | sed -n '/^ *drop:$/,+1p' | grep -q '^ *- ALL$' || fail "the server container drops every other capability"
+deployment | grep -q '^ *giantswarm.io/kvm: "1"$' || fail "the Deployment requests no device from the device plugin"
+if deployment | grep -q 'hostPath'; then
+  fail "the Deployment mounts a hostPath: component inputs are artifacts and volumes, never node paths"
+fi
+# The device plugin: the only node paths of the chart, the kubelet's device
+# plugin directory and the two device nodes, as root without capabilities;
+# its pods carry a name of their own, outside the server's selector.
+plugin() { render --show-only templates/daemonset-device-plugin.yaml "$@"; }
+[ "$(plugin | grep -c '^ *path: ')" = 3 ] || fail "the device plugin mounts more than the kubelet's directory and the two devices"
+for p in /var/lib/kubelet/device-plugins /dev/kvm /dev/vhost-vsock; do
+  plugin | grep -qx " *path: $p" || fail "the device plugin does not mount $p"
+done
+plugin | grep -qx ' *- device-plugin' || fail "the DaemonSet does not run vm-manager device-plugin"
+plugin | grep -q 'privileged: true' && fail "the device plugin must not be privileged"
+plugin | sed -n '/^ *drop:$/,+1p' | grep -q '^ *- ALL$' || fail "the device plugin keeps capabilities"
+plugin | grep -qx ' *app.kubernetes.io/name: vm-manager-device-plugin' || fail "the device plugin's pods must not carry the server's selector labels"
+if render --set devicePlugin.enabled=false | grep -q 'kind: DaemonSet'; then
+  fail "devicePlugin.enabled=false still renders the DaemonSet"
+fi
+if deployment --set devicePlugin.enabled=false | grep -q 'giantswarm.io/kvm'; then
+  fail "devicePlugin.enabled=false still requests the device"
+fi
+if args --set seccompFilter=false | grep -q -- '--seccomp-filter'; then
+  fail "seccompFilter=false still passes --seccomp-filter"
 fi
 deployment | grep -q '^ *type: Recreate$' || fail "the Deployment must roll with Recreate"
 deployment | grep -q 'automountServiceAccountToken: false' || fail "the ServiceAccount token must not be mounted"
@@ -46,6 +73,23 @@ initc --set guestImage.tag=1.2.3 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-
 initc --set guestImage.digest=sha256:0123 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image@sha256:0123' || fail "guestImage.digest is not used"
 initc --set guestImage.registry=agentlab-registry:5000 --set guestImage.repository=vm-manager-guest-image --set guestImage.plainHTTP=true | grep -qx ' *- --plain-http' || fail "guestImage.plainHTTP renders no --plain-http"
 initc | grep -qx ' *- --image-dir=/var/lib/vm-manager/images' || fail "the init container pulls into another directory than the server reads"
+# The pull verifies the release's signature unless a lab opts out.
+if initc | grep -q -- '--allow-unsigned'; then
+  fail "the init container accepts unsigned guest images by default"
+fi
+initc --set guestImage.allowUnsigned=true | grep -qx ' *- --allow-unsigned' || fail "guestImage.allowUnsigned renders no --allow-unsigned"
+# A released chart pulls the digest its release signed (guest-image.digest,
+# written by the release pipeline before it packages the chart); a set tag or
+# digest wins over it.
+released=$(mktemp -d)
+cp -r "$CHART" "$released/"
+release_digest="sha256:$(printf '%064d' 7)"
+echo "$release_digest" > "$released/$(basename "$CHART")/guest-image.digest"
+released_initc() { helm template vmm "$released/$(basename "$CHART")" --show-only templates/deployment.yaml "$@" | sed -n '/^ *- name: guest-image$/,/^ *volumeMounts:$/p'; }
+released_initc | grep -qx " *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image@$release_digest" || fail "a released chart does not pull its release's digest"
+released_initc --set guestImage.tag=1.2.3 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image:1.2.3' || fail "a set tag does not win over the release's digest"
+released_initc --set guestImage.digest=sha256:0123 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image@sha256:0123' || fail "a set digest does not win over the release's digest"
+rm -rf "$released"
 if initc | grep -q 'privileged: true'; then
   fail "the init container must not be privileged"
 fi

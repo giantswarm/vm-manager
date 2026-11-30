@@ -224,6 +224,9 @@ type Instance struct {
 	once sync.Once
 	// Pid is what PID returns; 0 (no process to read) unless a test sets it.
 	Pid int
+
+	mu     sync.Mutex
+	reason string
 }
 
 func (i *Instance) Wait() <-chan proc.ExitStatus { return i.exit }
@@ -252,6 +255,23 @@ func (i *Instance) Kill() error {
 	return nil
 }
 
+// ShutdownReason is what Reboot set, "" otherwise.
+func (i *Instance) ShutdownReason() string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.reason
+}
+
+// Reboot ends the process the way QEMU under -no-reboot ends on the
+// guest's reboot: exit 0 after a SHUTDOWN event of reason guest-reset.
+func (i *Instance) Reboot() {
+	i.ev.Add("qemu.guest-reboot")
+	i.mu.Lock()
+	i.reason = qemu.ShutdownGuestReset
+	i.mu.Unlock()
+	i.Exit(0)
+}
+
 // Exit ends the process with code, once.
 func (i *Instance) Exit(code int) {
 	st := proc.ExitStatus{Code: code}
@@ -270,8 +290,17 @@ type TPM struct {
 	// live are the running swtpms by state dir: one process per VM, which
 	// an Attach finds again rather than duplicates.
 	live      map[string]bool
+	configs   []tpm.Config
 	StartErr  error
 	AttachErr error
+}
+
+// Configs are the configurations Start and Attach were called with, in
+// order.
+func (m *TPM) Configs() []tpm.Config {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]tpm.Config(nil), m.configs...)
 }
 
 func (m *TPM) Start(_ context.Context, cfg tpm.Config) (vm.TPMInstance, error) {
@@ -298,6 +327,7 @@ func (m *TPM) Attach(_ context.Context, cfg tpm.Config, _ proc.Handle) (vm.TPMIn
 
 // instance marks cfg's swtpm live; the caller holds m.mu.
 func (m *TPM) instance(cfg tpm.Config) *TPMInstance {
+	m.configs = append(m.configs, cfg)
 	if m.live == nil {
 		m.live = make(map[string]bool)
 	}
@@ -493,13 +523,11 @@ func (m *Networks) Delete(_ context.Context, name string) error {
 }
 
 type Network struct {
-	mu     sync.Mutex
-	ev     *Events
-	spec   network.Spec
-	prefix netip.Prefix
-	leases map[string]netip.Addr
-	// Dialer replaces Dial when set (the ssh test plugs a server in).
-	Dialer   func(ctx context.Context, addr string) (net.Conn, error)
+	mu       sync.Mutex
+	ev       *Events
+	spec     network.Spec
+	prefix   netip.Prefix
+	leases   map[string]netip.Addr
 	IMDSAddr string
 	// Sent and Received are the counters Stats reports; tests set them.
 	Sent, Received atomic.Uint64
@@ -549,7 +577,7 @@ func (n *Network) Attach(_ context.Context, vmID string) (*network.Attachment, e
 		}
 		n.leases[vmID] = ip
 	}
-	return &network.Attachment{VMID: vmID, MAC: macFor(ip), IP: ip, SocketPath: "/run/" + n.spec.Name + "/qemu.sock"}, nil
+	return &network.Attachment{VMID: vmID, MAC: macFor(ip), IP: ip, SocketPath: "/run/" + n.spec.Name + "/" + vmID + ".sock"}, nil
 }
 
 func (n *Network) Detach(vmID string) error {
@@ -563,13 +591,9 @@ func (n *Network) Detach(vmID string) error {
 	return nil
 }
 
-func (n *Network) Dial(ctx context.Context, addr string) (net.Conn, error) {
-	if n.Dialer == nil {
-		return nil, errors.New("fake network: no dialer")
-	}
-	return n.Dialer(ctx, addr)
-}
-
+// ListenIMDS listens on loopback and, like the real network, names the VM
+// behind each connection: the one leased the client address, the port a
+// real guest's frames would have come through.
 func (n *Network) ListenIMDS() (net.Listener, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -578,7 +602,39 @@ func (n *Network) ListenIMDS() (net.Listener, error) {
 	n.mu.Lock()
 	n.IMDSAddr = ln.Addr().String()
 	n.mu.Unlock()
-	return ln, nil
+	return imdsListener{Listener: ln, n: n}, nil
+}
+
+type imdsListener struct {
+	net.Listener
+	n *Network
+}
+
+func (l imdsListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	ap, err := netip.ParseAddrPort(c.RemoteAddr().String())
+	if err != nil {
+		return c, nil
+	}
+	if vmID, ok := l.n.Holder(ap.Addr()); ok {
+		return &network.IMDSConn{Conn: c, VMID: vmID}, nil
+	}
+	return c, nil
+}
+
+// Holder is the VM leased ip.
+func (n *Network) Holder(ip netip.Addr) (string, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for id, a := range n.leases {
+		if a == ip.Unmap() {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 func (n *Network) Forward(_ context.Context, hostAddr, _ string, _ int) (vm.PortForward, error) {
@@ -592,6 +648,32 @@ func (n *Network) Forward(_ context.Context, hostAddr, _ string, _ int) (vm.Port
 func macFor(ip netip.Addr) string {
 	b := ip.As4()
 	return fmt.Sprintf("02:00:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3])
+}
+
+// Vsock is the host's AF_VSOCK: Dialer answers DialVsock (the ssh test
+// plugs a server in), and every dial is recorded.
+type Vsock struct {
+	mu     sync.Mutex
+	Dialer func(ctx context.Context, cid, port uint32) (net.Conn, error)
+	dialed []string
+}
+
+func (v *Vsock) DialVsock(ctx context.Context, cid, port uint32) (net.Conn, error) {
+	v.mu.Lock()
+	v.dialed = append(v.dialed, fmt.Sprintf("vsock/%d:%d", cid, port))
+	dial := v.Dialer
+	v.mu.Unlock()
+	if dial == nil {
+		return nil, errors.New("fake vsock: no dialer")
+	}
+	return dial(ctx, cid, port)
+}
+
+// Dialed lists the dials as vsock/<cid>:<port>, oldest first.
+func (v *Vsock) Dialed() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return slices.Clone(v.dialed)
 }
 
 // Notifier delivers notifications the test injects.
@@ -677,6 +759,7 @@ type Deps struct {
 	Storage  *Storage
 	Networks *Networks
 	Notifier *Notifier
+	Vsock    *Vsock
 }
 
 // NewDeps builds the fakes; storageDir is where Storage keeps its volumes
@@ -691,6 +774,7 @@ func NewDeps(storageDir string, now time.Time) *Deps {
 		Storage:  &Storage{ev: ev, dir: storageDir},
 		Networks: &Networks{ev: ev},
 		Notifier: &Notifier{},
+		Vsock:    &Vsock{},
 	}
 }
 

@@ -9,7 +9,7 @@
 //	State       Meaning                                                    Process
 //	creating    id, CID, key, volume and lease being allocated             none
 //	installing  installer boot (phase A): sysinstall copies the OS         QEMU -kernel UKI, -no-reboot
-//	booting     installed boot (phase B) started, guest not yet ready      QEMU from the target disk
+//	booting     installed boot (phase B) started, guest not yet ready      QEMU from the target disk, -no-reboot
 //	attesting   attestation required and the guest asked for a nonce       same
 //	ready       guest sent READY=1 over vsock                              same
 //	running     process up, READY=1 not received within BootTimeout        same
@@ -32,14 +32,18 @@
 //	running     -> ready        a late READY=1
 //	<live>      -> stopping     Stop, Reboot, Delete
 //	stopping    -> stopped      process exited
+//	<live>      -> booting      phase B exited 0 with SHUTDOWN reason guest-reset (the guest rebooted): the next boot starts as a new process
 //	<live>      -> stopped      process exited 0 on its own (guest poweroff)
 //	<live>      -> failed       process exited non-zero on its own, or phase B failed to start
 //	stopped|failed -> booting   Start (phase B only; a VM that never installed cannot be started)
 //	<any>       -> deleting     Delete; the record disappears when it is done
 //
-// <live> is installing, booting, attesting, ready or running. A reboot from
-// inside the guest is invisible here: only phase A runs with -no-reboot, phase
-// B lets QEMU reset internally and the next READY=1 keeps the VM ready.
+// <live> is installing, booting, attesting, ready or running. Both phases run
+// with -no-reboot: a reboot from inside the guest ends phase B's QEMU and
+// starts a new one, whose start writes the UEFI variable store from the
+// image's certificate again (qemu.Spec.UEFIDB); a reset inside the same
+// process would boot from the store as the guest left it, and the firmware's
+// setup mode lets the guest write db (images/README.md, IPE).
 //
 // Invariant: once Close or Delete has begun for a VM, no process is started
 // for it. Every start (Create, Start, the install-to-boot handoff) holds the
@@ -60,7 +64,9 @@
 //
 // # Attestation
 //
-// The service implements imds.Resolver (lease IP -> instance snapshot),
+// The service gives every network's IMDS handler its own imds.Resolver (the
+// VM the network named for the connection, on that network and at the
+// client address -> instance snapshot; networks may share a CIDR),
 // imds.ReportSink (last systemd-report upload, report.json) and wraps the
 // configured imds.Attestor so that a verified initrd quote sets
 // Attestation.UserDataReleased (imds.ReleasesUserData); the ready-stage quote
@@ -69,20 +75,29 @@
 // run's console shows the guest's TPM calls failing, a firmware vTPM stall
 // that loses the measurements the quote is checked against. Attestation is
 // reset on every installed boot, so user-data is gated again after Start. Without RequireAttestation
-// user-data is released as soon as phase B starts.
+// user-data is released as soon as phase B starts. The boot it was released
+// to consumes it once past Ignition, at its verified ready-stage quote or
+// READY=1, whichever comes first: UserDataConsumedAt is persisted, the copy
+// in memory and the file are dropped, /user-data answers 410, and no later
+// boot gets ignition.firstboot.
 //
 // # State directory
 //
 //	<state>/networks.json          []network.State: specs and leases, restored before VMs
 //	<state>/vms/<id>/vm.json       the VM record, written atomically on every transition
-//	<state>/vms/<id>/user-data     Ignition JSON, served as /user-data
+//	<state>/vms/<id>/user-data     Ignition JSON, served as /user-data until consumed
 //	<state>/vms/<id>/ssh_key       vm-manager's per-VM ed25519 key (Exec)
 //	<state>/vms/<id>/ssh_host_key  the guest's host key, pinned on first Exec
 //	<state>/vms/<id>/ovmf_vars.fd  per-VM copy of the OVMF variable store
 //	<state>/vms/<id>/tpm/          swtpm state, shared by both phases
+//	<state>/vms/<id>/swtpm.log     swtpm's log (swtpm.prev.log the previous run's)
 //	<state>/vms/<id>/console.log   serial console
-//	<state>/vms/<id>/qmp.sock      QMP socket of the running QEMU
+//	<state>/vms/<id>/run/qmp.sock  QMP socket of the running QEMU
 //	<state>/vms/<id>/report.json   last guest report
+//
+// When vm-manager runs as root, the VM's QEMU and swtpm run as a user of
+// their own (VM.UID), which owns only the files they write; isolation.go
+// has the ownership of every path.
 //
 // The target disk is the storage volume vm-<id>. Keep <state> short: unix
 // socket paths below it are limited to qemu.MaxUnixSocketPath bytes.
