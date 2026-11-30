@@ -49,7 +49,13 @@ func assertGuestNetworkSurface(ctx context.Context, t *testing.T, g *guest) {
 	assert.Equal(t, "active", g.sh(ctx, "systemctl is-active sshd-vsock.socket || true"), "systemd-ssh-generator's AF_VSOCK socket")
 	assert.Contains(t, g.sh(ctx, "systemctl show sshd-vsock.socket -p Listen --value"), "vsock::22", "the socket sshd answers on")
 	assert.Equal(t, "masked", g.sh(ctx, "systemctl show sshd-unix-local.socket -p LoadState --value"), "no local AF_UNIX sshd")
-	assert.NotContains(t, g.sh(ctx, "systemctl show sshd@.service -p ExecStart --value"), "ephemeral", "sshd reads no key from a credential")
+	// systemctl show refuses the sshd@.service template; the instance that
+	// serves this very exec_vm session carries the effective ExecStart.
+	sshd := g.sh(ctx, "systemctl list-units --plain --no-legend --state=running 'sshd@*.service' | cut -d' ' -f1 | head -1")
+	require.True(t, strings.HasPrefix(sshd, "sshd@"), "a running sshd@ instance behind sshd-vsock.socket, got %q", sshd)
+	execStart := g.sh(ctx, fmt.Sprintf("systemctl show '%s' -p ExecStart --value", sshd))
+	assert.Contains(t, execStart, "sshd -i", "%s runs sshd in inetd mode", sshd)
+	assert.NotContains(t, execStart, "ephemeral", "%s reads no key from a credential", sshd)
 	// sshd -T prints the effective configuration, keys in sshd_config's
 	// spelling or in lower case depending on the release.
 	config := strings.ToLower(g.sh(ctx, "sshd -T"))
