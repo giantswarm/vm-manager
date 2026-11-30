@@ -79,31 +79,12 @@ func newImageCmd() *cobra.Command {
 		Use:   "image",
 		Short: "Image catalog operations",
 	}
-	cmd.AddCommand(newImagePullCmd(), newImagePushCmd(), newImageGoldenCmd(), newImageEnrollCmd())
+	cmd.AddCommand(newImagePullCmd(), newImagePushCmd(), newImageKeygenCmd(), newImageTrustCmd(), newImageGoldenCmd(), newImageEnrollCmd())
 	return cmd
 }
 
-// imagePullOptions add what the pull requires of the artifact's signature.
-type imagePullOptions struct {
-	imageArtifactOptions
-	allowUnsigned bool
-}
-
-func (o *imagePullOptions) addFlags(f *pflag.FlagSet) {
-	o.imageArtifactOptions.addFlags(f)
-	f.BoolVar(&o.allowUnsigned, "allow-unsigned", envBool("VM_MANAGER_GUEST_IMAGE_ALLOW_UNSIGNED", false), "Accept an artifact without a valid signature of a vm-manager release: a lab's own builds only, since the artifact decides what every VM trusts and what attestation accepts (VM_MANAGER_GUEST_IMAGE_ALLOW_UNSIGNED)")
-}
-
-func (o *imagePullOptions) options() guestimage.Options {
-	opts := o.imageArtifactOptions.options()
-	if !o.allowUnsigned {
-		opts.Verification = &guestimage.Verification{Identity: &guestimage.ReleaseIdentity}
-	}
-	return opts
-}
-
 func newImagePullCmd() *cobra.Command {
-	o := &imagePullOptions{}
+	o := &imageArtifactOptions{}
 	cmd := &cobra.Command{
 		Use:   "pull <reference>",
 		Short: "Fetch a published guest image artifact into the image directory",
@@ -116,11 +97,15 @@ credentials come from the Docker config ($DOCKER_CONFIG/config.json or
 ~/.docker/config.json) when one exists; without one the pull is anonymous.
 
 Before it writes anything, the pull requires a valid signature of the artifact by a
-vm-manager release: cosign keyless, a certificate issued to the CircleCI project of
-giantswarm/vm-manager on a v* tag (and on the tag the reference names, when it names
-one), logged in Sigstore's transparency log. The Sigstore trust root comes from its TUF
-repository (tuf-repo-cdn.sigstore.dev). An unsigned artifact, or one signed by anybody
-else, is refused; --allow-unsigned accepts a lab's own builds.
+signer this binary trusts (` + "`vm-manager image trust`" + `), always:
+- a vm-manager release: cosign keyless, a certificate issued to the CircleCI project of
+  giantswarm/vm-manager on a v* tag (and on the tag the reference names, when it names
+  one), logged in Sigstore's transparency log; the Sigstore trust root comes from its TUF
+  repository (tuf-repo-cdn.sigstore.dev);
+- a local build, signed at push with a build key (` + "`image push --sign-key`" + `), when this
+  binary was built from source to trust that key. A released vm-manager trusts no build
+  key, and no flag or environment variable adds a signer.
+An unsigned artifact, or one signed by anybody else, is refused.
 
 The pod runs this as its init container.`,
 		Args: cobra.ExactArgs(1),
@@ -143,6 +128,7 @@ The pod runs this as its init container.`,
 
 func newImagePushCmd() *cobra.Command {
 	o := &imageArtifactOptions{}
+	var signKey string
 	cmd := &cobra.Command{
 		Use:   "push <reference>",
 		Short: "Publish the image directory as a guest image artifact",
@@ -151,10 +137,22 @@ func newImagePushCmd() *cobra.Command {
 sysupdate tree — nothing else of a build directory) as the OCI artifact
 <registry>/<repository>:<tag>. Registry credentials come from the Docker config
 ($DOCKER_CONFIG/config.json or ~/.docker/config.json). The release pipeline pushes
-one per release; a lab pushes a local build to its own registry.`,
+one per release and signs it with cosign keyless; a lab pushes a local build to its
+own registry and signs it with --sign-key, the build key ` + "`image keygen`" + ` made, which
+only a vm-manager built from source with that key trusts.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			desc, err := guestimage.Push(cmd.Context(), o.dir(), args[0], o.options())
+			opts := o.options()
+			if signKey != "" {
+				data, err := os.ReadFile(signKey) //nolint:gosec // G304: the key the operator names
+				if err != nil {
+					return fmt.Errorf("--sign-key: %w", err)
+				}
+				if opts.SigningKey, err = guestimage.ParseSigningKey(data); err != nil {
+					return fmt.Errorf("--sign-key %s: %w", signKey, err)
+				}
+			}
+			desc, err := guestimage.Push(cmd.Context(), o.dir(), args[0], opts)
 			if err != nil {
 				return err
 			}
@@ -163,6 +161,99 @@ one per release; a lab pushes a local build to its own registry.`,
 		},
 	}
 	o.addFlags(cmd.Flags())
+	cmd.Flags().StringVar(&signKey, "sign-key", envOr("VM_MANAGER_GUEST_IMAGE_SIGNING_KEY", ""), "PEM ECDSA P-256 build key to sign a local build with (`vm-manager image keygen`); the release signs with cosign keyless instead (VM_MANAGER_GUEST_IMAGE_SIGNING_KEY)")
+	return cmd
+}
+
+func newImageKeygenCmd() *cobra.Command {
+	var dir string
+	cmd := &cobra.Command{
+		Use:   "keygen",
+		Short: "Make a build key that signs local guest image builds",
+		Long: `Write a new ECDSA P-256 build key to <dir>/dev-signing.key (PEM PKCS#8, mode 0600)
+and its public key to <dir>/dev-signing.pub. ` + "`image push --sign-key`" + ` signs a local build
+with the key; ` + "`make`" + ` compiles the public key into the vm-manager it builds from source,
+which then accepts what the key signed. A released vm-manager never trusts it. An
+existing key is kept.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			key := filepath.Join(dir, "dev-signing.key")
+			pub := filepath.Join(dir, "dev-signing.pub")
+			if _, err := os.Stat(key); err == nil {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "kept the build key %s\n", key)
+				return nil
+			}
+			keyPEM, pubPEM, err := guestimage.GenerateSigningKey()
+			if err != nil {
+				return err
+			}
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return err
+			}
+			if err := os.WriteFile(key, keyPEM, 0o600); err != nil {
+				return err
+			}
+			if err := os.WriteFile(pub, pubPEM, 0o644); err != nil { //nolint:gosec // G306: a public key
+				return err
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "wrote the build key %s and its public key %s\n", key, pub)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dir, "dir", defaultBuildKeyDir(), "Directory of the build key")
+	return cmd
+}
+
+// defaultBuildKeyDir is $XDG_STATE_HOME/vm-manager, ~/.local/state/vm-manager
+// without it: where `make` looks for the public key it compiles in.
+func defaultBuildKeyDir() string {
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "vm-manager")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "vm-manager"
+	}
+	return filepath.Join(home, ".local", "state", "vm-manager")
+}
+
+func newImageTrustCmd() *cobra.Command {
+	var output string
+	cmd := &cobra.Command{
+		Use:   "trust",
+		Short: "Print whose guest image signatures this vm-manager accepts",
+		Long: `Print the signers ` + "`image pull`" + ` accepts: the release identity always, and the build
+keys this binary was built from source to trust, by fingerprint (the SHA-256 of the
+public key's PKIX DER). A released vm-manager lists no build key. -o json prints
+{"release": "...", "keys": ["<fingerprint>", ...]}.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			trust, err := guestimage.BuildTrust()
+			if err != nil {
+				return err
+			}
+			keys := make([]string, 0, len(trust.Keys))
+			for _, k := range trust.Keys {
+				fp, err := guestimage.Fingerprint(k)
+				if err != nil {
+					return err
+				}
+				keys = append(keys, fp)
+			}
+			if output == "json" {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"release": trust.Release.String(), "keys": keys})
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "release: %s\n", trust.Release)
+			if len(keys) == 0 {
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "build keys: none")
+			}
+			for _, k := range keys {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "build key: %s\n", k)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVarP(&output, "output", "o", "text", "text or json")
 	return cmd
 }
 

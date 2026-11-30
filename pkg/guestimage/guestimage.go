@@ -19,6 +19,7 @@ package guestimage
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,10 +71,14 @@ type Options struct {
 	// registry's TLS certificate besides the system roots (a registry under
 	// a private CA). The registry is always reached over HTTPS.
 	RegistryCAs []string
-	// Verification is what Pull requires of the artifact's signature before
-	// it writes anything; nil accepts an unsigned artifact (a lab's own
-	// builds). Push ignores it.
-	Verification *Verification
+	// SigningKey signs what Push publishes, for a local build: a Sigstore
+	// bundle referrer only a vm-manager built to trust the key accepts
+	// (Trust.Keys). Pull ignores it.
+	SigningKey *ecdsa.PrivateKey
+	// trust replaces BuildTrust in tests; there is no way to set it from
+	// outside the package, so Pull always verifies against what the binary
+	// was built to trust.
+	trust *Trust
 	// Logger receives a line per file; nil means slog.Default().
 	Logger *slog.Logger
 }
@@ -156,6 +161,16 @@ func Push(ctx context.Context, dir, reference string, opts Options) (ocispec.Des
 	if _, err := oras.Copy(ctx, store, tag, repo, tag, copyOpts); err != nil {
 		return ocispec.Descriptor{}, fmt.Errorf("push %s: %w", reference, err)
 	}
+	if opts.SigningKey != nil {
+		if _, err := signArtifact(ctx, repo, manifest, opts.SigningKey); err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		fp, err := Fingerprint(&opts.SigningKey.PublicKey)
+		if err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		log.Info("signed", "digest", manifest.Digest, "key", fp)
+	}
 	return manifest, nil
 }
 
@@ -174,19 +189,23 @@ func Pull(ctx context.Context, reference, dir string, opts Options) (Result, err
 	if err != nil {
 		return Result{}, fmt.Errorf("resolve %s: %w", reference, err)
 	}
-	if v := opts.Verification; v != nil && v.Identity != nil {
-		tag := ""
-		if repo.Reference.ValidateReferenceAsTag() == nil {
-			tag = repo.Reference.Reference
-		}
-		sig, err := verifySignature(ctx, repo, desc, tag, v)
+	trust := opts.trust
+	if trust == nil {
+		built, err := BuildTrust()
 		if err != nil {
-			return Result{}, fmt.Errorf("%s: %w", reference, err)
+			return Result{}, err
 		}
-		log.Info("guest image signature verified", "reference", reference, "digest", desc.Digest, "subject", sig.Subject, "issuer", sig.Issuer, "ref", sig.Ref)
-	} else {
-		log.Warn("guest image signature not checked", "reference", reference, "digest", desc.Digest)
+		trust = &built
 	}
+	signedTag := ""
+	if repo.Reference.ValidateReferenceAsTag() == nil {
+		signedTag = repo.Reference.Reference
+	}
+	sig, err := verifySignature(ctx, repo, desc, signedTag, trust)
+	if err != nil {
+		return Result{}, fmt.Errorf("%s: %w", reference, err)
+	}
+	log.Info("guest image signature verified", "reference", reference, "digest", desc.Digest, "signer", sig.String())
 	files, err := artifactFiles(ctx, repo, desc)
 	if err != nil {
 		return Result{}, fmt.Errorf("%s: %w", reference, err)

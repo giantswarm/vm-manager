@@ -8,6 +8,7 @@ make test-integration # tests tagged `integration`: real QEMU + OVMF + swtpm and
 make lint             # golangci-lint v2 with the pre-commit linters (gosec, goconst, govet)
 make agent            # static guest binary bin/vm-agent (attest, pcrs, version); asserted static with file(1) and ldd(1)
 make image            # mkosi build of the base image into images/build/ (dev keys generated on first use)
+make dev-signing-key  # once per machine: the build key that signs local guest image pushes; `make` compiles its public key into the binaries it builds
 make image-verify     # offline checks of the built artifacts (GPT, UKI sections, expected PCR 11 and 13, hwdb, presets, sysext)
 make e2e              # tests tagged `e2e` on KVM with the built image (go test -tags e2e -count=1 -timeout 45m -v ./e2e/...)
 make serve            # go run . -v serve (SERVE_ARGS="--listen 127.0.0.1:18080" to override)

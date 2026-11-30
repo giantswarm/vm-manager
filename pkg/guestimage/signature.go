@@ -2,12 +2,15 @@ package guestimage
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/sigstore/sigstore-go/pkg/bundle"
@@ -15,6 +18,7 @@ import (
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/tuf"
 	"github.com/sigstore/sigstore-go/pkg/verify"
+	"github.com/sigstore/sigstore/pkg/signature"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/registry"
 )
@@ -82,52 +86,35 @@ func (id Identity) String() string {
 	return s
 }
 
-// Verification is what Pull checks before it writes a file.
-type Verification struct {
-	// Identity is the signer the artifact must carry a valid signature of;
-	// nil verifies nothing (Options.Verification nil means the same).
-	Identity *Identity
-	// TrustedMaterial is the Sigstore trust root (Fulcio CAs, Rekor and CT
-	// log keys, timestamp authorities); nil fetches the public-good
-	// instance's current one through its TUF repository.
-	TrustedMaterial root.TrustedMaterial
-}
-
-// ErrUnverified is a guest image without a valid signature of the required
-// identity.
+// ErrUnverified is a guest image without a valid signature of a signer this
+// vm-manager trusts.
 var ErrUnverified = errors.New("guest image signature not verified")
 
 // Signature describes the signature Pull accepted.
 type Signature struct {
-	// Subject, Issuer and Ref are the signing certificate's.
+	// Subject, Issuer and Ref are the signing certificate's (the release).
 	Subject, Issuer, Ref string
+	// Key is the fingerprint of the build key that signed a local build.
+	Key string
+}
+
+// String names the signer in logs.
+func (s Signature) String() string {
+	if s.Key != "" {
+		return "build key " + s.Key
+	}
+	return fmt.Sprintf("%s (%s, %s)", s.Subject, s.Issuer, s.Ref)
 }
 
 // verifySignature checks that desc, the manifest the reference resolved to,
-// carries a valid signature of v.Identity among its Sigstore bundle
-// referrers. tag is the tag the reference named, "" for a digest.
-func verifySignature(ctx context.Context, repo signatureSource, desc ocispec.Descriptor, tag string, v *Verification) (Signature, error) {
-	id := *v.Identity
-	tm := v.TrustedMaterial
-	if tm == nil {
-		opts := tuf.DefaultOptions()
-		opts.DisableLocalCache = true // nothing to keep on a read-only root file system
-		trusted, err := root.FetchTrustedRootWithOptions(opts)
-		if err != nil {
-			return Signature{}, fmt.Errorf("%w: fetch the Sigstore trust root: %w", ErrUnverified, err)
-		}
-		tm = trusted
-	}
-	verifier, err := verify.NewVerifier(tm,
-		verify.WithSignedCertificateTimestamps(1),
-		verify.WithTransparencyLog(1),
-		verify.WithObserverTimestamps(1))
-	if err != nil {
-		return Signature{}, fmt.Errorf("%w: %w", ErrUnverified, err)
-	}
-	policy, err := signaturePolicy(desc, id)
-	if err != nil {
-		return Signature{}, err
+// carries a valid signature of a signer trust names among its Sigstore
+// bundle referrers: the release identity (a Fulcio certificate), or a build
+// key compiled into this binary (a key hint). tag is the tag the reference
+// named, "" for a digest.
+func verifySignature(ctx context.Context, repo signatureSource, desc ocispec.Descriptor, tag string, trust *Trust) (Signature, error) {
+	digest, err := hex.DecodeString(desc.Digest.Encoded())
+	if err != nil || desc.Digest.Algorithm() != "sha256" {
+		return Signature{}, fmt.Errorf("%w: digest %s is not sha256", ErrUnverified, desc.Digest)
 	}
 	bundles, err := referrerBundles(ctx, repo, desc)
 	if err != nil {
@@ -136,22 +123,126 @@ func verifySignature(ctx context.Context, repo signatureSource, desc ocispec.Des
 	if len(bundles) == 0 {
 		return Signature{}, fmt.Errorf("%w: %s carries no signature", ErrUnverified, desc.Digest)
 	}
+	var release *verify.Verifier
 	var reasons []string
 	for _, b := range bundles {
-		sig, err := verifyBundle(verifier, policy, b.entity, id, tag)
+		var sig Signature
+		hint, err := keyHintOf(b.entity)
+		switch {
+		case err != nil:
+		case hint != "":
+			sig, err = verifyKeyBundle(b.entity, digest, hint, trust.Keys)
+		default:
+			if release == nil {
+				if release, err = releaseVerifier(trust.TrustedMaterial); err != nil {
+					return Signature{}, err
+				}
+			}
+			sig, err = verifyBundle(release, desc, b.entity, trust.Release, tag)
+		}
 		if err == nil {
 			return sig, nil
 		}
 		reasons = append(reasons, fmt.Sprintf("%s: %v", b.digest, err))
 	}
-	return Signature{}, fmt.Errorf("%w: no signature of %s on %s (%s)", ErrUnverified, id, desc.Digest, strings.Join(reasons, "; "))
+	return Signature{}, fmt.Errorf("%w: no signature of %s on %s (%s)", ErrUnverified, trust, desc.Digest, strings.Join(reasons, "; "))
+}
+
+// String names the signers in messages.
+func (t *Trust) String() string {
+	s := "the release identity (" + t.Release.String() + ")"
+	if len(t.Keys) > 0 {
+		s += fmt.Sprintf(" or one of %d build keys", len(t.Keys))
+	}
+	return s
+}
+
+// releaseVerifier verifies the release identity's bundles: Fulcio, SCTs, the
+// transparency log and its timestamps, against tm or the public-good trust
+// root.
+func releaseVerifier(tm root.TrustedMaterial) (*verify.Verifier, error) {
+	if tm == nil {
+		opts := tuf.DefaultOptions()
+		opts.DisableLocalCache = true // nothing to keep on a read-only root file system
+		trusted, err := root.FetchTrustedRootWithOptions(opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: fetch the Sigstore trust root: %w", ErrUnverified, err)
+		}
+		tm = trusted
+	}
+	v, err := verify.NewVerifier(tm,
+		verify.WithSignedCertificateTimestamps(1),
+		verify.WithTransparencyLog(1),
+		verify.WithObserverTimestamps(1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnverified, err)
+	}
+	return v, nil
+}
+
+// keyHintOf is the key hint of a bundle signed with a key; "" for one with
+// a certificate.
+func keyHintOf(entity verify.SignedEntity) (string, error) {
+	vc, err := entity.VerificationContent()
+	if err != nil {
+		return "", err
+	}
+	if vc.Certificate() != nil {
+		return "", nil
+	}
+	if pk := vc.PublicKey(); pk != nil && pk.Hint() != "" {
+		return pk.Hint(), nil
+	}
+	return "", errors.New("neither a certificate nor a key hint")
+}
+
+// verifyKeyBundle verifies a bundle signed with a build key against the
+// keys this binary trusts: the key the hint names, over digest, cosign's
+// signature statement.
+func verifyKeyBundle(entity verify.SignedEntity, digest []byte, hint string, keys []*ecdsa.PublicKey) (Signature, error) {
+	if len(keys) == 0 {
+		return Signature{}, errors.New("signed with a build key, and this vm-manager trusts none: a released vm-manager accepts the release's signature alone")
+	}
+	mapping := make(map[string]*root.ExpiringKey, len(keys))
+	var fingerprint string
+	for _, k := range keys {
+		h, err := keyHint(k)
+		if err != nil {
+			return Signature{}, err
+		}
+		v, err := signature.LoadECDSAVerifier(k, crypto.SHA256)
+		if err != nil {
+			return Signature{}, err
+		}
+		mapping[h] = root.NewExpiringKey(v, time.Time{}, time.Time{})
+		if h == hint {
+			if fingerprint, err = Fingerprint(k); err != nil {
+				return Signature{}, err
+			}
+		}
+	}
+	if fingerprint == "" {
+		return Signature{}, fmt.Errorf("signed with key %s, which this vm-manager does not trust", hint)
+	}
+	verifier, err := verify.NewVerifier(root.NewTrustedPublicKeyMaterialFromMapping(mapping), verify.WithCurrentTime())
+	if err != nil {
+		return Signature{}, err
+	}
+	res, err := verifier.Verify(entity, verify.NewPolicy(verify.WithArtifactDigest("sha256", digest), verify.WithKey()))
+	if err != nil {
+		return Signature{}, err
+	}
+	if res.Statement == nil || res.Statement.GetPredicateType() != SignPredicateType {
+		return Signature{}, fmt.Errorf("not cosign's signature statement (%s)", SignPredicateType)
+	}
+	return Signature{Key: fingerprint}, nil
 }
 
 // signaturePolicy requires a signature over desc's digest by id.
 func signaturePolicy(desc ocispec.Descriptor, id Identity) (verify.PolicyBuilder, error) {
 	digest, err := hex.DecodeString(desc.Digest.Encoded())
 	if err != nil || desc.Digest.Algorithm() != "sha256" {
-		return verify.PolicyBuilder{}, fmt.Errorf("%w: digest %s is not sha256", ErrUnverified, desc.Digest)
+		return verify.PolicyBuilder{}, fmt.Errorf("digest %s is not sha256", desc.Digest)
 	}
 	san, err := verify.NewSANMatcher("", id.Subject.String())
 	if err != nil {
@@ -168,10 +259,14 @@ func signaturePolicy(desc ocispec.Descriptor, id Identity) (verify.PolicyBuilder
 	return verify.NewPolicy(verify.WithArtifactDigest("sha256", digest), verify.WithCertificateIdentity(certID)), nil
 }
 
-// verifyBundle verifies one signed entity against the policy and checks
-// what the policy cannot express: a signature statement (not some other
-// attestation), and a release ref that matches the tag.
-func verifyBundle(verifier *verify.Verifier, policy verify.PolicyBuilder, entity verify.SignedEntity, id Identity, tag string) (Signature, error) {
+// verifyBundle verifies one release bundle against id's policy over desc
+// and checks what the policy cannot express: a signature statement (not some
+// other attestation), and a release ref that matches the tag.
+func verifyBundle(verifier *verify.Verifier, desc ocispec.Descriptor, entity verify.SignedEntity, id Identity, tag string) (Signature, error) {
+	policy, err := signaturePolicy(desc, id)
+	if err != nil {
+		return Signature{}, err
+	}
 	res, err := verifier.Verify(entity, policy)
 	if err != nil {
 		return Signature{}, err

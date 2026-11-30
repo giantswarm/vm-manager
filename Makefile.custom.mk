@@ -92,8 +92,22 @@ lint-e2e: ## golangci-lint of the e2e-tagged package with the linters of make li
 BINARY := vm-manager
 
 .PHONY: build-linux-amd64
-build-linux-amd64: ## Build the static linux/amd64 binary the Dockerfile expects (what CircleCI's go-build attaches).
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X '$(MODULE)/pkg/project.version=$(or $(VERSION),dev)' -X '$(MODULE)/pkg/project.buildTimestamp=$(BUILDTIMESTAMP)' -X '$(MODULE)/pkg/project.gitSHA=$(GITSHA1)'" -o $(BINARY)-linux-amd64 .
+# A build from source trusts this machine's build key, the key that signs its
+# local guest image builds (`make dev-signing-key`; `vm-manager image push
+# --sign-key`): its public key is compiled in when it exists. CI builds never
+# have one (CircleCI's go-build does not run this target, and the release's
+# guest-image job checks `image trust`), so a release trusts its own signature
+# alone.
+DEV_SIGNING_DIR ?= $(or $(XDG_STATE_HOME),$(HOME)/.local/state)/vm-manager
+DEV_SIGNING_PUB := $(DEV_SIGNING_DIR)/dev-signing.pub
+DEV_SIGNING_LDFLAGS = $(if $(wildcard $(DEV_SIGNING_PUB)),-X '$(MODULE)/pkg/guestimage.devSigningKeys=$(shell base64 -w0 $(DEV_SIGNING_PUB))')
+
+.PHONY: dev-signing-key
+dev-signing-key: ## Make this machine's build key for local guest image builds once (DEV_SIGNING_DIR); the binaries `make` builds from then on trust it.
+	go run . image keygen --dir $(DEV_SIGNING_DIR)
+
+build-linux-amd64: ## Build the static linux/amd64 binary the Dockerfile expects (what CircleCI's go-build attaches); a build key of this machine is compiled in (DEV_SIGNING_DIR).
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X '$(MODULE)/pkg/project.version=$(or $(VERSION),dev)' -X '$(MODULE)/pkg/project.buildTimestamp=$(BUILDTIMESTAMP)' -X '$(MODULE)/pkg/project.gitSHA=$(GITSHA1)' $(DEV_SIGNING_LDFLAGS)" -o $(BINARY)-linux-amd64 .
 
 .PHONY: docker-build
 docker-build: build-linux-amd64 ## Build the container image locally (TAG=vm-manager:dev): the binary and the QEMU/swtpm/OVMF runtime.

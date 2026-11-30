@@ -1,27 +1,55 @@
 package cmd
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 
-	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/giantswarm/vm-manager/pkg/guestimage"
 )
 
-func TestImagePullVerification(t *testing.T) {
-	o := &imagePullOptions{}
-	o.addFlags(pflag.NewFlagSet("pull", pflag.ContinueOnError))
-	opts := o.options()
-	require.NotNil(t, opts.Verification, "a pull verifies the release's signature by default")
-	assert.Equal(t, &guestimage.ReleaseIdentity, opts.Verification.Identity)
+// TestImagePullHasNoOptOut: the pull always verifies; no flag accepts an
+// unsigned or unverified artifact, and none reaches a registry over HTTP.
+func TestImagePullHasNoOptOut(t *testing.T) {
+	flags := newImagePullCmd().Flags()
+	for _, name := range []string{"allow-unsigned", "plain-http"} {
+		assert.Nil(t, flags.Lookup(name), "image pull still takes --%s", name)
+	}
+	assert.NotNil(t, flags.Lookup("registry-ca"))
+	assert.NotNil(t, newImagePushCmd().Flags().Lookup("sign-key"))
+}
 
-	o.allowUnsigned = true
-	assert.Nil(t, o.options().Verification, "--allow-unsigned checks nothing")
-
-	t.Setenv("VM_MANAGER_GUEST_IMAGE_ALLOW_UNSIGNED", "true")
-	allow, err := newImagePullCmd().Flags().GetBool("allow-unsigned")
+// TestImageKeygenAndTrust: keygen writes a build key and keeps an existing
+// one; trust lists no build key in a binary built without one.
+func TestImageKeygenAndTrust(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "keys")
+	keygen := newImageKeygenCmd()
+	keygen.SetArgs([]string{"--dir", dir})
+	keygen.SetOut(&bytes.Buffer{})
+	require.NoError(t, keygen.Execute())
+	st, err := os.Stat(filepath.Join(dir, "dev-signing.key"))
 	require.NoError(t, err)
-	assert.True(t, allow, "the environment fallback")
+	assert.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+	first, err := os.ReadFile(filepath.Join(dir, "dev-signing.key")) // #nosec G304 -- the test's own temporary directory
+	require.NoError(t, err)
+
+	again := newImageKeygenCmd()
+	again.SetArgs([]string{"--dir", dir})
+	out := &bytes.Buffer{}
+	again.SetOut(out)
+	require.NoError(t, again.Execute())
+	assert.Contains(t, out.String(), "kept")
+	kept, err := os.ReadFile(filepath.Join(dir, "dev-signing.key")) // #nosec G304 -- the test's own temporary directory
+	require.NoError(t, err)
+	assert.Equal(t, first, kept, "an existing key is kept")
+
+	trust := newImageTrustCmd()
+	trust.SetArgs(nil)
+	out = &bytes.Buffer{}
+	trust.SetOut(out)
+	require.NoError(t, trust.Execute())
+	assert.Contains(t, out.String(), "build keys: none")
+	assert.Contains(t, out.String(), "https://oidc.circleci.com")
 }

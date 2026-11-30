@@ -79,14 +79,14 @@ guestImage:
     configMap: ""
     # -- Its key.
     key: ca.crt
-  # -- Accept a guest image without a valid signature of a vm-manager
-  # release. The artifact decides what every VM trusts (the UEFI db
+  # The init container always verifies the artifact's signature before it
+  # writes anything: the artifact decides what every VM trusts (the UEFI db
   # certificate, the IPE policy, the sysexts) and what attestation accepts
-  # (the golden PCR values), so the init container refuses one the release
-  # did not sign: cosign keyless by the CircleCI project of
-  # giantswarm/vm-manager, on the tag it pulls. On for a lab's own builds
-  # only.
-  allowUnsigned: false
+  # (the golden PCR values). A released vm-manager accepts its release's
+  # signature alone (cosign keyless by the CircleCI project of
+  # giantswarm/vm-manager, on the tag it pulls); a vm-manager built from
+  # source also accepts the build keys it was built to trust, which is how a
+  # lab boots its own builds. No value accepts an unsigned artifact.
   # -- Secret of type kubernetes.io/dockerconfigjson with the registry's
   # credentials, for a private mirror; empty pulls anonymously.
   pullSecret: ""
