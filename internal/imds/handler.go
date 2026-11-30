@@ -25,10 +25,10 @@ const (
 	// maxJSONBody bounds /attest/quote (event logs).
 	maxJSONBody = 8 << 20
 	// MaxReportBody bounds one /report upload of a guest. A Kubernetes
-	// node's systemd-report passes 1 MiB at boot and grows with its pods;
-	// the per-VM series limit, not this bound, caps what reaches the
-	// metrics. A larger upload is refused with 413 and counted
-	// (ReportRejecter).
+	// node's systemd-report passes 1 MiB at boot and grows with its pods.
+	// What reaches the metrics is capped by the per-VM series limit and the
+	// bounds on each entry (internal/metrics), not by this. A larger upload
+	// is refused with 413 and counted (ReportRejecter).
 	MaxReportBody = 8 << 20
 
 	// userDataGatedBody is the one-line reason sent with the 503 while

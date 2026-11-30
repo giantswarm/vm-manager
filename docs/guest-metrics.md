@@ -34,7 +34,10 @@ contract for that path; `internal/metrics` documents the mapping in detail.
   - At most 1,000 series per VM are kept from one upload, the first ones in report order; the
     rest are counted in `vm_guest_report_series_dropped_total{vm,reason="limit"}`. Entries whose
     value cannot be represented (null, arrays, objects) and duplicates are dropped and counted
-    with `reason="unsupported"` and `reason="duplicate"`. Label values are bounded in length.
+    with `reason="unsupported"` and `reason="duplicate"`. An entry whose family name is over
+    128 bytes, that has more than 8 fields or a field name over 64 bytes is dropped and counted
+    with `reason="oversized"`; label values are cut at 128 bytes. A VM's series are therefore
+    bounded in number and size, whatever the size of its upload.
   - `--metrics-guest-series-limit` (chart `metrics.guestSeriesLimit`) lowers the 1,000; nothing
     raises it.
 - **Outlive its VM.** `delete_vm` removes the VM's guest series and counters.
@@ -43,6 +46,6 @@ contract for that path; `internal/metrics` documents the mapping in detail.
 
 `vm_guest_report_age_seconds{vm}` says how stale a guest's data is, `vm_guest_report_series{vm}`
 how many series its last upload exported. A rising `vm_guest_reports_rejected_total` or
-`vm_guest_report_series_dropped_total{reason=~"limit|reserved"}` is a node sending more, or other,
+`vm_guest_report_series_dropped_total{reason=~"limit|reserved|oversized"}` is a node sending more, or other,
 than a stock image does. `get_vm_metrics` is the per-VM summary; `GET /api/v1/vms/{id}/report` is
 the raw last upload.

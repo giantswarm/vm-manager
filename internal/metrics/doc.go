@@ -50,6 +50,8 @@
 // ceiling), the rest are counted in
 // vm_guest_report_series_dropped_total{reason="limit"}. Entries whose value
 // cannot be represented (null, arrays, objects) and duplicate series within
-// one report are dropped and counted with reason unsupported and duplicate.
+// one report are dropped and counted with reason unsupported and duplicate,
+// and an entry whose name (over 128 bytes), number of fields (over 8) or a
+// field's name (over 64 bytes) is beyond its bound with reason oversized.
 // Series of a deleted VM are removed with Registry.ForgetVM.
 package metrics

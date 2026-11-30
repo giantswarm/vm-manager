@@ -32,9 +32,12 @@ const (
 	// dropReserved is a guest family whose name is one of the collector's
 	// own series (reservedNames): a guest never writes those.
 	dropReserved = "reserved"
+	// dropOversized is an entry beyond a bound on its name, its number of
+	// fields or a field's name (oversized).
+	dropOversized = "oversized"
 )
 
-var dropReasons = []string{dropLimit, dropUnsupported, dropDuplicate, dropReserved}
+var dropReasons = []string{dropLimit, dropUnsupported, dropDuplicate, dropReserved, dropOversized}
 
 // rejectReasons are the reasons of vm_guest_reports_rejected_total, the
 // uploads the IMDS refused before they reached the collector.
@@ -106,7 +109,7 @@ func newGuestCollector(max int, now func() time.Time, log *slog.Logger) *guestCo
 		seriesDesc: prometheus.NewDesc(nameReportSeries,
 			"Series exported from the VM's last systemd-report upload.", vmLabel, nil),
 		droppedDesc: prometheus.NewDesc(nameSeriesDropped,
-			"Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate, reserved (a name of vm-manager's own series).",
+			"Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate, reserved (a name of vm-manager's own series), oversized (name or fields beyond their bounds).",
 			[]string{labelVM, "reason"}, nil),
 		uploadsDesc: prometheus.NewDesc(nameReports,
 			"systemd-report uploads received from the VM.", vmLabel, nil),
@@ -137,6 +140,10 @@ func (g *guestCollector) store(vmID string, raw json.RawMessage) error {
 	}
 	seen := make(map[string]struct{}, len(r.Metrics))
 	for _, e := range r.Metrics {
+		if oversized(e) {
+			rep.dropped[dropOversized]++
+			continue
+		}
 		s, ok := convert(e)
 		switch {
 		case !ok:

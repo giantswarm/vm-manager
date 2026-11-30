@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -99,10 +100,11 @@ vm_guest_report_age_seconds{vm="vm1"} 30
 # HELP vm_guest_report_series Series exported from the VM's last systemd-report upload.
 # TYPE vm_guest_report_series gauge
 vm_guest_report_series{vm="vm1"} 137
-# HELP vm_guest_report_series_dropped_total Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate, reserved (a name of vm-manager's own series).
+# HELP vm_guest_report_series_dropped_total Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate, reserved (a name of vm-manager's own series), oversized (name or fields beyond their bounds).
 # TYPE vm_guest_report_series_dropped_total counter
 vm_guest_report_series_dropped_total{reason="duplicate",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="limit",vm="vm1"} 0
+vm_guest_report_series_dropped_total{reason="oversized",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="reserved",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="unsupported",vm="vm1"} 0
 # HELP vm_guest_reports_total systemd-report uploads received from the VM.
@@ -133,10 +135,11 @@ func TestGuestCardinalityCap(t *testing.T) {
 # HELP vm_guest_report_series Series exported from the VM's last systemd-report upload.
 # TYPE vm_guest_report_series gauge
 vm_guest_report_series{vm="vm1"} 10
-# HELP vm_guest_report_series_dropped_total Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate, reserved (a name of vm-manager's own series).
+# HELP vm_guest_report_series_dropped_total Report entries not exported, by reason: limit (per-VM series cap), unsupported (value type), duplicate, reserved (a name of vm-manager's own series), oversized (name or fields beyond their bounds).
 # TYPE vm_guest_report_series_dropped_total counter
 vm_guest_report_series_dropped_total{reason="duplicate",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="limit",vm="vm1"} 254
+vm_guest_report_series_dropped_total{reason="oversized",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="reserved",vm="vm1"} 0
 vm_guest_report_series_dropped_total{reason="unsupported",vm="vm1"} 0
 # HELP vm_guest_reports_total systemd-report uploads received from the VM.
@@ -149,6 +152,39 @@ vm_guest_reports_total{vm="vm1"} 2
 	m, ok := r.VM("vm1")
 	assert.False(t, ok, "no source, no VM summary")
 	assert.Nil(t, m.Guest)
+}
+
+// TestGuestOversizedEntries drops an entry beyond a bound on its name, its
+// number of fields or a field's name whole and counts it; entries at the
+// bounds are exported.
+func TestGuestOversizedEntries(t *testing.T) {
+	r, _ := newTestRegistry(t, Options{})
+	fields := func(n, keyLen int) map[string]any {
+		m := make(map[string]any, n)
+		for i := range n {
+			m[fmt.Sprintf("%s%02d", strings.Repeat("k", keyLen-2), i)] = "v"
+		}
+		return m
+	}
+	const prefix = "org.example."
+	name := func(n int) string { return prefix + strings.Repeat("a", n-len(prefix)) }
+	report, err := json.Marshal(Report{Metrics: []Entry{
+		{Name: name(maxFamilyNameBytes), Value: 1},
+		{Name: "org.example.Fields", Object: "at", Fields: fields(maxEntryFields, maxFieldNameBytes), Value: 1},
+		{Name: name(maxFamilyNameBytes + 1), Value: 1},
+		{Name: "org.example.Fields", Object: "many", Fields: fields(maxEntryFields+1, 8), Value: 1},
+		{Name: "org.example.Fields", Object: "long", Fields: fields(1, maxFieldNameBytes+1), Value: 1},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, r.StoreReport(context.Background(), "vm1", report))
+	fams := gather(t, r)
+	assert.Len(t, fams["vm_guest_org_example_"+strings.Repeat("a", maxFamilyNameBytes-len(prefix))].GetMetric(), 1, "a name at the bound is exported")
+	assert.Len(t, fams["vm_guest_org_example_fields"].GetMetric(), 1, "only the entry at the field bounds is exported")
+	dropped := map[string]float64{}
+	for _, m := range fams["vm_guest_report_series_dropped_total"].GetMetric() {
+		dropped[labelsOf(m)["reason"]] = m.GetCounter().GetValue()
+	}
+	assert.Equal(t, float64(3), dropped[dropOversized], "the entries beyond a bound are dropped whole and counted")
 }
 
 func TestGuestUnsupportedDuplicateAndForget(t *testing.T) {
@@ -171,7 +207,7 @@ func TestGuestUnsupportedDuplicateAndForget(t *testing.T) {
 	for _, m := range fams["vm_guest_report_series_dropped_total"].GetMetric() {
 		dropped[labelsOf(m)["reason"]] = m.GetCounter().GetValue()
 	}
-	assert.Equal(t, map[string]float64{"duplicate": 1, "unsupported": 2, "limit": 0, "reserved": 0}, dropped)
+	assert.Equal(t, map[string]float64{"duplicate": 1, "unsupported": 2, "limit": 0, "reserved": 0, "oversized": 0}, dropped)
 
 	require.Error(t, r.StoreReport(context.Background(), "vm1", json.RawMessage(`nope`)), "an unparseable upload is reported")
 	assert.Len(t, gather(t, r)["vm_guest_org_example_gauge"].GetMetric(), 1, "and keeps the previous report")
