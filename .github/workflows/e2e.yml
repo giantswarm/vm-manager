@@ -174,17 +174,17 @@ jobs:
         id: vsock
         run: sed -n 's/^ARG VHOST_DEVICE_VSOCK_VERSION=/version=/p' Dockerfile >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: vsock-cache
-        with:
-          path: ~/.cargo/bin/vhost-device-vsock
-          key: vhost-device-vsock-${{ runner.os }}-${{ runner.arch }}-${{ steps.vsock.outputs.version }}
-      - name: Install the vsock backend
-        if: steps.vsock-cache.outputs.cache-hit != 'true'
+      - name: Install the vsock backend, patched for half-close (experiment)
         env:
           VERSION: ${{ steps.vsock.outputs.version }}
-        run: cargo install vhost-device-vsock --version "$VERSION" --locked
-
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          curl -sSfL -o "$work/c.crate" "https://static.crates.io/crates/vhost-device-vsock/vhost-device-vsock-${VERSION}.crate"
+          want=$(curl -sSf https://index.crates.io/vh/os/vhost-device-vsock | python3 -c "import json,sys; v=sys.argv[1]; print([json.loads(l)['cksum'] for l in sys.stdin if json.loads(l)['vers']==v][0])" "$VERSION")
+          echo "$want  $work/c.crate" | sha256sum -c -
+          tar -xzf "$work/c.crate" -C "$work"
+          (cd "$work/vhost-device-vsock-${VERSION}" && patch -p1 < "$GITHUB_WORKSPACE/hack/vhost-device-vsock-halfclose.patch" && cargo install --path . --locked)
       - name: Enable KVM for the runner user
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -294,16 +294,10 @@ jobs:
           VM_MANAGER_E2E_KEEP: "1"
           TMPDIR: ${{ env.E2E_ROOT }}
         run: |
-          # Throwaway experiment: guest speed with the memfd memory backend,
-          # the runner's shmem THP setting against madvise'd THP.
-          grep -H . /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/shmem_enabled /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/shmem_enabled || true
+          # Throwaway experiment: the half-close patched backend.
           t0=$(date +%s)
-          go test -tags e2e -count=1 -timeout 15m -v -run 'TestInstallBoot$' ./e2e/ 2>&1 | tee "$E2E_ROOT/e2e-default.log" | grep -E -- '^(--- |ok|FAIL|PASS)|_seconds=' || true
-          echo "default shmem THP: $(( $(date +%s) - t0 )) s"
-          echo advise | sudo tee /sys/kernel/mm/transparent_hugepage/shmem_enabled
-          t0=$(date +%s)
-          go test -tags e2e -count=1 -timeout 15m -v -run 'TestInstallBoot$' ./e2e/ 2>&1 | tee "$E2E_ROOT/e2e.log" | grep -E -- '^(--- |ok|FAIL|PASS)|_seconds=' || true
-          echo "shmem THP advise: $(( $(date +%s) - t0 )) s"
+          go test -tags e2e -count=1 -timeout 15m -v -run 'TestInstallBoot$|TestRestart$' ./e2e/ 2>&1 | tee "$E2E_ROOT/e2e.log" | grep -E -- '^(--- |ok|FAIL|PASS)|_seconds=' || true
+          echo "patched backend: $(( $(date +%s) - t0 )) s"
 
       - name: Job summary (results, boot-time budgets)
         if: always()

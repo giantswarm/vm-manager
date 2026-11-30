@@ -1,0 +1,82 @@
+diff -ru src-orig/src/vhu_vsock_thread.rs src-patched/src/vhu_vsock_thread.rs
+--- src-orig/src/vhu_vsock_thread.rs	2006-07-24 03:21:28.000000000 +0200
++++ src-patched/src/vhu_vsock_thread.rs	2026-11-30 23:29:59.331505041 +0100
+@@ -450,6 +450,9 @@
+                                 {
+                                     error!("Failed to disable EPOLLOUT");
+                                 }
++                                // The peer shut down its send direction: the
++                                // host application reads EOF now.
++                                conn.shutdown_stream_write();
+                             }
+                             self.thread_backend
+                                 .backend_rxq
+diff -ru src-orig/src/vsock_conn.rs src-patched/src/vsock_conn.rs
+--- src-orig/src/vsock_conn.rs	2006-07-24 03:21:28.000000000 +0200
++++ src-patched/src/vsock_conn.rs	2026-11-30 23:30:17.151261671 +0100
+@@ -54,6 +54,12 @@
+     pub tx_buf: LocalTxBuf,
+     /// Local tx buffer size
+     tx_buffer_size: u32,
++    /// The peer shut down its send direction (VSOCK_OP_SHUTDOWN with
++    /// VSOCK_FLAGS_SHUTDOWN_SEND): once tx_buf is flushed, the write half of
++    /// the host-side stream is shut down so the host application reads EOF.
++    pub peer_shut_send: bool,
++    /// The write half of the host-side stream is shut down.
++    stream_write_shut: bool,
+ }
+ 
+ impl<S: AsRawFd + ReadVolatile + Write + WriteVolatile + IsHybridVsock> VsockConnection<S> {
+@@ -84,6 +90,8 @@
+             epoll_fd,
+             tx_buf: LocalTxBuf::new(tx_buffer_size),
+             tx_buffer_size,
++            peer_shut_send: false,
++            stream_write_shut: false,
+         }
+     }
+ 
+@@ -118,6 +126,8 @@
+             epoll_fd,
+             tx_buf: LocalTxBuf::new(tx_buffer_size),
+             tx_buffer_size,
++            peer_shut_send: false,
++            stream_write_shut: false,
+         }
+     }
+ 
+@@ -288,6 +298,10 @@
+                 let recv_off = pkt.flags() & VSOCK_FLAGS_SHUTDOWN_RCV != 0;
+                 let send_off = pkt.flags() & VSOCK_FLAGS_SHUTDOWN_SEND != 0;
+ 
++                if send_off {
++                    self.peer_shut_send = true;
++                    self.shutdown_stream_write();
++                }
+                 if recv_off && send_off && self.tx_buf.is_empty() {
+                     self.rx_queue.enqueue(RxOps::Reset);
+                 }
+@@ -298,6 +312,23 @@
+         Ok(())
+     }
+ 
++    /// Shut down the write half of the host-side stream once the peer has
++    /// shut down its send direction and everything it sent is written, so
++    /// the host application reads EOF and can still send to the peer.
++    pub fn shutdown_stream_write(&mut self) {
++        if !self.peer_shut_send || self.stream_write_shut || !self.tx_buf.is_empty() {
++            return;
++        }
++        self.stream_write_shut = true;
++        // SAFETY: the fd belongs to self.stream, which outlives the call.
++        if unsafe { libc::shutdown(self.stream.as_raw_fd(), libc::SHUT_WR) } != 0 {
++            log::debug!(
++                "shutdown(SHUT_WR) of the host-side stream: {}",
++                std::io::Error::last_os_error()
++            );
++        }
++    }
++
+     /// Write data to the host-side stream.
+     ///
+     /// Returns:
