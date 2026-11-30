@@ -5,8 +5,10 @@ package e2e
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"strings"
 	"testing"
@@ -146,6 +148,21 @@ type csrList struct {
 	} `json:"items"`
 }
 
+// parseCSR decodes a CertificateSigningRequest's spec.request (base64 of a
+// PEM CERTIFICATE REQUEST) and checks its signature.
+func parseCSR(t *testing.T, request string) *x509.CertificateRequest {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(request)
+	require.NoError(t, err)
+	block, _ := pem.Decode(raw)
+	require.NotNil(t, block, "a PEM block in the CSR")
+	require.Equal(t, "CERTIFICATE REQUEST", block.Type)
+	req, err := x509.ParseCertificateRequest(block.Bytes)
+	require.NoError(t, err)
+	require.NoError(t, req.CheckSignature(), "the CSR is signed by its own key")
+	return req
+}
+
 // approveServingCSR approves the kubelet serving certificate the node asked
 // for (serverTLSBootstrap): only a kubernetes.io/kubelet-serving request by
 // system:node:<node> whose subject alternative names are the node's name and
@@ -163,11 +180,15 @@ func approveServingCSR(ctx context.Context, t *testing.T, cp, node *guest, name,
 			if csr.Spec.SignerName != "kubernetes.io/kubelet-serving" || csr.Spec.Username != "system:node:"+name || len(csr.Status.Conditions) > 0 {
 				continue
 			}
-			sans := cp.sh(ctx, "echo "+csr.Spec.Request+" | base64 -d | openssl req -noout -ext subjectAltName")
-			require.Contains(t, sans, "DNS:"+name, "CSR %s of %s names the node", csr.Metadata.Name, name)
-			require.Contains(t, sans, "IP Address:"+ip, "CSR %s of %s names the node's address", csr.Metadata.Name, name)
+			req := parseCSR(t, csr.Spec.Request)
+			require.Equal(t, "system:node:"+name, req.Subject.CommonName, "CSR %s of %s names the node as its subject", csr.Metadata.Name, name)
+			require.Equal(t, []string{name}, req.DNSNames, "CSR %s of %s names the node and no other host", csr.Metadata.Name, name)
+			require.Len(t, req.IPAddresses, 1, "CSR %s of %s names one address", csr.Metadata.Name, name)
+			require.Equal(t, ip, req.IPAddresses[0].String(), "CSR %s of %s names the node's address", csr.Metadata.Name, name)
+			require.Empty(t, req.URIs, "CSR %s of %s names no URI", csr.Metadata.Name, name)
+			require.Empty(t, req.EmailAddresses, "CSR %s of %s names no email address", csr.Metadata.Name, name)
 			cp.sh(ctx, kubectlInGuest+" certificate approve "+csr.Metadata.Name)
-			t.Logf("approved kubelet serving CSR %s of %s: %s", csr.Metadata.Name, name, strings.Join(strings.Fields(sans), " "))
+			t.Logf("approved kubelet serving CSR %s of %s: DNS %v, IP %v", csr.Metadata.Name, name, req.DNSNames, req.IPAddresses)
 			// The kubelet fetches the certificate and serves with it.
 			require.Eventually(t, func() bool {
 				res, err := node.run(ctx, "curl -s -o /dev/null -w '%{http_code}' --cacert /etc/kubernetes/pki/ca.crt https://"+ip+":10250/healthz")
