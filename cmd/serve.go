@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/giantswarm/mcp-toolkit/tracing"
+	"github.com/giantswarm/mcp-toolkit/telemetry/tracing"
 	"github.com/spf13/cobra"
 
 	"github.com/giantswarm/vm-manager/internal/api"

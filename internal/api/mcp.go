@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/giantswarm/mcp-toolkit/brand"
-	"github.com/giantswarm/mcp-toolkit/tooldesc"
+	brandmcpgo "github.com/giantswarm/mcp-toolkit/brand/mcpgo"
+	tooldescmcpgo "github.com/giantswarm/mcp-toolkit/tooldesc/mcpgo"
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 
@@ -125,7 +125,7 @@ var (
 // mcp-toolkit's docs/conventions.md.
 func newTool(name, summary, details string, h hints, args ...mcp.ToolOption) mcp.Tool {
 	opts := append([]mcp.ToolOption{
-		tooldesc.Describe(summary, details),
+		tooldescmcpgo.Describe(summary, details),
 		mcp.WithReadOnlyHintAnnotation(h.readOnly),
 		mcp.WithDestructiveHintAnnotation(h.destructive),
 		mcp.WithIdempotentHintAnnotation(h.idempotent),
@@ -157,7 +157,7 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 	opts := append(tracingOptions(),
 		mcpserver.WithToolCapabilities(false),
 		mcpserver.WithInstructions(fmt.Sprintf(instructionsFormat, svc.defaultNetwork())),
-		brand.WithGiantSwarmIcon(),
+		brandmcpgo.WithGiantSwarmIcon(),
 	)
 	s := mcpserver.NewMCPServer("vm-manager", build.Version, opts...)
 	t := &tools{svc: svc, build: build}
