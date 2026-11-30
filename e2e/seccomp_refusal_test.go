@@ -35,7 +35,11 @@ func TestSeccompVsockRefused(t *testing.T) {
 	}
 	flags = slices.Delete(flags, i-1, i+1)
 	args := append([]string{"run", "--rm", "--network", "none", "--tmpfs", isolationStateDir, "--tmpfs", "/tmp"}, flags...)
+	// The options are complete, the suite's identity provider among them, so
+	// the vsock probe is what refuses the start.
+	args = append(args, "-v", idp(t).CAFile+":"+isolationIdPCA+":ro")
 	args = append(args, ref, "serve", "--listen", "127.0.0.1:0", "--launcher", "process", "--state-dir", isolationStateDir)
+	args = append(args, authFlags(t, "http://127.0.0.1:8080", isolationIdPCA)...)
 	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput() // #nosec G204 -- arguments built above
 	if err == nil {
 		t.Fatalf("vm-manager served under a filter that refuses vsock:\n%s", out)
