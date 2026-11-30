@@ -46,27 +46,26 @@ const (
 
 // Tool argument names; the create bodies in vm.go use the same names.
 const (
-	argID                 = "id"
-	argRef                = "ref"
-	argName               = "name"
-	argCIDR               = "cidr"
-	argDNSSearchDomain    = "dns_search_domain"
-	argLines              = "lines"
-	argImage              = "image"
-	argKubernetesVersion  = "kubernetes_version"
-	argCNIVersion         = "cni_version"
-	argCPUs               = "cpus"
-	argMemoryMiB          = "memory_mib"
-	argDiskGiB            = "disk_gib"
-	argNetwork            = "network"
-	argUserData           = "user_data"
-	argHostname           = "hostname"
-	argMetadata           = "metadata"
-	argRequireAttestation = "require_attestation"
-	argLayerCertificates  = "layer_certificates"
-	argWaitFor            = "wait_for"
-	argCommand            = "command"
-	argPort               = "port"
+	argID                = "id"
+	argRef               = "ref"
+	argName              = "name"
+	argCIDR              = "cidr"
+	argDNSSearchDomain   = "dns_search_domain"
+	argLines             = "lines"
+	argImage             = "image"
+	argKubernetesVersion = "kubernetes_version"
+	argCNIVersion        = "cni_version"
+	argCPUs              = "cpus"
+	argMemoryMiB         = "memory_mib"
+	argDiskGiB           = "disk_gib"
+	argNetwork           = "network"
+	argUserData          = "user_data"
+	argHostname          = "hostname"
+	argMetadata          = "metadata"
+	argLayerCertificates = "layer_certificates"
+	argWaitFor           = "wait_for"
+	argCommand           = "command"
+	argPort              = "port"
 )
 
 // ToolNames lists every tool the MCP server registers, in registration order:
@@ -106,7 +105,7 @@ func (s Services) defaultNetwork() string {
 // instructionsFormat takes the default network's name.
 const instructionsFormat = `Provision cloud-provider-like virtual machines on this KVM host: an instance metadata service (IMDS), a vTPM with measured boot, an immutable mkosi-built OS and Kubernetes as a sysext layer, so the VMs can be handed to the CAPI based cluster-manager. Call get_host first: it reports whether the host can run VMs (ready) and, if not, which prerequisites are missing — nothing else can succeed until they are met.
 
-Lifecycle: list_images shows the bootable images and get_image the Kubernetes and CNI sysext versions one offers. A VM needs a network: call create_network, or use the network named %[1]q that the server creates at startup (see list_networks), then create_vm; a VM with user_data needs a network of your own, since the %[1]s network, shared by every caller's VMs, refuses user_data. create_vm installs the image onto a fresh disk (state installing), reboots into it (booting), attests from the initrd when require_attestation is set (attesting) and is ready once the guest's service manager sent READY=1; running means the process is up but READY never arrived within the boot timeout. wait_for chooses how long create_vm blocks: none returns at once and you poll get_vm; installed, attested or ready block until that milestone (a timeout error still leaves the VM running). user_data is CAPI's bootstrap Secret as Ignition JSON; the IMDS releases it to the guest only after a verified attestation quote from the initrd (right after the installed boot starts when require_attestation is false), so a VM created without user_data boots the bare OS. get_vm reports state, IP, attestation and the last error; get_vm_console shows the serial console when something goes wrong; exec_vm runs a command as root over ssh on the VM's vsock; forward_port exposes a guest port such as 6443 on a loopback address of the host. stop_vm, start_vm and reboot_vm move a VM between stopped and running; delete_vm removes the VM with its disk, and delete_network succeeds only once no VM is attached.`
+Lifecycle: list_images shows the bootable images and get_image the Kubernetes and CNI sysext versions one offers. A VM needs a network: call create_network, or use the network named %[1]q that the server creates at startup (see list_networks), then create_vm; a VM with user_data needs a network of your own, since the %[1]s network, shared by every caller's VMs, refuses user_data. create_vm installs the image onto a fresh disk (state installing), reboots into it (booting), attests from the initrd (attesting) and is ready once the guest's ready-stage quote verified and its service manager sent READY=1; a rejected quote, or a boot that reaches READY=1 or the boot timeout without a verified ready quote, is killed and failed with the reason in lastError; running means the boot attested but READY never arrived within the boot timeout. wait_for chooses how long create_vm blocks: none returns at once and you poll get_vm; installed, attested or ready block until that milestone (a timeout error still leaves the VM running). user_data is CAPI's bootstrap Secret as Ignition JSON; the IMDS releases it to the guest only after a verified attestation quote from the initrd, so a VM created without user_data boots the bare OS. get_vm reports state, IP, attestation and the last error; get_vm_console shows the serial console when something goes wrong; exec_vm runs a command as root over ssh on the VM's vsock; forward_port exposes a guest port such as 6443 on a loopback address of the host. stop_vm, start_vm and reboot_vm move a VM between stopped and running; delete_vm removes the VM with its disk, and delete_network succeeds only once no VM is attached.`
 
 // hints are the four MCP tool annotations.
 type hints struct{ readOnly, destructive, idempotent, openWorld bool }
@@ -208,7 +207,7 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 			"Every series is also on the Prometheus /metrics endpoint; the full upload is REST-only at raw_report_url.",
 		hintRead, idArg), t.getVMMetrics)
 	s.AddTool(newTool(ToolGetVMAttestation,
-		"Return the attestation of a VM's current boot: whether required, whether user-data was released, and the quote verdicts.",
+		"Return the attestation of a VM's current boot: whether user-data was released, and the quote verdicts.",
 		"The initrd quote gates user-data; the ready quote includes PCR 13. Reset on every installed boot.",
 		hintRead, idArg), t.getVMAttestation)
 
@@ -243,7 +242,6 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 		mcp.WithString(argUserData, mcp.Description("CAPI bootstrap data as Ignition JSON, served at /user-data after attestation, deleted once the first boot is past Ignition; omit for the bare OS")),
 		mcp.WithString(argHostname, mcp.Description("Guest hostname, default: the name")),
 		mcp.WithObject(argMetadata, mcp.Description("String key/value pairs served as /metadata/<key>"), mcp.AdditionalProperties(map[string]any{"type": "string"})),
-		mcp.WithBoolean(argRequireAttestation, mcp.Description("Release user-data only after a verified initrd quote, default true; false releases it as soon as the installed boot starts")),
 		mcp.WithArray(argLayerCertificates, mcp.Description(fmt.Sprintf("Installation layer certificates, PEM X.509, at most %d; served in order as /layer-certificates, which the ready attestation must measure exactly", layercert.MaxCertificates)), mcp.WithStringItems()),
 		mcp.WithString(argWaitFor, mcp.Description("Milestone to block on: none, installed, attested or ready (default)"), mcp.Enum(string(vm.WaitNone), string(vm.WaitInstalled), string(vm.WaitAttested), string(vm.WaitReady))),
 	), t.createVM)

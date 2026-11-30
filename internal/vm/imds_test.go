@@ -94,7 +94,7 @@ func TestIMDSScopedToNetwork(t *testing.T) {
 	create := func(name, net, userData string) *vm.VM {
 		t.Helper()
 		s := h.spec(name)
-		s.Network, s.UserData, s.RequireAttestation = net, []byte(userData), true
+		s.Network, s.UserData = net, []byte(userData)
 		v, err := h.svc.Create(h.ctx, s)
 		require.NoError(t, err)
 		return v
@@ -120,22 +120,8 @@ func TestIMDSScopedToNetwork(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, code, "gated until each VM's own initrd quote verifies")
 	}
 
-	// A nonce issued on one network is not accepted on the other, and the
-	// rejected quote lands on the VM of the network it arrived on.
 	redNonce := onRed.nonce()
-	code, res := onBlue.quote(imds.StageInitrd, redNonce)
-	assert.Equal(t, http.StatusForbidden, code)
-	assert.False(t, res.Verified)
-	assert.Equal(t, "unknown or expired nonce", res.Message)
-	att, err := h.svc.Attestation(red.ID)
-	require.NoError(t, err)
-	assert.Nil(t, att.Initrd, "a quote from the blue network never reaches the red VM's record")
-	att, err = h.svc.Attestation(blue.ID)
-	require.NoError(t, err)
-	require.NotNil(t, att.Initrd, "the blue VM's own record has the rejection")
-	assert.False(t, att.Initrd.Verified)
-
-	code, res = onBlue.quote(imds.StageInitrd, onBlue.nonce())
+	code, res := onBlue.quote(imds.StageInitrd, onBlue.nonce())
 	assert.Equal(t, http.StatusOK, code)
 	assert.True(t, res.UserDataReleased)
 	code, userData := onBlue.get("/user-data")
@@ -172,20 +158,36 @@ func TestIMDSScopedToNetwork(t *testing.T) {
 	inst, ok := h.lookup(netip.MustParseAddr(green.IP))
 	require.True(t, ok)
 	assert.Equal(t, green.ID, inst.ID)
+
+	// A nonce issued on one network is not accepted on the other, and the
+	// rejected quote lands on the VM of the network it arrived on, whose
+	// boot it ends.
+	redNonce = onRed.nonce()
+	code, res = onBlue.quote(imds.StageReady, redNonce)
+	assert.Equal(t, http.StatusForbidden, code)
+	assert.False(t, res.Verified)
+	assert.Equal(t, "unknown or expired nonce", res.Message)
+	att, err := h.svc.Attestation(red.ID)
+	require.NoError(t, err)
+	assert.Nil(t, att.Ready, "a quote from the blue network never reaches the red VM's record")
+	att, err = h.svc.Attestation(blue.ID)
+	require.NoError(t, err)
+	require.NotNil(t, att.Ready, "the blue VM's own record has the rejection")
+	assert.False(t, att.Ready.Verified)
+	assert.Equal(t, "ready attestation rejected: unknown or expired nonce", h.waitState(blue.ID, vm.StateFailed).LastError)
+	assert.Equal(t, vm.StateAttesting, h.waitState(red.ID, vm.StateAttesting).State, "the red VM boots on")
 }
 
 // TestUserDataConsumed follows user-data through a VM's first boot: served
 // once released, dropped from memory and disk as soon as the boot is past
-// Ignition (its verified ready quote or READY=1), 410 from then on, across
+// Ignition (its verified ready quote), 410 from then on, across
 // restarts and reboots, and no later boot runs Ignition.
 func TestUserDataConsumed(t *testing.T) {
 	const userData = `{"ignition":{"version":"3.4.0"}}`
 
 	t.Run("verified ready quote of the boot it was released to", func(t *testing.T) {
 		h := newHarness(t)
-		s := h.spec("quoted")
-		s.RequireAttestation = true
-		v, err := h.svc.Create(h.ctx, s)
+		v, err := h.svc.Create(h.ctx, h.spec("quoted"))
 		require.NoError(t, err)
 		h.install(v.ID)
 		c := h.imdsClient(testNetwork, v.IP)
@@ -236,18 +238,6 @@ func TestUserDataConsumed(t *testing.T) {
 		got, err = h.svc.Get(v.ID)
 		require.NoError(t, err)
 		assertConsumed(t, h, got, h.imdsClient(testNetwork, v.IP))
-	})
-
-	t.Run("READY=1 without attestation", func(t *testing.T) {
-		h := newHarness(t)
-		v := h.create("plain")
-		h.install(v.ID)
-		c := h.imdsClient(testNetwork, v.IP)
-		code, _ := c.get("/user-data")
-		require.Equal(t, http.StatusOK, code, "released as the installed boot starts")
-		v = h.ready(v.ID, v.CID)
-		require.NotNil(t, v.UserDataConsumedAt)
-		assertConsumed(t, h, v, c)
 	})
 
 	t.Run("booted under an earlier vm-manager", func(t *testing.T) {

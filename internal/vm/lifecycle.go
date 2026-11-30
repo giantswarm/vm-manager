@@ -175,14 +175,13 @@ func (s *Service) allocate(spec Spec) (*entry, error) {
 	spec.UserData = nil // kept in its own file
 	spec.WaitFor = ""   // a Create parameter, not part of the record
 	e.rec = VM{
-		ID:          id,
-		Spec:        spec,
-		State:       StateCreating,
-		CID:         s.freeCID(),
-		MachineID:   machineID,
-		Attestation: Attestation{Required: spec.RequireAttestation},
-		CreatedAt:   s.clock.Now(),
-		Paths:       s.paths(id),
+		ID:        id,
+		Spec:      spec,
+		State:     StateCreating,
+		CID:       s.freeCID(),
+		MachineID: machineID,
+		CreatedAt: s.clock.Now(),
+		Paths:     s.paths(id),
 	}
 	if err := os.MkdirAll(e.rec.Paths.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create vm dir: %w", err)
@@ -583,8 +582,9 @@ func (s *Service) run(e *entry, p *process) {
 	}
 }
 
-// onTimeout ends an installer that overran and degrades an installed boot
-// that has not reported READY=1 to running; the process stays up.
+// onTimeout ends an installer that overran and refuses an installed boot
+// without a verified ready-stage quote (refuseLocked). An attested boot that
+// has not reported READY=1 is degraded to running; its process stays up.
 func (s *Service) onTimeout(e *entry, p *process, timeout time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -595,6 +595,8 @@ func (s *Service) onTimeout(e *entry, p *process, timeout time.Duration) {
 		if err := p.inst.Kill(); err != nil {
 			s.log.Warn("kill installer", "id", e.rec.ID, "err", err)
 		}
+	case p.phase == qemu.PhaseBoot && (e.rec.State == StateBooting || e.rec.State == StateAttesting) && !readyAttested(e):
+		s.refuseLocked(e, withVTPMFailure(e.rec.Paths.Console, fmt.Sprintf("no verified ready-stage attestation quote within %s: the boot did not attest", timeout)))
 	case p.phase == qemu.PhaseBoot && (e.rec.State == StateBooting || e.rec.State == StateAttesting):
 		e.rec.State = StateRunning
 		e.rec.LastError = withVTPMFailure(e.rec.Paths.Console, fmt.Sprintf("no READY=1 within %s; the guest is up but has not reported ready", timeout))
@@ -603,9 +605,11 @@ func (s *Service) onTimeout(e *entry, p *process, timeout time.Duration) {
 	}
 }
 
-// onNotify records STATUS= and turns READY=1 into StateReady, which clears
-// LastError but for a rejected attestation quote and consumes the
-// user-data: the boot is past Ignition.
+// onNotify records STATUS= and turns READY=1 of a boot whose ready-stage
+// quote verified into StateReady, which clears LastError; the verified ready
+// quote consumed the user-data already (recordQuote). READY=1 without that
+// quote is a boot that skipped attestation (a unit masked, a command line
+// that turns it off): it is refused (refuseLocked).
 func (s *Service) onNotify(e *entry, n qemu.Notification) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -615,11 +619,14 @@ func (s *Service) onNotify(e *entry, n qemu.Notification) {
 	if n.Ready() {
 		switch e.rec.State {
 		case StateBooting, StateAttesting, StateRunning:
+			if !readyAttested(e) {
+				s.refuseLocked(e, "READY=1 without a verified ready-stage attestation quote of this boot: the boot skipped attestation")
+				break
+			}
 			e.rec.State = StateReady
 			e.rec.ReadyAt = s.now()
 			e.rec.Booted = true
-			e.rec.LastError = attestationError(e)
-			s.consumeUserDataLocked(e)
+			e.rec.LastError = ""
 			if e.rec.BootedAt != nil {
 				s.opts.Metrics.ObserveBootToReady(e.rec.ReadyAt.Sub(*e.rec.BootedAt))
 			}
@@ -628,6 +635,36 @@ func (s *Service) onNotify(e *entry, n qemu.Notification) {
 	}
 	s.save(e)
 	s.broadcastLocked()
+}
+
+// readyAttested reports whether both quotes of the current boot verified,
+// the initrd's and the ready stage's; the attestation and the VM's nonces
+// are reset on every boot (startBoot), so both were taken in this boot. The
+// caller holds s.mu.
+func readyAttested(e *entry) bool {
+	a := e.rec.Attestation
+	return a.Initrd != nil && a.Initrd.Verified && a.Ready != nil && a.Ready.Verified
+}
+
+// refuseLocked ends a boot whose attestation failed: a rejected quote of any
+// stage, READY=1 without a verified ready-stage quote, or none within the
+// boot timeout. The guest is not trusted from then on, so its QEMU is killed
+// instead of asked to power down, and onExit settles the VM failed with
+// reason as LastError. The caller holds s.mu.
+func (s *Service) refuseLocked(e *entry, reason string) {
+	p := e.proc
+	if p == nil || p.refused != "" {
+		return
+	}
+	p.refused = reason
+	e.rec.State = StateStopping
+	e.rec.LastError = reason
+	s.save(e)
+	s.broadcastLocked()
+	s.log.Warn("boot refused, killing the vm's qemu", "id", e.rec.ID, "phase", p.phase, "reason", reason)
+	if err := p.inst.Kill(); err != nil {
+		s.log.Warn("kill qemu of a refused boot", "id", e.rec.ID, "err", err)
+	}
 }
 
 // onExit stops swtpm, settles the state and, after a successful installer
@@ -652,6 +689,9 @@ func (s *Service) onExit(e *entry, p *process, exit proc.ExitStatus, timeout tim
 	switch {
 	case prev == StateDeleting:
 		// Delete settles the record.
+	case p.refused != "":
+		e.rec.State = StateFailed
+		e.rec.LastError = p.refused
 	case prev == StateStopping:
 		e.rec.State = StateStopped
 	case p.phase == qemu.PhaseInstall && prev == StateInstalling && exit.Code == 0 && !p.timedOut:
@@ -768,6 +808,12 @@ func (s *Service) boot(e *entry) {
 
 // startBoot starts phase B; the caller holds e.opMu and there is no process.
 func (s *Service) startBoot(ctx context.Context, e *entry) error {
+	// A quote of this boot is taken over a nonce this boot fetched: one an
+	// earlier boot fetched and kept (with a quote of that boot's PCRs) is
+	// unknown from now on.
+	if r, ok := s.opts.Attestor.(NonceResetter); ok {
+		r.ResetNonces(e.rec.ID)
+	}
 	p, err := s.startProcess(ctx, e, qemu.PhaseBoot, images.Image{})
 	if err != nil {
 		return err
@@ -782,7 +828,7 @@ func (s *Service) startBoot(ctx context.Context, e *entry) error {
 	e.rec.ReadyAt = nil
 	e.rec.Status = ""
 	e.rec.LastError = ""
-	e.rec.Attestation = Attestation{Required: e.rec.RequireAttestation, UserDataReleased: !e.rec.RequireAttestation}
+	e.rec.Attestation = Attestation{}
 	s.save(e)
 	s.broadcastLocked()
 	s.mu.Unlock()

@@ -12,6 +12,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/apierr"
 	"github.com/giantswarm/vm-manager/internal/attest"
 	"github.com/giantswarm/vm-manager/internal/imds"
+	"github.com/giantswarm/vm-manager/internal/imds/imdstest"
 	"github.com/giantswarm/vm-manager/internal/layercert/layercerttest"
 	"github.com/giantswarm/vm-manager/internal/vm"
 	"github.com/giantswarm/vm-manager/internal/vm/vmtest"
@@ -20,9 +21,17 @@ import (
 // detailedAttestor is what attest.Verifier looks like to the VM service: an
 // Attestor that also keeps a Result per stage and forgets VMs.
 type detailedAttestor struct {
-	imds.NoopAttestor
+	imdstest.Attestor
 	results map[string]attest.Result
 	forgot  []string
+	pins    map[string]string
+}
+
+func (a *detailedAttestor) Pin(vmID, ak string) {
+	if a.pins == nil {
+		a.pins = map[string]string{}
+	}
+	a.pins[vmID] = ak
 }
 
 func (a *detailedAttestor) Result(vmID string, stage imds.Stage) (attest.Result, bool) {
@@ -118,16 +127,14 @@ func TestQuoteDetailsRecordedAndForgotten(t *testing.T) {
 	h.attestor = att
 	h.restart()
 
-	s := h.spec("detailed")
-	s.RequireAttestation = true
-	v, err := h.svc.Create(h.ctx, s)
+	v, err := h.svc.Create(h.ctx, h.spec("detailed"))
 	require.NoError(t, err)
 	h.install(v.ID)
 
 	a := h.svc.IMDSDeps(testNetwork).Attestor
 	nonce, err := a.Nonce(h.ctx, v.ID)
 	require.NoError(t, err)
-	att.results[v.ID+"/initrd"] = attest.Result{Verified: true, AKFingerprint: "ak-fp", PCRs: map[int]string{11: "ff", 0: "00"}, Learned: []int{0}}
+	att.results[v.ID+"/initrd"] = attest.Result{Verified: true, AKFingerprint: "ak-fp", PCRs: map[int]string{11: "ff", 0: "00"}}
 	res, err := a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageInitrd, Nonce: nonce})
 	require.NoError(t, err)
 	require.True(t, res.Verified)
@@ -140,29 +147,31 @@ func TestQuoteDetailsRecordedAndForgotten(t *testing.T) {
 		assert.True(t, got.Initrd.Verified)
 		assert.Equal(t, "ak-fp", got.Initrd.AKFingerprint)
 		assert.Equal(t, map[int]string{11: "ff", 0: "00"}, got.Initrd.PCRs)
-		assert.Equal(t, []int{0}, got.Initrd.Learned)
 		assert.True(t, got.UserDataReleased)
-		assert.Nil(t, got.Ready)
+		// A stage the attestor has no details for keeps the plain verdict.
+		require.NotNil(t, got.Ready)
+		assert.True(t, got.Ready.Verified)
+		assert.Empty(t, got.Ready.AKFingerprint)
+		assert.Nil(t, got.Ready.PCRs)
 	}
-	check()
-
-	// The details are persisted with the record and survive a restart.
-	h.restart()
-	check()
-
-	// A stage the attestor has no details for keeps the plain verdict.
 	nonce, err = a.Nonce(h.ctx, v.ID)
 	require.NoError(t, err)
-	_, err = h.svc.IMDSDeps(testNetwork).Attestor.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageReady, Nonce: nonce})
+	_, err = a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageReady, Nonce: nonce})
 	require.NoError(t, err)
+	check()
+
+	assert.Empty(t, att.pins, "nothing to restore while the attestor holds the pin")
+
+	// The details are persisted with the record and survive a restart; the
+	// key the initrd quote was signed with is pinned again.
+	h.restart()
+	check()
+	assert.Equal(t, map[string]string{v.ID: "ak-fp"}, att.pins)
 	got, _ := h.svc.Attestation(v.ID)
-	require.NotNil(t, got.Ready)
-	assert.Empty(t, got.Ready.AKFingerprint)
-	assert.Nil(t, got.Ready.PCRs)
 
 	data, err := json.Marshal(got.Initrd)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"verified":true,"message":"nonce matched; quote not verified (noop attestor)","at":"`+got.Initrd.At.Format("2006-01-02T15:04:05Z07:00")+`","akFingerprint":"ak-fp","pcrs":{"0":"00","11":"ff"},"learned":[0]}`, string(data))
+	assert.JSONEq(t, `{"verified":true,"message":"nonce matched (test attestor)","at":"`+got.Initrd.At.Format("2006-01-02T15:04:05Z07:00")+`","akFingerprint":"ak-fp","pcrs":{"0":"00","11":"ff"}}`, string(data))
 
 	require.NoError(t, h.svc.Delete(h.ctx, v.ID))
 	assert.Equal(t, []string{v.ID}, att.forgot)

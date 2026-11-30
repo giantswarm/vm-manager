@@ -76,8 +76,6 @@ func snapshotOf(e *entry) metrics.Snapshot {
 // attestationState folds the attestation record into the metrics states.
 func attestationState(a Attestation) string {
 	switch {
-	case !a.Required:
-		return metrics.AttestationDisabled
 	case a.UserDataReleased:
 		return metrics.AttestationReleased
 	case a.Initrd != nil && !a.Initrd.Verified:

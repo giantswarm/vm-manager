@@ -83,8 +83,9 @@ func TestFirmware(t *testing.T) {
 	assert.False(t, fw.SameBuild(Firmware{SHA256: hexB, Package: fw.Package, Version: fw.Version}))
 }
 
-// The PCR 13 expectation: the pcr13 entry of the VM's Kubernetes version,
-// else golden 13; every other index is golden only.
+// The PCR 13 expectation: the os-separator alone without Kubernetes, the
+// pcr13 entry of the VM's Kubernetes version, else none; every other index
+// is golden only.
 func TestPolicyExpected(t *testing.T) {
 	p := Policy{
 		PCR13:  map[string]string{"1.36.4": strings.ToUpper(hexB)},
@@ -92,8 +93,9 @@ func TestPolicyExpected(t *testing.T) {
 	}
 	want, sysexts, ok := p.expected(13)
 	assert.True(t, ok)
-	assert.Equal(t, hexA, want, "no sysexts version: golden")
-	assert.Empty(t, sysexts)
+	assert.Equal(t, SysextPCR(), want, "no Kubernetes: the os-separator alone, never golden")
+	assert.Equal(t, hex.EncodeToString(quotetest.Extended(make([]byte, 32), OSSeparator)), want)
+	assert.Equal(t, "no Kubernetes", sysexts)
 
 	p.KubernetesVersion = "1.36.4"
 	want, sysexts, ok = p.expected(13)
@@ -106,14 +108,9 @@ func TestPolicyExpected(t *testing.T) {
 	assert.Empty(t, sysexts)
 
 	p.KubernetesVersion = "1.35.0"
-	want, sysexts, ok = p.expected(13)
-	assert.True(t, ok)
-	assert.Equal(t, hexA, want, "no entry for the version: golden")
-	assert.Empty(t, sysexts)
-
-	delete(p.Golden[Bank], 13)
-	_, _, ok = p.expected(13)
-	assert.False(t, ok)
+	_, sysexts, ok = p.expected(13)
+	assert.False(t, ok, "no entry for the version: nothing to compare with, the golden value an older recording kept included")
+	assert.Equal(t, "kubernetes 1.35.0", sysexts)
 }
 
 // SysextPCR is what a TPM computes when the initrd extends PCR 13 with
@@ -128,7 +125,7 @@ func TestSysextPCR(t *testing.T) {
 
 	pcr := make([]byte, 32)
 	pcr = quotetest.Extended(pcr, OSSeparator)
-	assert.Equal(t, "3345a4e7857aa5ae65e97702ade84a3755fd6144724779536b5773128676c99c", hex.EncodeToString(pcr), "golden 13 of a boot without a sysext")
+	assert.Equal(t, "3345a4e7857aa5ae65e97702ade84a3755fd6144724779536b5773128676c99c", hex.EncodeToString(pcr), "pcr 13 of a boot without a sysext")
 	pcr = quotetest.Extended(pcr, line)
 	assert.Equal(t, hex.EncodeToString(pcr), SysextPCR(line))
 	require.NoError(t, Policy{PCR11: map[string]string{PhaseInitrd: hexA, PhaseReady: hexB}, PCR13: map[string]string{"1.36.4": SysextPCR(line)}}.Validate())
@@ -180,9 +177,9 @@ func TestExpectedSysexts(t *testing.T) {
 
 	p.CNIVersion = "cilium-0.1.0"
 	p.PCR13 = map[string]string{"1.36.4": hexA}
-	want, label, _ = p.expected(PCRSysext)
-	assert.Equal(t, hexB, want, "unpublished cni: golden, never the cni-less pcr13 entry")
-	assert.Empty(t, label)
+	_, label, ok = p.expected(PCRSysext)
+	assert.False(t, ok, "unpublished cni: neither golden nor the cni-less pcr13 entry")
+	assert.Equal(t, "kubernetes 1.36.4, cni cilium-0.1.0", label)
 
 	p.CNIVersion = ""
 	p.Sysexts = nil
@@ -204,7 +201,7 @@ func TestPolicyHelpers(t *testing.T) {
 	assert.True(t, measuring.MeasuresLayerCertificates())
 	assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 15}, measuring.RequiredPCRs(imds.StageReady), "required with or without certificates served")
 	assert.Equal(t, RequiredPCRs(imds.StageInitrd), measuring.RequiredPCRs(imds.StageInitrd), "pcr 15 is a ready-stage measurement")
-	assert.Equal(t, []int{0, 2, 3, 4, 6, 7, 13}, GoldenIndexes, "pcr 1 (smbios, boot entry) and 5 (gpt) differ per vm and are not golden")
+	assert.Equal(t, []int{0, 2, 3, 4, 6, 7}, GoldenIndexes, "pcr 1 (smbios, boot entry) and 5 (gpt) differ per vm, pcr 13 is computed: none is golden")
 
 	pcrs := map[int]string{}
 	for _, i := range RequiredPCRs(imds.StageReady) {
@@ -213,6 +210,6 @@ func TestPolicyHelpers(t *testing.T) {
 	golden := GoldenFromPCRs(pcrs)
 	assert.Len(t, golden, len(GoldenIndexes))
 	assert.NotContains(t, golden, 11, "pcr 11 comes from the uki, not from a golden boot")
-	assert.Equal(t, hexA, golden[13])
+	assert.NotContains(t, golden, 13, "pcr 13 comes from the policy's sysexts")
 	assert.Equal(t, "0,4,13", indexList([]int{13, 4, 0}))
 }

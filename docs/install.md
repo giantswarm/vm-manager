@@ -82,11 +82,11 @@ same key set. For production, build with keys from your CA and keep `images/keys
 of the host: vm-manager only serves signed artifacts and never holds a private key.
 
 Golden PCR values. A freshly built `policy.json` has PCR 11 and PCR 13 but no golden
-values for the firmware PCRs (0, 2-4, 6, 7), and the default `--attestation=verify`
-rejects every quote until they exist. They are recorded once per image and host firmware
-with `vm-manager image golden`, see [First VM](#first-vm). Copy the resulting
-`policy.json` alongside the image to every host with the same OVMF build, or repeat the
-step per host.
+values for the firmware PCRs (0, 2-4, 6, 7), and the server rejects every quote until they
+exist: nothing turns attestation off. They are recorded once per image and host firmware
+with `vm-manager image golden`, as the release pipeline records them, see
+[First VM](#first-vm). Copy the resulting `policy.json` alongside the image to every host
+with the same OVMF build, or repeat the step per host.
 
 ## The binary and the unit
 
@@ -113,7 +113,6 @@ the environment variable named in `vm-manager serve --help`, for example
 # /etc/vm-manager/env
 VM_MANAGER_NETWORK_SUBNET=192.168.127.0/24
 VM_MANAGER_BOOT_TIMEOUT=6m
-VM_MANAGER_ATTESTATION_LEARN_GOLDEN=true      # bring-up only, remove after `image golden`
 # VM_MANAGER_OAUTH_ENABLED=true and the DEX_* / OAUTH_TRUSTED_AUDIENCES variables, see README "Identity"
 ```
 
@@ -186,28 +185,27 @@ reaches, and the IMDS at `169.254.169.254`.
 
 ## First VM
 
-Bring-up of a new image or firmware runs in learn mode once (`env` above or
-`--attestation-learn-golden`), records the golden values, then verifies:
+A new image or firmware gets its golden values recorded first, the way the release
+pipeline records them: `vm-manager image golden` boots a reference VM of the image on the
+host's firmware in its own process, writes the PCRs of its ready quote into the image's
+`policy.json` and verifies a fresh VM against them. The server reads the policy at start:
 
 ```sh
+sudo -u vm-manager vm-manager image golden giantswarm-vm-base --image-dir /var/lib/vm-manager/images
+systemctl restart vm-manager
 API=localhost:8080/api/v1
 ID=$(curl -s -X POST $API/vms -d '{"name":"node-1","wait_for":"ready"}' | jq -r .id)
 curl -s $API/vms/$ID | jq '{state, ip, attestation, lastError}'
-curl -s $API/vms/$ID/attestation | jq .          # initrd and ready quote: verified, learned PCRs
-sudo -u vm-manager vm-manager image golden giantswarm-vm-base --from-vm $ID \
-  --server http://127.0.0.1:8080 --image-dir /var/lib/vm-manager/images
-# remove VM_MANAGER_ATTESTATION_LEARN_GOLDEN from /etc/vm-manager/env, then
-systemctl restart vm-manager
+curl -s $API/vms/$ID/attestation | jq .          # initrd and ready quote, both verified
 ```
 
 `create_vm` with `wait_for: ready` blocks through the installer boot (`installing`, about
 12 s), the installed boot (`booting`, `attesting`) and returns once the guest's service
 manager sent `READY=1` (11 to 15 s after the installed boot starts). From now on every
 VM of that image attests against the recorded values: a boot on other firmware is
-rejected with a `golden mismatch` on the PCRs that differ and never receives its
-user-data. `image golden` reads the VM's verified ready-stage quote from the running
-server and writes `golden.sha256` into the image's `policy.json`, so it needs write
-access to the image directory (hence `sudo -u vm-manager`).
+rejected with a `golden mismatch` on the PCRs that differ, killed, and never receives its
+user-data. `image golden` writes `golden.sha256` into the image's `policy.json`, so it
+needs write access to the image directory (hence `sudo -u vm-manager`).
 
 Work with the VM:
 
@@ -285,7 +283,7 @@ built; a multi-version directory has to merge the manifests until
 
 `policy.json` is per image version: `make -C images verify` recomputes PCR 11 and 13 for
 the new build and keeps the golden values of the same image version; a new version (or a
-firmware update on the host) needs one learn-mode boot and `image golden` again.
+firmware update on the host) needs `image golden` again.
 
 ## On Kubernetes (the chart)
 
@@ -358,13 +356,10 @@ What the chart renders, and why:
   released artifact's `policy.json` carries the golden PCR
   values its release pipeline recorded for the same release's container image, so the
   pod verifies its VMs' attestation quotes from the first boot. A directory that already
-  holds that digest (`.guest-image.json`) is left alone, so golden values `vm-manager
-  image golden` records into its `policy.json` survive pod restarts on a claim; another
-  digest replaces the contents. Recording golden values happens inside the pod, where the
-  directory is writable: `kubectl exec deploy/vm-manager -- vm-manager image golden
-  <id>_<version> --from-vm <id> --token <id_token>` (the server and image directory
-  defaults are the pod's). `guestImage.enabled: false` fetches nothing (the chart's own
-  install smoke).
+  holds that digest (`.guest-image.json`) is left alone; another digest replaces the
+  contents. A guest image from elsewhere carries the values recorded for the container
+  image's firmware before its push (`hack/guest-image-golden.sh`), as a release's does.
+  `guestImage.enabled: false` fetches nothing (the chart's own install smoke).
 - **OAuth** (`oauth.enabled`) against the platform identity: the issuer, client, client
   secret and CA fall back to `global.identity.*` and the base URL to `global.domain`, the
   way model-manager's chart reads them; `oauth.sso.allowPrivateIPs` is deprecated and has no effect; a JWKS host other
@@ -405,11 +400,9 @@ Pod restarts and the golden values: the chart's default guest image is the artif
 its own release and brings values recorded for the container image's firmware. A guest
 image from elsewhere (a local build pushed to a lab registry, `guestImage.repository`,
 signed with a build key the pod's vm-manager, built from source, trusts) whose `policy.json`
-was recorded against another firmware needs `vm-manager image golden`
-once against a VM the pod booted in learn mode (`vm.learnGolden: true` for that one boot),
-run from a machine that has the image directory — the recipe of [First VM](#first-vm)
-with the pod's API behind a port-forward or the platform's muster — or
-`hack/guest-image-golden.sh <vm-manager image> <image dir>` on a KVM host before the push.
+was recorded against another firmware needs its values recorded for the container
+image's firmware: `hack/guest-image-golden.sh <vm-manager image> <image dir>` on a KVM host
+before the push, as the release pipeline does.
 
 ### Pod Security and policy exceptions
 

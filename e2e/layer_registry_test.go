@@ -154,7 +154,7 @@ func newLayerKey(t *testing.T, keyPEM, certPEM []byte) layerKey {
 // (scripts/gen-keys; e2e.yml downloads it there).
 func giantSwarmLayerKey(t *testing.T, image Image) layerKey {
 	t.Helper()
-	keys := filepath.Join(image.Dir, "..", "keys")
+	keys := filepath.Join(image.Artifacts, "..", "keys")
 	keyPEM, err := os.ReadFile(filepath.Join(keys, "layer.key")) // #nosec G304 -- build key next to the configured image dir
 	require.NoError(t, err, "the build's layer key; build with `make -C images`")
 	certPEM, err := os.ReadFile(filepath.Join(keys, "layer.crt")) // #nosec G304 -- build certificate next to the configured image dir

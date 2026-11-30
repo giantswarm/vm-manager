@@ -6,8 +6,6 @@ import (
 	"io/fs"
 	"net/netip"
 	"path"
-	"sync"
-	"time"
 
 	"github.com/giantswarm/vm-manager/internal/nonce"
 )
@@ -160,47 +158,6 @@ func (a FSArtifacts) Open(component, name string) (fs.File, error) {
 	return a.FS.Open(path.Join(component, name))
 }
 
-// NonceTTL is how long a nonce from /attest/nonce stays valid, whichever
-// Attestor issued it: every Attestor keeps its nonces in a nonce.Store with
-// the defaults.
+// NonceTTL is how long a nonce from /attest/nonce stays valid: the
+// Attestor keeps its nonces in a nonce.Store with the defaults.
 const NonceTTL = nonce.DefaultTTL
-
-// NoopAttestor hands out nonces and accepts every quote that echoes an
-// unexpired one back; it verifies nothing about the TPM. It exists for tests
-// and bring-up before the verifier lands and must not back a production
-// server. The zero value is ready to use.
-type NoopAttestor struct {
-	// Now is the clock; nil means time.Now.
-	Now func() time.Time
-
-	once   sync.Once
-	nonces *nonce.Store
-}
-
-// Nonce implements Attestor with a nonce from the store.
-func (a *NoopAttestor) Nonce(_ context.Context, vmID string) (string, error) {
-	return a.store().Issue(vmID)
-}
-
-// SubmitQuote implements Attestor: the quote verifies iff its nonce was issued
-// to this VM within NonceTTL. Nonces are single-use.
-func (a *NoopAttestor) SubmitQuote(_ context.Context, vmID string, req QuoteRequest) (QuoteResult, error) {
-	if !a.store().Consume(vmID, req.Nonce) {
-		return QuoteResult{Message: "unknown or expired nonce"}, nil
-	}
-	return QuoteResult{Verified: true, Message: "nonce matched; quote not verified (noop attestor)"}, nil
-}
-
-// store builds the nonce store on first use so the zero value is ready; the
-// store reads the clock through now, so Now needs no wiring.
-func (a *NoopAttestor) store() *nonce.Store {
-	a.once.Do(func() { a.nonces = nonce.New(nonce.WithClock(a.now)) })
-	return a.nonces
-}
-
-func (a *NoopAttestor) now() time.Time {
-	if a.Now != nil {
-		return a.Now()
-	}
-	return time.Now()
-}

@@ -23,6 +23,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/buildinfo"
 	"github.com/giantswarm/vm-manager/internal/host"
 	"github.com/giantswarm/vm-manager/internal/images"
+	"github.com/giantswarm/vm-manager/internal/imds/imdstest"
 	"github.com/giantswarm/vm-manager/internal/layercert/layercerttest"
 	"github.com/giantswarm/vm-manager/internal/metrics"
 	"github.com/giantswarm/vm-manager/internal/server"
@@ -77,6 +78,7 @@ func newServices(t *testing.T) api.Services {
 		Runtime:          d.Runtime,
 		Networks:         d.Networks,
 		Notify:           d.Notifier,
+		Attestor:         &imdstest.Attestor{},
 		OVMFCode:         filepath.Join(imageDir, "OVMF_CODE.fd"),
 		OVMFVarsTemplate: filepath.Join(imageDir, "OVMF_VARS.fd"),
 		Region:           "host1",
@@ -285,7 +287,6 @@ func TestMCPContract(t *testing.T) {
 	assert.Equal(t, api.DefaultMemoryMiB, v.MemoryMiB)
 	assert.Equal(t, api.DefaultDiskGiB, v.DiskGiB)
 	assert.Equal(t, "node-1", v.Hostname)
-	assert.True(t, v.RequireAttestation)
 	assert.Equal(t, "10.10.0.2", v.IP)
 	assert.Equal(t, map[string]string{"role": "control-plane"}, v.Metadata)
 	assert.Equal(t, []string{cert.PEM}, v.LayerCertificates)
@@ -328,7 +329,6 @@ func TestMCPContract(t *testing.T) {
 	assert.Empty(t, reported.Note)
 	var att vm.Attestation
 	s.call(api.ToolGetVMAttestation, map[string]any{"id": v.ID}, &att)
-	assert.True(t, att.Required)
 	assert.False(t, att.UserDataReleased)
 
 	s.call(api.ToolListNetworks, nil, &nets)

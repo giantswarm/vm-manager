@@ -9,8 +9,9 @@
 #
 # Exit codes of the agent: 0 verified; 2 rejected by the verifier (reason
 # printed); 1 any other error. Both fail this unit, visibly (systemctl
-# --failed, journal, console), but nothing depends on it: the initrd stage
-# already decided about user-data, the ready quote is a record. No OnFailure=.
+# --failed, journal, console); no OnFailure=. vm-manager makes a boot ready
+# only with this quote verified: it kills a boot whose quote it rejected, and
+# one that sends READY=1 without the quote.
 [Unit]
 Description=Attest the running system to vm-manager (TPM quote incl. PCR 13)
 Documentation=https://github.com/giantswarm/vm-manager/blob/main/images/README.md

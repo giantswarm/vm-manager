@@ -55,7 +55,7 @@ skipped main image), `cni` / `cni-all` / `cni-<version>` (the same for `CNI_VERS
 | `build/giantswarm-vm-base_<v>.root-x86-64{,-verity,-verity-sig}.raw` | split partitions (`SplitArtifacts=partitions`) |
 | `build/giantswarm-vm-base_<v>.repart.d/` | the repart definitions that were used |
 | `build/sysupdate/base/` | what vm-manager serves at `.../sysupdate/base/`: `<id>_<v>_<root-partuuid>.root.raw`, `<id>_<v>_<verity-partuuid>.verity.raw`, `<id>_<v>.verity-sig.raw`, `<id>_<v>.efi`, `SHA256SUMS`, `SHA256SUMS.gpg` |
-| `build/policy.json` | written by `make verify-base`: `{image_id, image_version, uki, roothash, partitions, pcr11: {phase_path: hex}, pcr15: "layer-certificates"}`, where `pcr15` declares that the initrd measures the installation layer certificates into PCR 15, so vm-manager requires PCR 15 in the ready quote; `make verify-kubernetes` and `make verify-cni` add `sysexts: {kubernetes: {<kv>: <sha256 of kubernetes_<kv>.raw>}, cni: {<cni>-<release>: <sha256 of cni_<cni>-<release>.raw>}}` for every published version (and drop entries of versions no longer in `SHA256SUMS`); `vm-manager image golden` adds `golden: {sha256: {"0": hex, "2": hex, "3": hex, "4": hex, "6": hex, "7": hex, "13": hex}}` (the golden PCRs of a known-good boot; PCR 1 and 5 differ per VM, see [Attestation](#attestation)), which a re-run of `make verify-base` keeps for the same image version. vm-manager's attestation verifier (`internal/attest`) compares PCR 11 with `pcr11[<phase path>]`, PCRs 0, 2-4, 6, 7 with `golden` and, at the ready stage, PCR 13 with the value it computes from the `sysexts` entries of the VM's Kubernetes and CNI versions (see [PCR 13](#pcr-13)) or golden 13 |
+| `build/policy.json` | written by `make verify-base`: `{image_id, image_version, uki, roothash, partitions, pcr11: {phase_path: hex}, pcr15: "layer-certificates"}`, where `pcr15` declares that the initrd measures the installation layer certificates into PCR 15, so vm-manager requires PCR 15 in the ready quote; `make verify-kubernetes` and `make verify-cni` add `sysexts: {kubernetes: {<kv>: <sha256 of kubernetes_<kv>.raw>}, cni: {<cni>-<release>: <sha256 of cni_<cni>-<release>.raw>}}` for every published version (and drop entries of versions no longer in `SHA256SUMS`); `vm-manager image golden` adds `golden: {sha256: {"0": hex, "2": hex, "3": hex, "4": hex, "6": hex, "7": hex}}` (the golden PCRs of a known-good boot; PCR 1 and 5 differ per VM, see [Attestation](#attestation)), which a re-run of `make verify-base` keeps for the same image version. vm-manager's attestation verifier (`internal/attest`) compares PCR 11 with `pcr11[<phase path>]`, PCRs 0, 2-4, 6, 7 with `golden` and, at the ready stage, PCR 13 with the value it computes from the `sysexts` entries of the VM's Kubernetes and CNI versions (see [PCR 13](#pcr-13)), or with the os-separator alone for a VM without Kubernetes |
 | `build/base/` | the OS tree (input for the main image and for the sysext) |
 | `build/e2e/ipe-e2e.raw` | `make images` or `make e2e-sysext` (`scripts/build-e2e-sysext`): the e2e tests' sysext, `/usr/lib/firmware/regulatory.db` (a placeholder the base root lacks) signed with the verity key, for the IPE firmware proof; neither served nor pushed |
 | `build/ignition/` | `make ignition`: `tree/usr/bin/ignition` (copied into the initrd), `version`, `stamp-<tag>` |
@@ -331,12 +331,10 @@ Exit codes and failure: the agent exits 0 when the verifier accepted the quote, 
 it rejected it (the reason is printed, e.g. `golden mismatch: pcr 0 expected ..., got
 ...`), 1 on any other error (no IMDS within `--timeout`, no TPM). 2 and 1 fail the unit,
 visibly (`StandardOutput=journal+console`, so the verdict is in `get_vm_console` and
-`journalctl -u vm-agent-attest.service`), but not the boot: no `OnFailure=`, no
-`Restart=` (re-quoting the same PCRs cannot change the verdict). With
-`require_attestation` the IMDS keeps answering `/user-data` with 503, Ignition's fetch
-stage retries until its 2-minute timeout and the boot lands in `emergency.target`;
-without it user-data was released when the boot started and the boot proceeds with the
-failed unit on record. `get_vm_attestation` shows both stages either way.
+`journalctl -u vm-agent-attest.service`): no `OnFailure=`, no `Restart=` (re-quoting the
+same PCRs cannot change the verdict). vm-manager kills a boot whose quote it rejected and
+one that sends `READY=1` without a verified ready-stage quote; the IMDS releases
+`/user-data` only after a verified initrd quote. `get_vm_attestation` shows both stages.
 
 Golden values: `policy.json` from `make verify` has `pcr11` and `sysexts` only; the
 release pipeline adds the golden values of the release's container image before it
@@ -349,13 +347,13 @@ and 5 are quoted and recorded but not compared: EDK2 measures the SMBIOS tables 
 PCR 1, and the type 11 strings vm-manager passes are per-VM credentials (hostname,
 machine ID, SSH key, notify socket), as is the `Boot####` entry with the ESP's partition
 GUID; PCR 5 holds the GPT of the installed disk with its per-install partition UUIDs.
-Bring-up of a local build or another firmware: start vm-manager with
-`--attestation-learn-golden`, boot one VM, `vm-manager image golden giantswarm-vm-base
---from-vm <id> --image-dir <dir>` (golden values and `golden_firmware`, the firmware build
-they belong to), restart without the flag; from then on the default
-`--attestation=verify` rejects a boot on other firmware (`e2e/attestation_test.go` proves
-this with `OVMF_CODE.secboot.4m.fd`: `golden mismatch` on PCR 0 and 7, user-data gated,
-Ignition in its fetch loop).
+A local build or another firmware gets its golden values recorded the way the release
+pipeline records them: `vm-manager image golden giantswarm-vm-base --image-dir <dir>` boots
+a reference VM on the firmware the server boots and writes the golden values and
+`golden_firmware`, the firmware build they belong to; vm-manager has no mode that accepts
+a PCR without one. A boot on other firmware is then refused (`e2e/attestation_test.go`
+proves this with `OVMF_CODE.secboot.4m.fd`: `golden mismatch` on PCR 0 and 7, the VM
+killed before user-data is released).
 
 ## Persistent state
 

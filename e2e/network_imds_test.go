@@ -107,7 +107,7 @@ func TestNetworkIMDS(t *testing.T) {
 	// VM path of /usr/lib/vm-manager/kubernetes, which every other test skips
 	// by creating its VMs with the image's newest version.
 	imageDir := privateImageDir(t, image.Dir, filepath.Join(dir, "images"), images.SysupdateDirName)
-	srv := startServer(ctx, t, dir, imageDir, flagLearnGolden)
+	srv := startServer(ctx, t, dir, imageDir)
 	m := newMCPClient(ctx, t, srv.URL)
 
 	tools, err := m.c.ListTools(ctx, mcp.ListToolsRequest{})
@@ -126,11 +126,10 @@ func TestNetworkIMDS(t *testing.T) {
 	started := time.Now()
 	var v vm.VM
 	m.call(ctx, api.ToolCreateVM, map[string]any{
-		"name":                apiVMName,
-		"hostname":            apiHostname,
-		"network":             apiNetwork,
-		"require_attestation": false,
-		"wait_for":            string(vm.WaitReady),
+		"name":     apiVMName,
+		"hostname": apiHostname,
+		"network":  apiNetwork,
+		"wait_for": string(vm.WaitReady),
 	}, &v)
 	createSeconds := time.Since(started).Seconds()
 	t.Logf("create_vm returned after %.1fs: id %s state %s ip %s", createSeconds, v.ID, v.State, v.IP)
@@ -315,15 +314,6 @@ type server struct {
 // startServer builds the binary, starts it on a free loopback port with a
 // state dir under dir and waits for /readyz. The process is killed on
 // cleanup if the test did not stop it; its log is quoted on failure.
-// flagLearnGolden is passed to every serve of the e2e except where a test
-// exercises the golden path itself (TestAttestation): the shared image
-// directory carries no golden values (make -C images verify writes pcr11 and
-// pcr13 only), and with the default --attestation=verify a quote of PCRs 0-7
-// without them is rejected, which fails the guest's vm-agent-attest units and
-// the no-failed-units assertions. In learn mode the verifier accepts and
-// records them instead.
-const flagLearnGolden = "--attestation-learn-golden"
-
 // startServer builds vm-manager and starts `serve` on a free loopback port
 // with the test's state and image directories plus flags, and waits for
 // /readyz.

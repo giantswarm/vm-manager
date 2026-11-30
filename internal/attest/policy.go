@@ -54,8 +54,12 @@ var firmwarePCRs = []int{0, 1, 2, 3, 4, 5, 6, 7}
 var goldenFirmwarePCRs = []int{0, 2, 3, 4, 6, 7}
 
 // GoldenIndexes are the PCRs `vm-manager image golden` records and the
-// verifier compares against the policy's golden values: 0, 2-4, 6, 7 and 13.
-var GoldenIndexes = append(append([]int(nil), goldenFirmwarePCRs...), PCRSysext)
+// verifier compares against the policy's golden values: 0, 2-4, 6 and 7.
+// PCR 13 is never golden: it is computed from the policy for the VM's
+// Kubernetes and CNI versions, or the os-separator alone for a VM without
+// them (Policy.expected). A golden value an older recording kept for it is
+// ignored.
+var GoldenIndexes = append([]int(nil), goldenFirmwarePCRs...)
 
 // ErrNoPolicy is returned by a PolicyProvider when the VM's image has no
 // usable policy; the verifier rejects the quote with the reason instead of
@@ -105,7 +109,8 @@ type Policy struct {
 	// SHA256SUMS line. PCR 13 of a VM is computed from the entries of its
 	// Kubernetes and CNI versions (SysextPCR), so every combination
 	// verifies without an entry per pair. A VM whose versions lack an
-	// entry falls back to PCR13, then to Golden.
+	// entry falls back to PCR13; without either its ready quote is
+	// rejected.
 	Sysexts map[string]map[string]string `json:"sysexts,omitempty"`
 	// PCR15 names what the image measures into PCR 15 that the verifier
 	// judges: PCR15LayerCertificates, set by images/scripts/verify for
@@ -265,11 +270,16 @@ func (p Policy) golden(index int) (string, bool) {
 
 // expected is the value a quoted PCR must have: for PCR 13 the value
 // computed from the Sysexts entries of the VM's Kubernetes and CNI
-// versions, or the PCR13 entry of a VM without CNI, otherwise the golden
-// value. sysexts names the versions the value belongs to ("kubernetes
-// 1.36.4, cni cilium-1.20.5"), empty for a golden value.
+// versions, or the PCR13 entry of a VM without CNI, or the os-separator
+// alone for a VM without Kubernetes (SysextPCR); otherwise the golden value.
+// sysexts names what the value belongs to ("kubernetes 1.36.4, cni
+// cilium-1.20.5", "no Kubernetes"), empty for a golden value. A PCR 13 the
+// policy has no entries for is not ok.
 func (p Policy) expected(index int) (want, sysexts string, ok bool) {
-	if index == PCRSysext && p.KubernetesVersion != "" {
+	if index == PCRSysext && p.KubernetesVersion == "" {
+		return SysextPCR(), "no Kubernetes", true
+	}
+	if index == PCRSysext {
 		measured := p.measured()
 		labels := make([]string, 0, len(measured))
 		lines := make([]string, 0, len(measured))
@@ -286,6 +296,7 @@ func (p Policy) expected(index int) (want, sysexts string, ok bool) {
 		if v, ok := p.PCR13[p.KubernetesVersion]; ok && p.CNIVersion == "" {
 			return strings.ToLower(v), label, true
 		}
+		return "", label, false
 	}
 	want, ok = p.golden(index)
 	return want, "", ok

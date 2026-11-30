@@ -77,7 +77,7 @@ func TestKubernetesSysext(t *testing.T) {
 
 	policy := readPolicy(t, filepath.Join(image.Dir, "policy.json"))
 
-	srv := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
+	srv := startServer(ctx, t, dir, image.Dir)
 	m := newMCPClient(ctx, t, srv.URL)
 
 	var img images.Image
@@ -95,12 +95,11 @@ func TestKubernetesSysext(t *testing.T) {
 	started := time.Now()
 	var v vm.VM
 	m.call(ctx, api.ToolCreateVM, map[string]any{
-		"name":                kubernetesVMName,
-		"hostname":            kubernetesVMName,
-		"network":             kubernetesNetwork,
-		"kubernetes_version":  version,
-		"require_attestation": false,
-		"wait_for":            string(vm.WaitReady),
+		"name":               kubernetesVMName,
+		"hostname":           kubernetesVMName,
+		"network":            kubernetesNetwork,
+		"kubernetes_version": version,
+		"wait_for":           string(vm.WaitReady),
 	}, &v)
 	t.Logf("create_vm returned after %.1fs: id %s state %s ip %s", time.Since(started).Seconds(), v.ID, v.State, v.IP)
 	require.Equal(t, vm.StateReady, v.State, "create_vm with wait_for ready: lastError %q\n%s", v.LastError, srv.logTail())

@@ -37,9 +37,9 @@
 // they passed; the verifier rejects one vm-manager did not pass.
 // Both units are Type=oneshot without Restart= or OnFailure=: a rejection
 // (exit 2) is a policy decision the host has logged and re-quoting the same
-// PCRs cannot change it; the unit fails visibly and the boot goes on (with
-// require_attestation the fetch stage then times out into emergency.target).
-// The agent itself retries the IMDS with backoff until --timeout.
+// PCRs cannot change it; the unit fails visibly, and vm-manager kills the
+// boot. The agent itself retries the IMDS with backoff until --timeout,
+// quoting again over a fresh nonce when a quote was not taken.
 package main
 
 import (

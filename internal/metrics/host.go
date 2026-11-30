@@ -12,8 +12,6 @@ const hostPrefix = "vm_manager_"
 
 // Attestation states of a VM as the host collector labels them.
 const (
-	// AttestationDisabled: the VM was created without require_attestation.
-	AttestationDisabled = "disabled"
 	// AttestationPending: user-data is still gated behind the initrd quote.
 	AttestationPending = "pending"
 	// AttestationReleased: a verified initrd quote released user-data.
@@ -23,7 +21,7 @@ const (
 )
 
 // AttestationStates lists the states in exposition order.
-var AttestationStates = []string{AttestationDisabled, AttestationPending, AttestationReleased, AttestationFailed}
+var AttestationStates = []string{AttestationPending, AttestationReleased, AttestationFailed}
 
 // Snapshot is what the host collector reads about one VM on each scrape.
 type Snapshot struct {
@@ -101,7 +99,7 @@ func newHostCollector(states []string, proc procReader, log *slog.Logger) *hostC
 		vmState: prometheus.NewDesc(hostPrefix+"vm_state",
 			"1 for the VM's current lifecycle state, 0 for the others.", []string{labelVM, "name", "state"}, nil),
 		vmAttestation: prometheus.NewDesc(hostPrefix+"vm_attestation",
-			"1 for the VM's attestation state (disabled, pending, released, failed), 0 for the others.", []string{labelVM, "name", "state"}, nil),
+			"1 for the VM's attestation state (pending, released, failed), 0 for the others.", []string{labelVM, "name", "state"}, nil),
 		vmInfo: prometheus.NewDesc(hostPrefix+"vm_info",
 			"Constant 1 with the VM's name, network, IP and image for joins.", []string{labelVM, "name", "network", "ip", "image"}, nil),
 		vmCreated: prometheus.NewDesc(hostPrefix+"vm_created_timestamp_seconds",

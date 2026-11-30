@@ -66,8 +66,13 @@ const (
 
 // Image is the set of artifacts one build of images/ produced.
 type Image struct {
-	// Dir is where the artifacts live.
+	// Dir is the image directory servers read: the suite's copy whose
+	// policy.json carries the golden values (locateImage), the artifacts
+	// linked.
 	Dir string
+	// Artifacts is the directory the build put the artifacts in, next to
+	// its keys/.
+	Artifacts string
 	// Version is ImageVersion= (images/mkosi.version).
 	Version string
 	// UKI is the unified kernel image booted with -kernel in the installer
@@ -186,33 +191,54 @@ func New(t *testing.T) *Harness {
 // template) the host has: what `vm-manager serve` picks by default too.
 func requireHost(t *testing.T) (ovmfCode, ovmfVars string) {
 	t.Helper()
+	if err := hostReady(); err != nil {
+		t.Skipf("e2e: %v", err)
+	}
+	return vm.FindOVMF()
+}
+
+// hostReady says what the host lacks to run VMs, nil when nothing.
+func hostReady() error {
 	for _, dev := range []string{"/dev/kvm", "/dev/vhost-vsock"} {
 		f, err := os.OpenFile(dev, os.O_RDWR, 0) // #nosec G304 -- fixed device paths
 		if err != nil {
-			t.Skipf("e2e: %v", err)
+			return err
 		}
 		_ = f.Close()
 	}
 	for _, bin := range []string{qemu.DefaultBinary, tpm.DefaultBinary, "sfdisk"} {
 		if _, err := exec.LookPath(bin); err != nil {
-			t.Skipf("e2e: %s not installed", bin)
+			return fmt.Errorf("%s not installed", bin)
 		}
 	}
-	ovmfCode, ovmfVars = vm.FindOVMF()
+	ovmfCode, ovmfVars := vm.FindOVMF()
 	for _, p := range []string{ovmfCode, ovmfVars} {
 		if _, err := os.Stat(p); err != nil {
-			t.Skipf("e2e: OVMF firmware: %v", err)
+			return fmt.Errorf("OVMF firmware: %w", err)
 		}
 	}
-	return ovmfCode, ovmfVars
+	return nil
 }
 
-// locateImage finds the artifacts in $VM_MANAGER_E2E_IMAGE_DIR or
-// <repo>/images/build, with the version from images/mkosi.version (falling
-// back to the single <imageID>_*.efi in the directory), or skips.
+// locateImage finds the artifacts (findImage) or skips. Its Dir is the
+// suite's copy of the image directory whose policy.json carries the golden
+// values TestMain recorded (suiteGolden); the artifacts stay where the build
+// put them.
 func locateImage(t *testing.T) Image {
 	t.Helper()
-	root := repoRoot(t)
+	img, err := findImage(repoRoot(t))
+	if err != nil {
+		t.Skipf("e2e: %v", err)
+	}
+	require.NotEmpty(t, suiteGolden.dir, "the suite's golden values were not recorded: %v", suiteGolden.err)
+	img.Dir = suiteGolden.dir
+	return img
+}
+
+// findImage finds the artifacts in $VM_MANAGER_E2E_IMAGE_DIR or
+// <root>/images/build, with the version from images/mkosi.version (falling
+// back to the single <imageID>_*.efi in the directory).
+func findImage(root string) (Image, error) {
 	dir := os.Getenv(imageDirEnv)
 	if dir == "" {
 		dir = filepath.Join(root, "images", "build")
@@ -224,19 +250,20 @@ func locateImage(t *testing.T) Image {
 	if version == "" {
 		ukis, _ := filepath.Glob(filepath.Join(dir, imageID+"_*.efi"))
 		if len(ukis) != 1 {
-			t.Skipf("e2e: no images/mkosi.version and %d UKIs in %s; run `make -C images keys base` or set %s", len(ukis), dir, imageDirEnv)
+			return Image{}, fmt.Errorf("no images/mkosi.version and %d UKIs in %s; run `make -C images keys base` or set %s", len(ukis), dir, imageDirEnv)
 		}
 		version = strings.TrimSuffix(strings.TrimPrefix(filepath.Base(ukis[0]), imageID+"_"), ".efi")
 	}
 	img := Image{
-		Dir:     dir,
-		Version: version,
-		UKI:     filepath.Join(dir, imageID+"_"+version+".efi"),
-		DDI:     filepath.Join(dir, imageID+"_"+version+".raw"),
+		Dir:       dir,
+		Artifacts: dir,
+		Version:   version,
+		UKI:       filepath.Join(dir, imageID+"_"+version+".efi"),
+		DDI:       filepath.Join(dir, imageID+"_"+version+".raw"),
 	}
 	for _, p := range []string{img.UKI, img.DDI} {
 		if _, err := os.Stat(p); err != nil {
-			t.Skipf("e2e: image artifact missing: %v; run `make -C images keys base` or set %s", err, imageDirEnv)
+			return Image{}, fmt.Errorf("image artifact missing: %w; run `make -C images keys base` or set %s", err, imageDirEnv)
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, imageID+"_"+version+".roothash")); err == nil { // #nosec G304 G703 -- build artifact under the configured image dir
@@ -245,21 +272,29 @@ func locateImage(t *testing.T) Image {
 	if cert := filepath.Join(dir, imageID+"_"+version+".crt"); fileExists(cert) {
 		img.Certificate = cert
 	}
-	return img
+	return img, nil
 }
 
 // repoRoot walks up from the test's working directory to the module root.
 func repoRoot(t *testing.T) string {
 	t.Helper()
-	dir, err := os.Getwd()
+	dir, err := moduleRoot()
 	require.NoError(t, err)
+	return dir
+}
+
+func moduleRoot() (string, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
+			return dir, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			t.Fatalf("e2e: no go.mod above %s", dir)
+			return "", fmt.Errorf("e2e: no go.mod above %s", dir)
 		}
 		dir = parent
 	}
@@ -270,11 +305,7 @@ func repoRoot(t *testing.T) string {
 // success unless VM_MANAGER_E2E_KEEP is set.
 func stateDir(t *testing.T) string {
 	t.Helper()
-	base := os.TempDir()
-	if len(base) > maxTempBase {
-		base = "/tmp"
-	}
-	dir, err := os.MkdirTemp(base, "vmm-e2e-")
+	dir, err := os.MkdirTemp(tempBase(), "vmm-e2e-")
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		if t.Failed() || os.Getenv(keepEnv) != "" {
@@ -284,6 +315,15 @@ func stateDir(t *testing.T) string {
 		_ = os.RemoveAll(dir)
 	})
 	return dir
+}
+
+// tempBase is $TMPDIR, or /tmp when that is too long for the unix sockets
+// below it.
+func tempBase() string {
+	if base := os.TempDir(); len(base) <= maxTempBase {
+		return base
+	}
+	return "/tmp"
 }
 
 // allocateCID picks a vsock CID well above the range vmspawn and other

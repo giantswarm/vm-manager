@@ -1,39 +1,20 @@
 package cmd
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	"github.com/giantswarm/vm-manager/internal/api"
 	"github.com/giantswarm/vm-manager/internal/attest"
-	"github.com/giantswarm/vm-manager/internal/host"
-	"github.com/giantswarm/vm-manager/internal/images"
 	"github.com/giantswarm/vm-manager/internal/uefivars"
-	"github.com/giantswarm/vm-manager/internal/vm"
 	"github.com/giantswarm/vm-manager/pkg/guestimage"
 )
-
-// goldenHTTPTimeout bounds the attestation lookup on the running server.
-const goldenHTTPTimeout = 10 * time.Second
-
-type imageGoldenOptions struct {
-	imageDirOptions
-	fromVM string
-	clear  bool
-	server string
-	token  string
-}
 
 // imageDirOptions resolve the image directory the image subcommands work on:
 // --image-dir, else <state-dir>/images like the server.
@@ -294,127 +275,6 @@ for the NVRAM template it hands systemd-vmspawn.`,
 	cmd.Flags().StringVar(&cert, "cert", "", "Certificate file to enroll (PEM or DER)")
 	_ = cmd.MarkFlagRequired("cert")
 	return cmd
-}
-
-func newImageGoldenCmd() *cobra.Command {
-	o := &imageGoldenOptions{}
-	cmd := &cobra.Command{
-		Use:   "golden <image-ref> (--from-vm <id> | --clear)",
-		Short: "Record the golden PCR values of an attested VM into the image's policy.json",
-		Long: `Read the verified ready-stage quote of a VM from the running server and write
-its PCRs 0, 2-4, 6, 7 and 13 as the golden values into the policy.json of the image,
-with the server's firmware build (get_host's firmware) as golden_firmware, so the
-verifier (--attestation=verify) can compare every later boot of that image against
-a known-good one and name a firmware change in a mismatch. The VM must have attested
-with --attestation=verify; during bring-up start the server with
---attestation-learn-golden so the first boot is accepted without golden values.
-A released guest image artifact carries values its release pipeline recorded
-with the release's container image; this is for local builds and other firmware.
-
---clear removes the image's golden values instead, the first step of recording
-them again after the firmware changed (PCR 0 measures it): learn mode accepts
-only a PCR without a value, so over stale values the learn boot fails with the
-same golden mismatch. The server reads the policy at start: restart it with
---attestation-learn-golden, boot one VM, record with --from-vm, restart
-without.`,
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runImageGolden(cmd.Context(), o, args[0], cmd.OutOrStdout())
-		},
-	}
-	f := cmd.Flags()
-	f.StringVar(&o.fromVM, "from-vm", "", "ID of the VM whose verified ready-stage quote supplies the values")
-	f.BoolVar(&o.clear, "clear", false, "Remove the image's golden values, to record them again after a firmware change")
-	f.StringVar(&o.server, "server", envOr("VM_MANAGER_SERVER", "http://127.0.0.1:8080"), "Base URL of the running vm-manager server (VM_MANAGER_SERVER)")
-	f.StringVar(&o.token, "token", os.Getenv("VM_MANAGER_TOKEN"), "Bearer token for a server started with --enable-oauth (VM_MANAGER_TOKEN)")
-	o.addFlags(f)
-	cmd.MarkFlagsOneRequired("from-vm", "clear")
-	cmd.MarkFlagsMutuallyExclusive("from-vm", "clear")
-	return cmd
-}
-
-func runImageGolden(ctx context.Context, o *imageGoldenOptions, ref string, out io.Writer) error {
-	o.imageDir = o.dir()
-	catalog, err := images.Load(o.imageDir, slog.Default())
-	if err != nil {
-		return fmt.Errorf("load images: %w", err)
-	}
-	img, err := catalog.Get(ref)
-	if err != nil {
-		return err
-	}
-	if img.Policy == nil {
-		return fmt.Errorf("image %s has no policy.json in %s; run make image-verify and copy build/policy.json next to the image", img.Ref(), o.imageDir)
-	}
-	path := catalog.PolicyPath(img)
-	if o.clear {
-		if err := writeGolden(path, nil, nil); err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(out, "cleared the golden PCR values of %s in %s; restart the server with --attestation-learn-golden, boot one VM and record them with --from-vm\n", img.Ref(), path)
-		return nil
-	}
-
-	att, err := fetchAttestation(ctx, o, o.fromVM)
-	if err != nil {
-		return err
-	}
-	if att.Ready == nil || !att.Ready.Verified {
-		return fmt.Errorf("vm %s has no verified ready-stage quote (initrd verified: %v); boot it with --attestation=verify", o.fromVM, att.Initrd != nil && att.Initrd.Verified)
-	}
-	golden := attest.GoldenFromPCRs(att.Ready.PCRs)
-	if len(golden) != len(attest.GoldenIndexes) {
-		return fmt.Errorf("ready quote of vm %s carries %d of the %d golden PCRs; the server must run with --attestation=verify", o.fromVM, len(golden), len(attest.GoldenIndexes))
-	}
-	var hostInfo host.Info
-	if err := getJSON(ctx, o, "/host", &hostInfo); err != nil {
-		return err
-	}
-	if hostInfo.Firmware == nil {
-		return fmt.Errorf("the server reports no firmware build (get_host: ovmfCode %q), which the golden values belong to", hostInfo.OVMFCode)
-	}
-	fw := &attest.Firmware{SHA256: hostInfo.Firmware.SHA256, Package: hostInfo.Firmware.Package, Version: hostInfo.Firmware.Version}
-
-	if err := writeGolden(path, golden, fw); err != nil {
-		return err
-	}
-	_, _ = fmt.Fprintf(out, "recorded golden sha256 PCRs %s of vm %s (ak %s, firmware %s) into %s\n", indexes(golden), o.fromVM, att.Ready.AKFingerprint, fw, path)
-	return nil
-}
-
-// fetchAttestation reads GET /api/v1/vms/<id>/attestation from the server.
-func fetchAttestation(ctx context.Context, o *imageGoldenOptions, vmID string) (vm.Attestation, error) {
-	var att vm.Attestation
-	err := getJSON(ctx, o, "/vms/"+vmID+"/attestation", &att)
-	return att, err
-}
-
-// getJSON decodes GET <server>/api/v1<path> into v.
-func getJSON(ctx context.Context, o *imageGoldenOptions, path string, v any) error {
-	url := strings.TrimRight(o.server, "/") + api.Prefix + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	if o.token != "" {
-		req.Header.Set("Authorization", "Bearer "+o.token)
-	}
-	resp, err := (&http.Client{Timeout: goldenHTTPTimeout}).Do(req)
-	if err != nil {
-		return fmt.Errorf("query %s: %w", url, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return fmt.Errorf("read %s: %w", url, err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: %s: %s", url, resp.Status, strings.TrimSpace(string(body)))
-	}
-	if err := json.Unmarshal(body, v); err != nil {
-		return fmt.Errorf("decode %s: %w", url, err)
-	}
-	return nil
 }
 
 // writeGolden sets golden.sha256 and golden_firmware in the policy file, or

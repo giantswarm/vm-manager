@@ -148,10 +148,6 @@ spec:
             - --install-timeout={{ .Values.vm.installTimeout }}
             - --boot-timeout={{ .Values.vm.bootTimeout }}
             - --stop-timeout={{ .Values.vm.stopTimeout }}
-            - --attestation={{ .Values.vm.attestation }}
-            {{- if .Values.vm.learnGolden }}
-            - --attestation-learn-golden=true
-            {{- end }}
             {{- with .Values.vm.ovmf.code }}
             - --ovmf-code={{ . }}
             {{- end }}

@@ -41,8 +41,9 @@ const (
 //  2. reboot_vm: the next boot passes none and verifies.
 //  3. Root appends `options <current command line> ipe.enforce=0` to the
 //     loader entry on the ESP and reboot_vm: the boot runs with IPE
-//     permissive, and both of its quotes are rejected with a verdict that
-//     names PCR 12 and the appended option; get_vm reports the rejection.
+//     permissive, its initrd quote is rejected with a verdict that names
+//     PCR 12 and the appended option, and vm-manager kills it: the VM is
+//     failed with that reason and never ready.
 func TestKernelCommandLineAttestation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), cmdlineTestTimeout)
 	defer cancel()
@@ -50,20 +51,17 @@ func TestKernelCommandLineAttestation(t *testing.T) {
 	image := locateImage(t)
 	dir := stateDir(t)
 
-	// PCR 12 is never golden: learn mode accepts the firmware PCRs of a
-	// local build and still judges it.
-	srv := startServer(ctx, t, dir, image.Dir, "--attestation=verify", flagLearnGolden)
+	srv := startServer(ctx, t, dir, image.Dir)
 	m := newMCPClient(ctx, t, srv.URL)
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": cmdlineNetwork, "cidr": cmdlineCIDR}, nil)
 
 	var v vm.VM
 	m.call(ctx, api.ToolCreateVM, map[string]any{
-		"name":                cmdlineVM,
-		"hostname":            cmdlineVM,
-		"network":             cmdlineNetwork,
-		"user_data":           ignitionConfig(t),
-		"require_attestation": true,
-		"wait_for":            string(vm.WaitReady),
+		"name":      cmdlineVM,
+		"hostname":  cmdlineVM,
+		"network":   cmdlineNetwork,
+		"user_data": ignitionConfig(t),
+		"wait_for":  string(vm.WaitReady),
 	}, &v)
 	require.Equal(t, vm.StateReady, v.State, "create_vm with wait_for ready: lastError %q\n%s", v.LastError, srv.logTail())
 	g := &guest{m: m, id: v.ID}
@@ -106,26 +104,21 @@ func TestKernelCommandLineAttestation(t *testing.T) {
 		entry := g.sh(ctx, `entry=$(ls /boot/loader/entries/*.conf) && echo "options $(cat /proc/cmdline) ipe.enforce=0" >>"$entry" && sync && cat "$entry"`)
 		t.Logf("loader entry after the change:\n%s", entry)
 
-		// Only the first installed boot fetches user-data, so a later boot
-		// is not held at its initrd: it comes up with both verdicts on record.
-		reboot(t)
-		g.waitSSH(ctx)
-		assert.Equal(t, "0", g.sh(ctx, "cat "+ipeEnforce), "the option took effect: IPE is permissive in this boot")
+		require.NotNil(t, v.BootedAt)
+		before := *v.BootedAt
+		m.call(ctx, api.ToolRebootVM, map[string]any{"id": v.ID}, &v)
+		v = waitRefused(ctx, t, m, v.ID, refusedWithin)
+		require.NotNil(t, v.BootedAt)
+		assert.True(t, v.BootedAt.After(before), "the refused boot is the one after the change")
+		assert.True(t, strings.HasPrefix(v.LastError, "initrd attestation rejected: "+cmdlineRejected), "get_vm names the rejection: %q", v.LastError)
+		assert.Contains(t, v.LastError, `ipe.enforce=0" (vm-manager passed none)`, "the rejection quotes the command line")
 
 		att := getAttestation(ctx, t, m, v.ID)
 		require.NotNil(t, att.Initrd)
-		require.NotNil(t, att.Ready)
-		for stage, q := range map[string]*vm.Quote{"initrd": att.Initrd, "ready": att.Ready} {
-			t.Logf("%s verdict: %s", stage, q.Message)
-			assert.False(t, q.Verified, "the %s quote of the changed boot", stage)
-			assert.True(t, strings.HasPrefix(q.Message, cmdlineRejected), "the %s verdict names pcr 12: %q", stage, q.Message)
-			assert.Contains(t, q.Message, `ipe.enforce=0" (vm-manager passed none)`, "the %s verdict quotes the command line", stage)
-		}
+		t.Logf("initrd verdict: %s", att.Initrd.Message)
+		assert.False(t, att.Initrd.Verified, "the initrd quote of the changed boot")
 		assert.Equal(t, pcr11, att.Initrd.PCRs[attest.PCRUKI], "pcr 11 is the same as in the unchanged boot: it does not see the change")
-		assert.True(t, strings.HasPrefix(v.LastError, "initrd attestation rejected: "+cmdlineRejected), "get_vm names the rejection: %q", v.LastError)
-		res, err := g.run(ctx, "systemctl is-failed vm-agent-attest.service")
-		require.NoError(t, err)
-		assert.Equal(t, "failed", strings.TrimSpace(res.Stdout), "the agent's unit fails visibly")
+		assert.Nil(t, att.Ready, "the boot ended at its initrd quote")
 	})
 
 	var deleted api.DeletedResponse

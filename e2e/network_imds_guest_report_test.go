@@ -43,7 +43,7 @@ func TestNetworkIMDSGuestReport(t *testing.T) {
 	dir := stateDir(t)
 	_, testKey := generateSSHKey(t, dir)
 	imageDir := privateImageDir(t, image.Dir, filepath.Join(dir, "images"), images.SysupdateDirName)
-	srv := startServer(ctx, t, dir, imageDir, flagLearnGolden)
+	srv := startServer(ctx, t, dir, imageDir)
 	m := newMCPClient(ctx, t, srv.URL)
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": guestReportNetwork, "cidr": guestReportCIDR}, nil)
 

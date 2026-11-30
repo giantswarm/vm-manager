@@ -46,16 +46,17 @@ below are the last full run on the development host.
 | `TestInstallBoot` | QEMU directly (`internal/runtime/qemu`, `internal/tpm`) with user networking, booted as a machine vm-manager did not start (SMBIOS vendor `vm-manager-e2e`, no IMDS) | installer boot, sysinstall onto a blank disk, partition UUIDs, installed boot to `READY=1`, ssh over vsock | `install_seconds=12`, `boot_to_ready_seconds=11-15` |
 | `TestInstallBootSystemdBoot` | as `TestInstallBoot`, the installer booted through systemd-boot from a copy of the base DDI instead of `-kernel` (the firmware's fallback) | sysinstall finds the UKI on the ESP automounted at `/boot` and installs; the rest as `TestInstallBoot` | as `TestInstallBoot` |
 | `TestNetworkIMDS` | `vm-manager serve` as a child process through `/mcp`, the image directory without its sysupdate tree | `create_network`, `create_vm` with `wait_for: ready` and no Kubernetes version; hostname, ssh key and instance id from the IMDS; `is-system-running` clean, `vm-kubernetes.service` succeeded on the missing `/kubernetes-version`; no TCP or UDP listener on 22, 5353 or 5355, sshd only on its vsock socket and refusing passwords, resolved without LLMNR and mDNS; `systemd-report` upload arrived; `forward_port` serves a listener the test starts and reaches no sshd on 22; `delete_vm`, `delete_network`, SIGTERM leave no qemu or swtpm | `api_install_seconds`, `api_boot_to_ready_seconds` in the same range |
-| `TestNetworkIMDSOverlappingCIDRs` | `vm-manager serve` through `/mcp` with `--attestation=verify` in learn mode | two networks with one CIDR, a VM with its own user-data on each at the same address: each applied its own user-data and reads its own instance id and hostname from the IMDS every time, both attest with their own keys | 60 s for two VMs |
-| `TestNetworkIMDSUserDataGone` | MCP with `--attestation=verify` in learn mode | attested user-data applied by Ignition, then consumed: `userDataConsumedAt` recorded, no file below the VM's state directory holds it, `/user-data` answers 410 from the guest; after `reboot_vm` the boot attests again, Ignition stays idle, what it wrote is there and `/user-data` is still 410 | 46 s |
+| `TestNetworkIMDSOverlappingCIDRs` | `vm-manager serve` through `/mcp` | two networks with one CIDR, a VM with its own user-data on each at the same address: each applied its own user-data and reads its own instance id and hostname from the IMDS every time, both attest with their own keys | 60 s for two VMs |
+| `TestNetworkIMDSUserDataGone` | MCP | attested user-data applied by Ignition, then consumed: `userDataConsumedAt` recorded, no file below the VM's state directory holds it, `/user-data` answers 410 from the guest; after `reboot_vm` the boot attests again, Ignition stays idle, what it wrote is there and `/user-data` is still 410 | 46 s |
 | `TestIgnition` | MCP | user-data as Ignition JSON: the first installed boot applies its files and unit from the initrd stages, a reboot leaves Ignition idle | first installed boot |
 | `TestHostIsolation` | `vm-manager serve` as root in its container image built from the Dockerfile (`--launcher process`, the chart's security context), through MCP | three VMs, two of them on one network, reach READY=1; from `/proc/<pid>/status` each VM's QEMU and swtpm run as the VM's own uid and group, distinct per VM, with every capability set empty, `NoNewPrivs`, QEMU under two seccomp filters (its `-sandbox` and the io_uring denial) and its network's group; as one VM's user inside the container, the other VM's variable store, vTPM state, disk, port and processes, the port of its neighbour on its own network, and vm-manager's record and key of the VM itself are out of reach | VM boot times as `TestNetworkIMDS` |
 | `TestPersistentEtc` | MCP | a file and an enabled unit in `/etc` survive `reboot_vm`; host key and machine ID unchanged; var unmounted cleanly (no `recovering journal`); a reboot from inside the guest comes back ready as a new QEMU process | `reboot_to_ready_seconds=11` |
 | `TestKubernetesSysext` | MCP | lockdown at confidentiality (root cannot open `/dev/port` or `/proc/kcore`) and `kptr_restrict` 1 (zeros in `/proc/net/unix` without `CAP_SYSLOG`); `vm-kubernetes.service` pulls the sysext, merges it, containerd and kubelet up, PCR 13 equals `policy.json`, the root's and the sysext's verity devices verified by the kernel, the Cilium CNI sysext's `cilium-cni` executes from `/usr/lib/cni`, cgroup2 is at `/sys/fs/cgroup` and its sysctl drop-in sets `rp_filter` 0 on `all` and on a new `lxc*` link; with IPE, a copy of `cilium-cni` in `/opt/cni/bin` is refused, a sysext file executes but is refused as a kernel module and firmware by IPE and as a kexec image (by `kexec_load_disabled`, before IPE) while the base root's modules load | `kubernetes_pull_seconds=2`, `kubernetes_unit_seconds=2.7` |
-| `TestGuestNoLogin` | MCP, `require_attestation` in learn mode | no getty and no debug shell can start (masked), emergency and rescue mode run no shell, no getty or login process; after root appends `systemd.imds=no systemd.debug_shell rd.systemd.debug_shell` to the loader entry and `reboot_vm`, systemd still starts both attestation units, the ready quote is judged and rejected naming that command line, and no shell starts | one install, two boots |
+| `TestGuestNoLogin` | MCP | no getty and no debug shell can start (masked), emergency and rescue mode run no shell, no getty or login process; after root appends `systemd.imds=no systemd.debug_shell rd.systemd.debug_shell` to the loader entry and `reboot_vm`, systemd still starts the attestation units, a quote is rejected naming that command line and the boot is killed, its console showing the initrd's attestation unit started and no root shell | one install, two boots |
 | `TestIPE` | QEMU directly, as `TestInstallBoot`, with the image certificate in the VM's db | the IPE policy active and enforcing, the certificate on `.platform`, the root opened with its signature; a copy of an image binary does not run from `/var/tmp`, `/etc`, `/run`, `/tmp` or `/root`, nor does a script on var (bash reading it does); no `CAP_MAC_ADMIN` anywhere, usermode helpers included, so root can neither switch enforcement off (a core_pattern helper tries) nor load a policy; the policy, from the initrd's `/run/ipe`, pins every operation but EXECUTE to the image's root hash; the layer keyring flags on the command line, kexec off, the `.dm-verity` keyring sealed with the image's Giant Swarm layer certificate alone, a key from the root refused; after a reboot that root prepared (a mask for the policy in `/etc/ipe`, a manager drop-in restoring the capability) both are dropped, and var was unmounted cleanly through the exitrd | 42 s for install and two boots |
-| `TestAttestation` | three servers in turn: learn mode, verify with the recorded golden values (also a VM with two `layer_certificates`), verify on `OVMF_CODE.secboot.4m.fd` | verified initrd and ready quotes, user-data applied, `golden_firmware` recorded; both layer certificates and the Giant Swarm one in the sealed `.dm-verity` keyring, both digests in the ready verdict (PCR 15), a further `layer-certificate:` measurement from the root rejected by the verifier, naming the digest; `golden mismatch` on PCR 0 and 7 with the other firmware, naming the recorded build, user-data gated, Ignition in its fetch loop | 111 s for the three |
-| `TestKernelCommandLineAttestation` | MCP | PCR 12: the first installed boot (`ignition.firstboot` through the stub's SMBIOS extra) and a `reboot_vm` verify at both stages; after root appends `options <command line> ipe.enforce=0` to the loader entry, the next boot runs with IPE permissive and both of its quotes are rejected naming PCR 12 and the option, while PCR 11 is unchanged | install and three boots |
+| `TestAttestation` | servers in turn over a private `policy.json`: without golden values, after `vm-manager image golden` recorded them (also a VM with two `layer_certificates`), on `OVMF_CODE.secboot.4m.fd` | a VM of a policy without golden values killed at its initrd quote (`no golden value`), user-data never released; the recording reproduces the suite's values bit for bit and names `golden_firmware`; verified initrd and ready quotes, user-data applied; both layer certificates and the Giant Swarm one in the sealed `.dm-verity` keyring, both digests in the ready verdict (PCR 15), a further `layer-certificate:` measurement from the root rejected naming the digest and the VM killed; `golden mismatch` on PCR 0 and 7 with the other firmware, naming the recorded build, the VM killed before user-data is released | about 3 min |
+| `TestAttestationSkipped` | MCP | a boot that skips `vm-agent-attest.service` is killed and the VM failed, never ready: a loader entry with `systemd.imds=no`, a loader entry masking the unit on the kernel command line, a mask in the persistent `/etc` (the initrd quote verifies, the ready quote never comes) | three VMs, each installed and rebooted |
+| `TestKernelCommandLineAttestation` | MCP | PCR 12: the first installed boot (`ignition.firstboot` through the stub's SMBIOS extra) and a `reboot_vm` verify at both stages; after root appends `options <command line> ipe.enforce=0` to the loader entry, the next boot runs with IPE permissive, its initrd quote is rejected naming PCR 12 and the option while PCR 11 is unchanged, and the VM is killed | install and three boots |
 | `TestKubernetesCluster` | MCP plus the host's `kubectl` through `forward_port` 6443 | on the IPE image with kernel lockdown at confidentiality: control plane from CAPI 1.14-shaped Ignition (`ExecStart=/bin/bash /etc/kubeadm.sh`, ordered `After=vm-kubernetes.service`), every image from gsoci through a mirror on the host holding copies signed with the build's key, Cilium from cilium-app, a worker joined with a bootstrap token, two Ready nodes with `giantswarm-vm://` providerIDs, cross-node DNS, clean units and unmanaged CNI links; on the worker a pod of an image signed with the Giant Swarm key (running as a user named in the image's `/etc/passwd`) and one signed with the installation's key (`layer_certificates`) run, every `containerd-erofs-*` dm-verity device backs a running container, the IMDS refuses `/user-data`, `/attest/nonce` and `/report` from a pod's network namespace while the node reaches it, an image with a layer outside its signatures fails at pull naming that layer, and a file of the running pod's layer is refused as a kernel module, firmware and kexec image; every route to executable memory around IPE (`e2e/execroutes`: `/proc/self/mem`, `mprotect` adding write or execute, `READ_IMPLIES_EXEC`, `ptrace`) refused in a pod without a `securityContext` and in a transient host service, with the kubelet's `seccompDefault` from the sysext's drop-in | `cp_ready_seconds`, `worker_join_seconds`, `layer_registry_seconds` |
 
 `TestKubernetesCluster` runs containers only from signed dm-verity layers
@@ -112,13 +113,13 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   answer the same status and code; `statusFor` also maps the VM service's
   milestone errors `vm.ErrTimeout` (504 `timeout`) and `vm.ErrFailed` (500
   `vm_failed`).
-- `internal/attest` — the `imds.Attestor` behind `--attestation=verify` (the
-  default): nonces, AK pinning per VM on the first verified initrd quote, PCR 11
-  against the image's `policy.json` phase paths, PCRs 0, 2-4, 6, 7 (and 13 at
-  ready, `SysextPCR`) against its golden values; PCR 1 and 5 are recorded, not
-  compared. `--attestation-learn-golden` accepts and records missing golden
-  values for `vm-manager image golden`. `--attestation=noop` runs
-  `imds.NoopAttestor`, which verifies nothing.
+- `internal/attest` — the `imds.Attestor` of every server, `Verifier`: nonces,
+  AK pinning per VM on the first verified initrd quote (restored from the VM's
+  record after a restart, `Pin`), PCR 11 against the image's `policy.json`
+  phase paths, PCRs 0, 2-4, 6, 7 (and 13 at ready, `SysextPCR`) against its
+  golden values, a PCR without one rejected; PCR 1 and 5 are recorded, not
+  compared. `Recorder` is the reference boot of `vm-manager image golden`:
+  every check but the golden comparison; serve never builds one.
 - `internal/host` — the host capability service behind `get_host`: kernel, CPUs,
   memory, `/dev/kvm` and `/dev/vhost-vsock` access, qemu / swtpm / systemd
   versions, the OVMF code image VMs boot with (`--ovmf-code`) and its build (the
@@ -274,24 +275,22 @@ curl -s localhost:18080/api/v1/openapi.yaml
 ```
 
 The full loop with a guest, on a host where `GET /api/v1/host` says `ready`. A fresh
-`images/build/policy.json` has no golden PCR values and the default
-`--attestation=verify` rejects every quote without them, so the first server runs in
-learn mode; `vm-manager image golden` records the values of one attested VM and the
-server is restarted without the flag (`e2e/attestation_test.go` does the same):
+`images/build/policy.json` has no golden PCR values and the server rejects every quote
+without them, so `vm-manager image golden` records them first, as the release pipeline
+does: it boots a reference VM on this host's firmware in its own process and then
+verifies a fresh VM against the values (the e2e suite's `TestMain` does the same):
 
 ```sh
 make -C images                                            # images/build/giantswarm-vm-base_<v>.{efi,raw}, sysupdate/, policy.json
-./vm-manager serve -v --listen 127.0.0.1:18080 --state-dir /tmp/vmm --image-dir images/build \
-    --attestation-learn-golden                            # bring-up only, until image golden ran
+./vm-manager image golden giantswarm-vm-base --image-dir images/build
+./vm-manager serve -v --listen 127.0.0.1:18080 --state-dir /tmp/vmm --image-dir images/build
 
 API=localhost:18080/api/v1
 curl -s $API/images | jq '.[] | {id, version, kubernetesVersions}'
 curl -s -X POST $API/networks -d '{"name":"lab","cidr":"192.168.130.0/24"}' | jq .gateway
 ID=$(curl -s -X POST $API/vms -d '{"name":"node-1","network":"lab","wait_for":"installed"}' | jq -r .id)
 curl -s $API/vms/$ID | jq '{state, ip, lastError}'       # booting -> attesting -> ready
-curl -s $API/vms/$ID/attestation | jq                     # initrd and ready quote, learned PCRs
-./vm-manager image golden giantswarm-vm-base --from-vm $ID --server http://127.0.0.1:18080 --image-dir images/build
-# restart serve without --attestation-learn-golden: later VMs verify against the recorded values
+curl -s $API/vms/$ID/attestation | jq                     # initrd and ready quote, both verified
 curl -s "$API/vms/$ID/console?lines=40" | jq -r .console
 curl -s -X POST $API/vms/$ID/exec -d '{"command":["systemctl","is-system-running"]}' | jq .
 curl -s -X DELETE $API/vms/$ID -o /dev/null -w '%{http_code}\n'
@@ -334,8 +333,8 @@ With `mcp-debug` or any MCP client, point it at `http://127.0.0.1:18080/mcp`.
   cannot reach one.
 - **Attestation.** `get_vm_attestation` shows both stages with the PCRs the agent quoted
   and the verifier's reason; compare against `policy.json` (`pcr11` per phase path,
-  `sysexts` with the sha256 per Kubernetes and CNI sysext, `golden.sha256`). A server in learn mode logs a warning
-  at startup and reports learned PCRs on the VM.
+  `sysexts` with the sha256 per Kubernetes and CNI sysext, `golden.sha256`). A refused boot's
+  reason is the VM's `lastError`.
 - **e2e leftovers.** `VM_MANAGER_E2E_KEEP=1 make e2e` keeps every test's state directory
   (consoles, guest journals, TPM state, disks, the server's log) and prints the path;
   without it only failing tests keep theirs.
@@ -478,11 +477,7 @@ agentlab vm-manager-test                             # 401 anonymous -> token ac
 
 The pod's OVMF is Ubuntu's `ovmf-generic` at the version the `Dockerfile` pins, not the
 host's. A released guest image artifact carries golden values recorded with its release's
-container image; a local build whose `policy.json` was recorded on the host needs
-`vm-manager image golden` once against a VM the pod booted in learn mode, and again after
-a release that changes the firmware (README, Attestation, "Recording golden values
-again"; agentlab's docs/vm-manager.md has the lab recipe), or
+container image; a local build records them with the container image the pod runs,
 `hack/guest-image-golden.sh vm-manager:dev images/build` before the lab pushes it (no
-other vm-manager may run on the host: vsock CIDs are host-global). `get_host` names the
-build the pod boots with, and the proof boots its VM with `require_attestation: true`
-from then on.
+other vm-manager may run on the host: vsock CIDs are host-global), and again after a
+release that changes the firmware. `get_host` names the build the pod boots with.

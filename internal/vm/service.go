@@ -86,8 +86,8 @@ type Options struct {
 	Notify   Notifier
 	// Vsock reaches the guests' sshd for Exec; nil uses HostVsock.
 	Vsock VsockDialer
-	// Attestor judges guest quotes; nil uses imds.NoopAttestor, which accepts
-	// every quote and is for bring-up only.
+	// Attestor judges guest quotes (attest.Verifier); required: a VM boots
+	// only to be attested.
 	Attestor imds.Attestor
 	// OVMFCode and OVMFVarsTemplate are the firmware files; empty runs FindOVMF.
 	OVMFCode         string
@@ -122,6 +122,7 @@ func (o *Options) defaults() error {
 	for name, ok := range map[string]bool{
 		"StateDir": o.StateDir != "", "Images": o.Images != nil, "Storage": o.Storage != nil,
 		"TPM": o.TPM != nil, "Runtime": o.Runtime != nil, "Networks": o.Networks != nil, "Notify": o.Notify != nil,
+		"Attestor": o.Attestor != nil,
 	} {
 		if !ok {
 			missing = append(missing, name)
@@ -133,9 +134,6 @@ func (o *Options) defaults() error {
 	}
 	if o.UIDBase != 0 && (o.UIDBase < MinUIDBase || o.UIDBase > MaxUIDBase) {
 		return fmt.Errorf("vm: UIDBase %d is outside %d..%d", o.UIDBase, MinUIDBase, MaxUIDBase)
-	}
-	if o.Attestor == nil {
-		o.Attestor = &imds.NoopAttestor{}
 	}
 	if o.Vsock == nil {
 		o.Vsock = HostVsock{}
@@ -222,6 +220,9 @@ type process struct {
 	wait     <-chan proc.ExitStatus
 	notify   <-chan qemu.Notification
 	timedOut bool
+	// refused is the reason the process was killed for its attestation
+	// (refuseLocked), "" otherwise.
+	refused string
 	// cmdlineExtra is the command line the process passed to systemd-stub
 	// (qemu.Spec.KernelCmdlineExtra); a reattached process leaves it empty.
 	cmdlineExtra string
@@ -298,6 +299,7 @@ func (s *Service) Load(ctx context.Context) error {
 		s.mu.Lock()
 		s.vms[e.rec.ID] = e
 		s.mu.Unlock()
+		s.restorePin(e)
 		if e.rec.State.Live() {
 			s.reattachOrStop(ctx, e)
 		}
@@ -307,6 +309,18 @@ func (s *Service) Load(ctx context.Context) error {
 	}
 	s.broadcast()
 	return nil
+}
+
+// restorePin hands the attestor the key the VM's last verified initrd quote
+// was signed with, from the record an earlier vm-manager persisted, before
+// the VM is reattached: a ready quote of a boot that straddles the restart
+// meets the key its initrd quote enrolled, and every later boot of the VM
+// must quote with it as well.
+func (s *Service) restorePin(e *entry) {
+	p, ok := s.opts.Attestor.(Pinner)
+	if q := e.rec.Attestation.Initrd; ok && q != nil && q.Verified && q.AKFingerprint != "" {
+		p.Pin(e.rec.ID, q.AKFingerprint)
+	}
 }
 
 // reattachOrStop picks the processes of a VM recorded live back up, or

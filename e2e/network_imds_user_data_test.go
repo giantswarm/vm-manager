@@ -42,7 +42,7 @@ func TestNetworkIMDSUserDataGone(t *testing.T) {
 	image := locateImage(t)
 	dir := stateDir(t)
 	imageDir := privateImageDir(t, image.Dir, filepath.Join(dir, "images"), images.SysupdateDirName)
-	srv := startServer(ctx, t, dir, imageDir, "--attestation=verify", flagLearnGolden)
+	srv := startServer(ctx, t, dir, imageDir)
 	m := newMCPClient(ctx, t, srv.URL)
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": userDataGoneNetwork, "cidr": userDataGoneCIDR}, nil)
 
@@ -50,12 +50,11 @@ func TestNetworkIMDSUserDataGone(t *testing.T) {
 	userData := ownerIgnition(t, owner)
 	var v vm.VM
 	m.call(ctx, api.ToolCreateVM, map[string]any{
-		"name":                userDataGoneVM,
-		"hostname":            userDataGoneVM,
-		"network":             userDataGoneNetwork,
-		"user_data":           userData,
-		"require_attestation": true,
-		"wait_for":            string(vm.WaitReady),
+		"name":      userDataGoneVM,
+		"hostname":  userDataGoneVM,
+		"network":   userDataGoneNetwork,
+		"user_data": userData,
+		"wait_for":  string(vm.WaitReady),
 	}, &v)
 	require.Equal(t, vm.StateReady, v.State, "create_vm: lastError %q\n%s", v.LastError, srv.logTail())
 	assertVerified(t, getAttestation(ctx, t, m, v.ID))

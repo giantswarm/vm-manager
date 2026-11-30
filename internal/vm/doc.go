@@ -25,10 +25,11 @@
 //	installing  -> booting      installer exited 0 (sysinstall rebooted, -no-reboot ended QEMU)
 //	installing  -> failed       installer exited non-zero, or InstallTimeout (killed); console tail in LastError
 //	installing  -> stopped      installer exited 0 but Close began before phase B started; Start resumes it
-//	booting     -> attesting    RequireAttestation and the guest fetched its first nonce
-//	booting     -> ready        READY=1
-//	attesting   -> ready        READY=1 (user-data was released by a verified initrd quote before)
-//	booting|attesting -> running   BootTimeout without READY=1; LastError notes it, the guest keeps running
+//	booting     -> attesting    the guest fetched its first nonce
+//	booting|attesting -> ready  READY=1 after a verified ready-stage quote of the boot
+//	booting|attesting -> stopping  a rejected quote, READY=1 without a verified ready-stage quote, or BootTimeout without one: QEMU is killed (refuseLocked)
+//	stopping    -> failed       the refused boot's process exited; LastError is the reason
+//	booting|attesting -> running   BootTimeout without READY=1 after a verified ready-stage quote; LastError notes it, the guest keeps running
 //	running     -> ready        a late READY=1
 //	<live>      -> stopping     Stop, Reboot, Delete
 //	stopping    -> stopped      process exited
@@ -58,8 +59,8 @@
 // # Milestones Create can wait for
 //
 // Spec.WaitFor blocks Create until installed (InstalledAt set), attested
-// (Attestation.UserDataReleased, which is immediate on phase B start when
-// attestation is not required) or ready (ReadyAt set). A failure returns the
+// (Attestation.UserDataReleased, after a verified initrd quote) or ready
+// (ReadyAt set). A failure returns the
 // record with ErrFailed, an overrun ErrTimeout while the VM continues.
 //
 // # Attestation
@@ -68,18 +69,21 @@
 // VM the network named for the connection, on that network and at the
 // client address -> instance snapshot; networks may share a CIDR),
 // imds.ReportSink (last systemd-report upload, report.json) and wraps the
-// configured imds.Attestor so that a verified initrd quote sets
-// Attestation.UserDataReleased (imds.ReleasesUserData); the ready-stage quote
-// is recorded for get_vm_attestation. The first rejected quote of a boot is
-// LastError (READY=1 keeps it), behind the vtpm not responding note when the
-// run's console shows the guest's TPM calls failing, a firmware vTPM stall
-// that loses the measurements the quote is checked against. Attestation is
-// reset on every installed boot, so user-data is gated again after Start. Without RequireAttestation
-// user-data is released as soon as phase B starts. The boot it was released
-// to consumes it once past Ignition, at its verified ready-stage quote or
-// READY=1, whichever comes first: UserDataConsumedAt is persisted, the copy
-// in memory and the file are dropped, /user-data answers 410, and no later
-// boot gets ignition.firstboot.
+// configured imds.Attestor, which Options requires, so that a verified initrd
+// quote sets Attestation.UserDataReleased (imds.ReleasesUserData) and a
+// verified ready-stage quote is what READY=1 needs to make the boot ready.
+// A rejected quote of either stage ends the boot (refuseLocked): QEMU is
+// killed and the VM failed with the verdict as LastError, behind the vtpm
+// not responding note when the run's console shows the guest's TPM calls
+// failing, a firmware vTPM stall that loses the measurements the quote is
+// checked against. So does READY=1 without a verified ready-stage quote of
+// the boot, and BootTimeout without one. Attestation is reset on every
+// installed boot, so user-data is gated again after Start and every boot is
+// judged anew; Load hands the attestor the key of each VM's last verified
+// initrd quote (Pinner). The boot user-data was released to consumes it once
+// past Ignition, at its verified ready-stage quote: UserDataConsumedAt is
+// persisted, the copy in memory and the file are dropped, /user-data answers
+// 410, and no later boot gets ignition.firstboot.
 //
 // # State directory
 //

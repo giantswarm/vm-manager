@@ -35,7 +35,7 @@ const (
 
 // TestNetworkIMDSOverlappingCIDRs runs a VM with its own user-data on each of
 // two networks that share a CIDR, so both VMs hold the same address, with
-// attestation verified (learn mode). Each network's IMDS must answer for its
+// attestation verified. Each network's IMDS must answer for its
 // own VM only: each guest applied its own user-data, reads its own instance
 // id, and both VMs attest with their own keys, the nonce and quotes of each
 // booked to its own record.
@@ -48,7 +48,7 @@ func TestNetworkIMDSOverlappingCIDRs(t *testing.T) {
 	// Without the sysupdate tree the VMs run without Kubernetes: the test is
 	// about the IMDS, not the sysext pull.
 	imageDir := privateImageDir(t, image.Dir, filepath.Join(dir, "images"), images.SysupdateDirName)
-	srv := startServer(ctx, t, dir, imageDir, "--attestation=verify", flagLearnGolden)
+	srv := startServer(ctx, t, dir, imageDir)
 	m := newMCPClient(ctx, t, srv.URL)
 
 	type node struct {
@@ -67,12 +67,11 @@ func TestNetworkIMDSOverlappingCIDRs(t *testing.T) {
 	for _, n := range nodes {
 		started := time.Now()
 		m.call(ctx, api.ToolCreateVM, map[string]any{
-			"name":                n.name,
-			"hostname":            n.name,
-			"network":             n.network,
-			"user_data":           ownerIgnition(t, n.owner),
-			"require_attestation": true,
-			"wait_for":            string(vm.WaitReady),
+			"name":      n.name,
+			"hostname":  n.name,
+			"network":   n.network,
+			"user_data": ownerIgnition(t, n.owner),
+			"wait_for":  string(vm.WaitReady),
 		}, &n.v)
 		t.Logf("create_vm_seconds=%.1f (%s on %s): id %s state %s ip %s", time.Since(started).Seconds(), n.name, n.network, n.v.ID, n.v.State, n.v.IP)
 		require.Equal(t, vm.StateReady, n.v.State, "create_vm %s: lastError %q\n%s", n.name, n.v.LastError, srv.logTail())

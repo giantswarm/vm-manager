@@ -224,9 +224,11 @@ func TestKubernetesCluster(t *testing.T) {
 	untrustedKey := newLayerKey(t, []byte(untrustedCert.KeyPEM), []byte(untrustedCert.PEM))
 
 	t.Setenv("VM_MANAGER_BOOT_TIMEOUT", clusterBootTimeout.String())
-	// Attestation verifies by default; the shared image dir carries no golden
-	// values, so learn them (the initrd quote and the AK pin are still enforced).
-	srv := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
+	// Every node attests against the golden values TestMain recorded: the
+	// initrd quote releases its bootstrap user-data, the ready quote (PCR 13
+	// the Kubernetes and CNI sysexts, PCR 15 the layer certificates) makes
+	// it ready.
+	srv := startServer(ctx, t, dir, image.Dir)
 	m := newMCPClient(ctx, t, srv.URL)
 	var img images.Image
 	m.call(ctx, api.ToolGetImage, map[string]any{"ref": imageID}, &img)
@@ -328,11 +330,7 @@ func (c *cluster) createNode(ctx context.Context, name string, memoryMiB int, us
 		"kubernetes_version": c.version,
 		"user_data":          userData,
 		"layer_certificates": c.layerCertificates,
-		// TODO: require_attestation true once the initrd attestation agent
-		// (vm-agent attest --stage=initrd) ships in the image; until then
-		// the IMDS would never release the user-data (TestIgnition, gated).
-		"require_attestation": false,
-		"wait_for":            string(vm.WaitInstalled),
+		"wait_for":           string(vm.WaitInstalled),
 	}
 	if memoryMiB > 0 {
 		args["memory_mib"] = memoryMiB

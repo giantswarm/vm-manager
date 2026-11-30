@@ -14,12 +14,9 @@
 # Exit codes of the agent: 0 verified; 2 rejected by the verifier (its reason
 # is printed, e.g. a golden mismatch of PCR 0-7 or an unknown AK); 1 any other
 # error (no IMDS within --timeout, no TPM). 2 and 1 fail this unit, visibly on
-# the console and in the journal, but not the boot: no OnFailure=. With
-# require_attestation the IMDS keeps answering /user-data with 503, Ignition's
-# fetch stage retries until its 2-minute timeout and the boot lands in
-# emergency.target; without it user-data is already released and the boot
-# proceeds with the failed unit on record (get_vm_attestation shows the
-# verdict either way).
+# the console and in the journal; no OnFailure=. vm-manager kills a boot whose
+# quote it rejected, and the IMDS never releases /user-data without a verified
+# one: a boot without this quote reaches neither Ignition's config nor ready.
 [Unit]
 Description=Attest the initrd to vm-manager (TPM quote, releases user-data)
 Documentation=https://github.com/giantswarm/vm-manager/blob/main/images/README.md
