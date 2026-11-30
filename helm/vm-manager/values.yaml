@@ -129,8 +129,9 @@ metrics:
   # -- Serve the Prometheus exposition at GET /metrics, outside the OAuth
   # guard like /healthz.
   enabled: true
-  # -- Series kept per VM from one systemd-report upload.
-  guestSeriesLimit: 1000
+  # -- Series kept per VM from one systemd-report upload, 1 to 1000: the
+  # guests' series are tenant data, so the limit can be lowered, never raised.
+  guestSeriesLimit: 1000  # @schema minimum: 1; maximum: 1000
 
 mcp:
   # -- MCP endpoint path (the REST API is always served).

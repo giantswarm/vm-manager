@@ -54,7 +54,7 @@ chart installs it as `components.vm-manager`.
 | vm.ovmf.code | string | `""` | OVMF firmware code image and variable store template; empty probes the known locations (the image ships Ubuntu's under /usr/share/OVMF). |
 | vm.ovmf.vars | string | `""` |  |
 | metrics.enabled | bool | `true` | Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz. |
-| metrics.guestSeriesLimit | int | `1000` | Series kept per VM from one systemd-report upload. |
+| metrics.guestSeriesLimit | int | `1000` | Series kept per VM from one systemd-report upload, 1 to 1000: the guests' series are tenant data, so the limit can be lowered, never raised. |
 | mcp.path | string | `"/mcp"` | MCP endpoint path (the REST API is always served). |
 | oauth.enabled | bool | `false` | Make vm-manager an OAuth 2.1 resource server (mcp-oauth): the MCP endpoint and the REST API require a bearer token the platform identity provider issued, and every call carries the caller's identity. On the Agent Platform muster forwards the session's IdP id_token to this server (MCPServer `auth.forwardToken`, rendered below), validated against the IdP's JWKS when its audience is in `trustedAudiences`. Off: anonymous — only for a server nothing but a trusted proxy can reach. |
 | oauth.baseURL | string | `""` | Public base URL of this server: the issuer of its own OAuth metadata (https, or http on loopback). Empty derives `https://<fullname>.<global.domain>` when `global.domain` is set. |

@@ -194,6 +194,12 @@ func TestServeOptionsComplete(t *testing.T) {
 	o = base()
 	o.metricsGuestSeriesLimit = -1
 	assert.ErrorContains(t, o.complete(), "--metrics-guest-series-limit")
+	o = base()
+	o.metricsGuestSeriesLimit = metrics.DefaultMaxGuestSeries + 1
+	assert.ErrorContains(t, o.complete(), "never raised", "the limit cannot be raised above the default")
+	o = base()
+	o.metricsGuestSeriesLimit = 10
+	require.NoError(t, o.complete(), "the limit can be lowered")
 
 	o = base()
 	o.attestation = "maybe"

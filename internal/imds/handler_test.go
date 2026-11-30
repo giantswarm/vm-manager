@@ -71,9 +71,14 @@ func (f *fakeAttestor) SubmitQuote(_ context.Context, _ string, req QuoteRequest
 }
 
 type fakeSink struct {
-	vm  string
-	raw json.RawMessage
-	err error
+	vm       string
+	raw      json.RawMessage
+	err      error
+	rejected []string
+}
+
+func (f *fakeSink) RejectReport(_ context.Context, vmID, reason string) {
+	f.rejected = append(f.rejected, vmID+"/"+reason)
 }
 
 func (f *fakeSink) StoreReport(_ context.Context, vmID string, raw json.RawMessage) error {
@@ -349,6 +354,20 @@ func TestHandlerReport(t *testing.T) {
 
 	rec = f.do(t, http.MethodPost, "/report", "not json", "")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, []string{vmID + "/" + ReportInvalid}, f.sink.rejected, "an invalid upload is counted against the VM")
+
+	// A body beyond MaxReportBody is refused with 413, counted, and never
+	// reaches the sink; one at the limit is stored.
+	f.sink.raw = nil
+	big := `{"pad":"` + strings.Repeat("x", MaxReportBody) + `"}`
+	rec = f.do(t, http.MethodPost, "/report", big, "")
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	assert.Nil(t, f.sink.raw, "the oversized upload was not stored")
+	assert.Equal(t, []string{vmID + "/" + ReportInvalid, vmID + "/" + ReportTooLarge}, f.sink.rejected)
+	atLimit := `{"pad":"` + strings.Repeat("x", MaxReportBody-len(`{"pad":""}`)) + `"}`
+	require.Len(t, atLimit, MaxReportBody)
+	rec = f.do(t, http.MethodPost, "/report", atLimit, "")
+	assert.Equal(t, http.StatusNoContent, rec.Code, "a report of exactly the limit is stored")
 
 	f.sink.err = errors.New("disk full")
 	rec = f.do(t, http.MethodPost, "/report", `{}`, "")

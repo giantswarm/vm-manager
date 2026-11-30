@@ -935,6 +935,13 @@ components:
                   description: Entries on /metrics; the difference to series is series_dropped.
                 series_dropped:
                   type: integer
+                reports_rejected:
+                  type: object
+                  description: >-
+                    Uploads the IMDS refused, by reason: too_large (over 8 MiB), invalid (not JSON). Absent when none
+                    was refused.
+                  additionalProperties:
+                    type: integer
                 sample:
                   type: array
                   description: The first entries of the report as uploaded.

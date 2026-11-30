@@ -22,7 +22,7 @@ type Options struct {
 	// vm_manager_vms enumerate (a 0 for every absent state).
 	States []string
 	// MaxGuestSeries caps the series kept per VM from one report;
-	// 0 is DefaultMaxGuestSeries.
+	// 0, and anything above DefaultMaxGuestSeries, is DefaultMaxGuestSeries.
 	MaxGuestSeries int
 	// ProcRoot is where procfs is mounted; tests point it at a fixture tree.
 	ProcRoot string
@@ -37,7 +37,7 @@ type Options struct {
 }
 
 func (o *Options) defaults() {
-	if o.MaxGuestSeries <= 0 {
+	if o.MaxGuestSeries <= 0 || o.MaxGuestSeries > DefaultMaxGuestSeries {
 		o.MaxGuestSeries = DefaultMaxGuestSeries
 	}
 	if o.ProcRoot == "" {

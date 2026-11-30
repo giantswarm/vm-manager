@@ -239,7 +239,9 @@
                 },
                 "guestSeriesLimit": {
                     "type": "integer",
-                    "description": "Series kept per VM from one systemd-report upload."
+                    "description": "Series kept per VM from one systemd-report upload, 1 to 1000: the guests' series are tenant data, so the limit can be lowered, never raised.",
+                    "maximum": 1000,
+                    "minimum": 1
                 }
             }
         },

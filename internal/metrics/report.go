@@ -150,16 +150,21 @@ type series struct {
 	value  float64
 }
 
-// key identifies the series within one report for duplicate detection.
-func (s series) key() string {
+// labelNames returns the series' label names, sorted.
+func (s series) labelNames() []string {
 	keys := make([]string, 0, len(s.labels))
 	for k := range s.labels {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	return keys
+}
+
+// key identifies the series within one report for duplicate detection.
+func (s series) key() string {
 	var b strings.Builder
 	b.WriteString(s.name)
-	for _, k := range keys {
+	for _, k := range s.labelNames() {
 		b.WriteByte(0)
 		b.WriteString(k)
 		b.WriteByte('=')
@@ -193,6 +198,32 @@ func convert(e Entry) (series, bool) {
 		labels[labelValue] = boundLabel(str)
 	}
 	return series{name: name, family: e.Name, kind: k, labels: labels, value: value}, true
+}
+
+// Bounds on a guest entry besides its label values (maxLabelValueBytes).
+// With them every exported series is at most a few KiB, so the per-VM
+// series limit bounds what one VM puts into /metrics whatever the size of
+// its upload. systemd-report's entries stay far below them: names of about
+// 40 bytes, at most one field.
+const (
+	maxFamilyNameBytes = 128
+	maxEntryFields     = 8
+	maxFieldNameBytes  = 64
+)
+
+// oversized reports whether an entry's name, its number of fields or a
+// field's name is beyond its bound; such an entry is dropped whole, never
+// cut, so two entries never collapse into one series.
+func oversized(e Entry) bool {
+	if len(e.Name) > maxFamilyNameBytes || len(e.Fields) > maxEntryFields {
+		return true
+	}
+	for f := range e.Fields {
+		if len(f) > maxFieldNameBytes {
+			return true
+		}
+	}
+	return false
 }
 
 // maxLabelValueBytes bounds every guest-supplied label value. The guest

@@ -87,6 +87,12 @@ func (s *Service) StoreReport(ctx context.Context, vmID string, report json.RawM
 	return nil
 }
 
+// RejectReport implements imds.ReportRejecter: an upload the IMDS refused
+// (too large, not JSON) is counted against the VM in the metrics registry.
+func (s *Service) RejectReport(ctx context.Context, vmID, reason string) {
+	s.opts.Metrics.RejectReport(ctx, vmID, reason)
+}
+
 // PolicyFor implements attest.PolicyProvider: the policy of the image the
 // VM was created from, with the VM's Kubernetes version selecting the PCR
 // 13 entry, the digests of the layer certificates the IMDS serves it as
