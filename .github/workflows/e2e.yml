@@ -181,6 +181,12 @@ jobs:
           test -w /dev/kvm && test -w /dev/vhost-vsock
           echo "cpus: $(nproc), kvm-capable: $(grep -c -E 'vmx|svm' /proc/cpuinfo)"
           free -h
+          # The kernel decides which Landlock rights confine the VM
+          # processes; landlock_create_ruleset(NULL, 0, VERSION) returns the
+          # ABI.
+          echo "kernel: $(uname -r), LSMs: $(cat /sys/kernel/security/lsm)"
+          python3 -c 'import ctypes; c = ctypes.CDLL(None, use_errno=True); v = c.syscall(444, None, 0, 1); print("landlock ABI:", v if v >= 0 else "unavailable, errno %d" % ctypes.get_errno())'
+          echo "nested KVM: $(cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null)"
 
       - name: Install QEMU, swtpm, OVMF and erofs-utils
         # All four from the Ubuntu archive. internal/tpm passes swtpm's
