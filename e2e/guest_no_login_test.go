@@ -45,9 +45,10 @@ var noLoginUnits = []string{
 // content): every getty and the debug shell masked, emergency and rescue
 // mode without a shell, no getty or shell process. Root then appends
 // switchesOption to the loader entry, which a boot takes over the UKI's own
-// command line while Secure Boot is off, and reboots: both attestation units
-// still run, their quotes are judged (and rejected for the command line),
-// and no debug shell starts.
+// command line while Secure Boot is off, and reboots: the attestation units
+// still run, a quote is judged and rejected for the command line, and
+// vm-manager kills the boot; its console shows the initrd's attestation
+// unit started and no root shell.
 func TestGuestNoLogin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), noLoginTimeout)
 	defer cancel()
@@ -55,16 +56,15 @@ func TestGuestNoLogin(t *testing.T) {
 	image := locateImage(t)
 	dir := stateDir(t)
 
-	srv := startServer(ctx, t, dir, image.Dir, "--attestation=verify", flagLearnGolden)
+	srv := startServer(ctx, t, dir, image.Dir)
 	m := newMCPClient(ctx, t, srv.URL)
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": noLoginNetwork, "cidr": noLoginCIDR}, nil)
 	var v vm.VM
 	m.call(ctx, api.ToolCreateVM, map[string]any{
-		"name":                noLoginVM,
-		"hostname":            noLoginVM,
-		"network":             noLoginNetwork,
-		"require_attestation": true,
-		"wait_for":            string(vm.WaitReady),
+		"name":     noLoginVM,
+		"hostname": noLoginVM,
+		"network":  noLoginNetwork,
+		"wait_for": string(vm.WaitReady),
 	}, &v)
 	require.Equal(t, vm.StateReady, v.State, "create_vm with wait_for ready: lastError %q\n%s", v.LastError, srv.logTail())
 	g := &guest{m: m, id: v.ID}
@@ -77,25 +77,22 @@ func TestGuestNoLogin(t *testing.T) {
 	require.NotNil(t, v.BootedAt)
 	before := *v.BootedAt
 	m.call(ctx, api.ToolRebootVM, map[string]any{"id": v.ID}, &v)
-	v = waitRebooted(ctx, t, m, v.ID, before)
-	g.waitSSH(ctx)
-	cmdline := g.sh(ctx, "cat /proc/cmdline")
-	for _, opt := range strings.Fields(switchesOption) {
-		require.Contains(t, cmdline, opt, "the boot took the loader entry's command line")
-	}
-
-	assertAttestUnitsStarted(ctx, t, g)
+	v = waitRefused(ctx, t, m, v.ID, refusedWithin)
+	require.NotNil(t, v.BootedAt)
+	assert.True(t, v.BootedAt.After(before), "the refused boot is the one after the change")
+	assert.Contains(t, v.LastError, "attestation rejected: pcr 12: ", "a quote was judged and rejected for the command line")
+	assert.Contains(t, v.LastError, "systemd.imds=no", "the verdict names the command line")
 	att := getAttestation(ctx, t, m, v.ID)
-	require.NotNil(t, att.Ready, "the ready stage quoted despite systemd.imds=no")
-	assert.False(t, att.Ready.Verified, "the ready quote of a boot with a foreign command line")
-	assert.Contains(t, att.Ready.Message, "systemd.imds=no", "the verdict names the command line")
-	if att.Initrd != nil {
-		t.Logf("initrd verdict: %s", att.Initrd.Message)
-	} else {
-		t.Logf("no initrd quote arrived: the initrd has no network without systemd-imds's early network; its unit ran and failed")
+	for stage, q := range map[string]*vm.Quote{"initrd": att.Initrd, "ready": att.Ready} {
+		if q != nil {
+			t.Logf("%s verdict: %s", stage, q.Message)
+		}
 	}
-	t.Logf("ready verdict: %s", att.Ready.Message)
-	assertNoLogin(ctx, t, g)
+	var console api.ConsoleResponse
+	m.call(ctx, api.ToolGetVMConsole, map[string]any{"id": v.ID, "lines": 10000}, &console)
+	// systemd's status lines cut a long description short.
+	assert.Contains(t, console.Console, initrdAttestUnit[:20], "systemd started the initrd's attestation unit; last console lines:\n%s", tail(console.Console, 20))
+	assert.NotContains(t, console.Console, "root shell", "no debug shell started")
 
 	var deleted api.DeletedResponse
 	m.call(ctx, api.ToolDeleteVM, map[string]any{"id": v.ID}, &deleted)

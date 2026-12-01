@@ -94,7 +94,8 @@ Packages (sibling layering, see [development.md](development.md) "Layout"):
   (`create=new,size=`), attached as virtio-blk with `serial=target`; plain files below
   `<state-dir>/volumes` when no provider socket answers (`storage.Detect`).
 - `internal/attest` + `internal/tpmquote`: quote parsing and verification, expected PCR
-  policy per image (`policy.json`), AK pinning per VM, learn mode for golden values.
+  policy per image (`policy.json`), AK pinning per VM; the Recorder of the reference boot
+  that records golden values (`vm-manager image golden`).
 - `internal/images`: catalog of base DDIs, UKIs, PCR policies and Kubernetes sysext versions.
 - `internal/metrics`: host stats per VM plus the last guest `systemd-report` upload, exposed
   as Prometheus families and through `get_vm_metrics`.
@@ -200,13 +201,15 @@ Phase B, installed boot (every boot from now on):
    a nonce, a quote of PCRs 0-7, 11 and 12 with the VM's AK, posted with both event logs.
    vm-manager verifies and marks the VM attested; until then `/user-data` is 503 with
    `Retry-After`, which Ignition's fetch stage retries with backoff (see the IMDS
-   contract). A rejected quote fails the unit visibly (exit 2) but not the boot: with
-   `require_attestation` the fetch stage times out into `emergency.target`, without it
-   user-data was released when the boot started and the verdict is on record only. The
-   unit is skipped on the installer boot and outside vm-manager
-   (`ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)`), never by a kernel command line switch. Proven by
-   `e2e/attestation_test.go`: verified quote, user-data applied by Ignition; a boot on
-   `OVMF_CODE.secboot.4m.fd` rejected with a golden mismatch on PCR 0 and 7 and gated.
+   contract). A rejected quote fails the unit visibly (exit 2), and vm-manager kills the
+   boot: the VM is `failed` with the verdict, user-data never released. The unit is
+   skipped on the installer boot and outside vm-manager
+   (`ConditionFirmware=smbios-field(sys_vendor = GiantSwarm)`), never by a kernel command
+   line switch; a boot of vm-manager's that
+   skips it reaches `READY=1` without a verified ready quote and is killed as well. Proven
+   by `e2e/attestation_test.go`: verified quote, user-data applied by Ignition; a boot on
+   `OVMF_CODE.secboot.4m.fd` rejected with a golden mismatch on PCR 0 and 7 and killed;
+   and by `e2e/attestation_skipped_test.go` for the routes that skip the unit.
 6. Ignition (first boot only: `ignition.firstboot` on the cmdline) fetches the Ignition
    config from `/user-data` (`ignition-fetch.service`), runs its disks, mount and files
    stages, which write CAPI's files and systemd units (kubeadm config, the kubeadm unit)
@@ -266,10 +269,9 @@ closed it; open follow-ups are scheduled in [plan.md](plan.md).
   writes the published sha256 of every sysext as `sysexts.<component>.<version>` into
   `policy.json`, and the ready-stage verifier computes the VM's Kubernetes x CNI pair
   from them with `attest.SysextPCR` (one entry per sysext, never per pair),
-  falling back to `golden.sha256.13` (a VM without Kubernetes: the os-separator value
-  alone). Verified end to end by `e2e/kubernetes_sysext_test.go` against the vTPM.
-  `vm-manager image golden` still records golden 13 from whatever VM it is pointed at;
-  point it at a VM without a Kubernetes version when the fallback should mean "no sysext".
+  and a VM without Kubernetes has the os-separator value alone; PCR 13 is never golden,
+  and a VM whose versions have no entries is rejected. Verified end to end by
+  `e2e/kubernetes_sysext_test.go` against the vTPM.
 - **Volatile `/etc`.** Implemented (#25, #30, `e2e/persistent_etc_test.go`): the image no
   longer boots with `systemd.volatile=overlay`.
   `persistent-etc.service` in the initrd mounts the var partition on `/sysroot/var` and an
@@ -287,9 +289,8 @@ closed it; open follow-ups are scheduled in [plan.md](plan.md).
   the var partition is mounted on
   `/sysroot/var` before `initrd-root-fs.target`, and `ignition-files.service` runs after
   it (`After=initrd-root-fs.target sysroot-var.mount`), so what user-data writes below
-  `/var`, `/etc`, `/root` or `/opt` lands on the partition. A VM with
-  `require_attestation: true` whose quote is rejected sits in Ignition's fetch loop until
-  its 2-minute fetch timeout and then in `emergency.target` (the tamper subtest of
+  `/var`, `/etc`, `/root` or `/opt` lands on the partition. A VM whose initrd quote is
+  rejected is killed before its user-data is released (the tamper subtest of
   `e2e/attestation_test.go`).
 - **No host loopback alias.** No guest address is translated to the host's `127.0.0.1`,
   where vm-manager's own API listens; the last host address of a network (`.254` in a
@@ -307,7 +308,7 @@ closed it; open follow-ups are scheduled in [plan.md](plan.md).
   vm-manager's type 11 strings are per-VM credentials (hostname, machine ID, SSH key,
   notify socket), as is the `Boot####` entry whose device path carries the ESP's
   partition GUID; PCR 5 holds the GPT of the installed disk with per-install partition
-  UUIDs. `attest.GoldenIndexes` is therefore 0, 2-4, 6, 7 and 13; PCR 1 and 5 stay in
+  UUIDs. `attest.GoldenIndexes` is therefore 0, 2-4, 6 and 7 (PCR 13 is computed); PCR 1 and 5 stay in
   every quote and in `get_vm_attestation` for forensics. The integrity story rests on 0
   (firmware), 4 (boot loader and UKI), 7 (Secure Boot policy), 11 (UKI and phases) and
   13 (sysext). A per-VM prediction of 1 and 5 by replaying the firmware event log the
@@ -389,7 +390,8 @@ for the image's UKI and the stage's phase path (`enter-initrd` for `initrd`,
 image policy's golden values recorded by `vm-manager image golden` (PCR 1 and 5 are quoted
 and recorded, not compared: see the open point below), and at `ready` PCR 13 equals the
 value computed from the policy's `sysexts` entries of the VM's Kubernetes and CNI
-versions (written by `images/scripts/verify-sysext`; golden 13 when the VM has none). The image's
+versions (written by `images/scripts/verify-sysext`; the os-separator alone when the VM has
+none). The image's
 `policy.json` declares `"pcr15": "layer-certificates"` when its initrd measures layer
 certificates (`images/scripts/verify` writes it): the `ready` quote of such an image must
 cover PCR 15 whether or not the VM is served certificates, since the guest picks the PCRs
@@ -406,21 +408,24 @@ unknown word such as systemd-cryptsetup's HMAC of a volume key) rejects the quot
 `/layer-certificates` serves, in order (none served, none measured); the initrd extends
 PCR 15 with one such word per certificate before it seals the `.dm-verity` keyring, and
 `get_vm_attestation` shows the digests the node measured (`ready.layerCertificates`). Only the
-`initrd` stage unlocks `/user-data`; the `ready` stage is recorded for `get_vm_attestation`. AK is trusted on first use in the prototype
-(vm-manager created the VM and its network seconds earlier); EK-certified AKs come later.
+`initrd` stage unlocks `/user-data`; the `ready` stage makes the boot `ready`. AK is trusted on first use in the prototype
+(vm-manager created the VM and its network seconds earlier) and kept in the VM's record
+across restarts of vm-manager; EK-certified AKs come later.
 
-`--attestation=verify` is the default of `vm-manager serve`; `noop` is opt-in for hosts
-without a policy. Golden values are recorded once per image and firmware: start the
-server with `--attestation-learn-golden` (the verifier accepts golden PCRs without a
-value and reports them as learned), boot one VM, run `vm-manager image golden <image>
---from-vm <id>` (writes `golden.sha256` and `golden_firmware`, the server's firmware
-build, into the image's `policy.json`, which `images/scripts/verify` preserves across
-rebuilds of the same version), restart without the flag. The release pipeline does this
-for every release on the release's container image, its vm-manager, QEMU, swtpm and
-firmware (`hack/guest-image-golden.sh`, which then boots a fresh VM against the values
-without learn mode), so a released guest image artifact carries them. A golden mismatch of a firmware PCR names the build the values
-were recorded for next to the one the server boots. Learn mode is never for production:
-it would accept any firmware.
+Every quote is verified; nothing in `serve` turns that off or accepts a PCR without a
+golden value. A rejected quote at either stage, `READY=1` without a verified ready-stage
+quote of the same boot, and a boot without one by `--boot-timeout` all end the boot: QEMU
+is killed and the VM is `failed` with the reason. Golden values are recorded once per
+image and firmware build, by the build and release pipeline: `vm-manager image golden
+<image>` boots a reference VM in its own process (attest.Recorder: every check but the
+golden comparison, no user-data), writes the PCRs of its ready quote as `golden.sha256`
+and the firmware build as `golden_firmware` into the image's `policy.json` (which
+`images/scripts/verify` preserves across rebuilds of the same version), and boots a
+fresh VM that must verify against them. The release pipeline runs it for every release
+on the release's container image, its vm-manager, QEMU, swtpm and firmware
+(`hack/guest-image-golden.sh`), so a released guest image artifact carries them; a local
+build records its values the same way. A golden mismatch of a firmware PCR names the
+build the values were recorded for next to the one the server boots.
 
 ## How CAPI fits
 
@@ -493,7 +498,7 @@ Read-only: `get_info`, `get_host`, `list_images`, `get_image`, `list_networks`, 
 `list_vms`, `get_vm`, `get_vm_console`, `get_vm_metrics`, `get_vm_attestation`.
 Writes: `create_network`, `delete_network`, `create_vm` (name, image, kubernetes_version, cni_version,
 cpus, memory_mib, disk_gib, network, user_data, hostname, metadata,
-require_attestation, wait_for none|installed|attested|ready), `start_vm`, `stop_vm`,
+layer_certificates, wait_for none|installed|attested|ready), `start_vm`, `stop_vm`,
 `reboot_vm`, `delete_vm`, `exec_vm`, `forward_port`. REST mirrors each under `/api/v1`.
 
 ## Testing strategy
@@ -503,7 +508,7 @@ require_attestation, wait_for none|installed|attested|ready), `start_vm`, `stop_
 | T0 unit | every package with fakes (fake runtime, fake storage, httptest IMDS, CAPI Ignition fixtures, go-tpm simulator) | < 30 s | every PR | `test.yml`, `ubuntu-latest`; `make test vet-e2e` also compiles the `e2e` tag, `make lint lint-e2e` lints it |
 | T1 contract | in-process MCP client over httptest against the fake runtime; REST parity via `statusFor` | < 10 s | every PR | `test.yml`, `ubuntu-latest` |
 | T2 image | mkosi build + `image-verify`: `systemd-dissect`, `ukify inspect`, `systemd-measure calculate` | minutes | every PR touching images/, vm-agent or the workflow; push to main; nightly through e2e | `image.yml`, `archlinux:latest` container (`--privileged`) on `ubuntu-26.04`, no mkosi cache (the current Arch repositories, as the release's `guest-image` job); artifact `guest-image` |
-| T3 boot e2e | Go tests tagged `e2e` with the real runtime on KVM (`e2e/`): install + reboot + READY, IMDS + firstboot, Ignition files + units applied, persistent `/etc`, sysext merged and measured, IPE enforced and locked, attestation learn / golden / tamper, 1 CP + 1 worker from CAPI-shaped Ignition (skipped for an image with IPE) | < 90 s per test except the cluster (2.5 to 3 min) and attestation (111 s for three servers); about 6 min for the suite, 45 m `go test` ceiling | every PR and push to main: fast subset (install/boot, IMDS including networks with overlapping CIDRs, persistent `/etc`, sysext, IPE); nightly and manual: the full suite | `e2e.yml`, hosted `ubuntu-26.04` with nested KVM and `vhost_vsock`, qemu/swtpm/ovmf from apt, the `guest-image` artifact built in the run or reused from main; developers run `make e2e` on their KVM host |
+| T3 boot e2e | Go tests tagged `e2e` with the real runtime on KVM (`e2e/`): install + reboot + READY, IMDS + firstboot, Ignition files + units applied, persistent `/etc`, sysext merged and measured, IPE enforced and locked, attestation record / golden / tamper and the routes that skip it, 1 CP + 1 worker from CAPI-shaped Ignition (skipped for an image with IPE) | < 90 s per test except the cluster (2.5 to 3 min) and attestation (111 s for three servers); about 6 min for the suite, 45 m `go test` ceiling | every PR and push to main: fast subset (install/boot, IMDS including networks with overlapping CIDRs, persistent `/etc`, sysext, IPE); nightly and manual: the full suite | `e2e.yml`, hosted `ubuntu-26.04` with nested KVM and `vhost_vsock`, qemu/swtpm/ovmf from apt, the `guest-image` artifact built in the run or reused from main; developers run `make e2e` on their KVM host |
 
 Boot-time budgets were set at installer phase to reboot < 60 s and installed boot to READY
 < 10 s; measured on the development host: install 12 s, installed boot to `READY=1` 11 to

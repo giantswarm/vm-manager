@@ -15,9 +15,12 @@ info:
     Lifecycle: a VM needs a network (`POST /networks`, or the `default`
     network the server creates at startup). `POST /vms` installs the image
     onto a fresh disk (state `installing`), reboots into it (`booting`),
-    attests from the initrd when `require_attestation` is set (`attesting`)
-    and is `ready` once the guest sent READY=1; `running` means the process
-    is up but READY never arrived within the boot timeout. `wait_for` chooses
+    attests from the initrd (`attesting`) and is `ready` once the guest's
+    ready-stage quote verified and it sent READY=1. A rejected quote, or a
+    boot that reaches READY=1 or the boot timeout without a verified ready
+    quote, is killed: the VM is `failed` with the reason in `lastError`.
+    `running` means the boot attested but READY never arrived within the boot
+    timeout. `wait_for` chooses
     how long the call blocks. `user_data` is CAPI's bootstrap Secret as
     Ignition JSON; the IMDS releases it to the guest only after a verified
     attestation quote.
@@ -619,9 +622,6 @@ components:
           additionalProperties:
             type: string
           description: Served as /metadata/<key>.
-        require_attestation:
-          type: boolean
-          default: true
         layer_certificates:
           type: array
           maxItems: 16
@@ -654,11 +654,6 @@ components:
           description: Quoted sha256 PCR values by index, set once the PCR digest verified.
           additionalProperties:
             type: string
-        learned:
-          type: array
-          description: PCR indexes accepted without a golden value in the image policy.
-          items:
-            type: integer
         layerCertificates:
           type: array
           description: >-
@@ -668,10 +663,8 @@ components:
             type: string
     Attestation:
       type: object
-      required: [required, userDataReleased]
+      required: [userDataReleased]
       properties:
-        required:
-          type: boolean
         userDataReleased:
           type: boolean
         nonceIssuedAt:
@@ -705,7 +698,7 @@ components:
           type: string
     VM:
       type: object
-      required: [id, name, image, cpus, memoryMiB, diskGiB, network, requireAttestation, state, cid, machineID, booted, sshPublicKey, attestation, createdAt, paths]
+      required: [id, name, image, cpus, memoryMiB, diskGiB, network, state, cid, machineID, booted, sshPublicKey, attestation, createdAt, paths]
       properties:
         id:
           type: string
@@ -736,8 +729,6 @@ components:
           type: string
         zone:
           type: string
-        requireAttestation:
-          type: boolean
         layerCertificates:
           type: array
           description: The installation layer certificates in canonical PEM, one certificate per item, in the order served.
@@ -863,7 +854,7 @@ components:
               type: string
             attestation:
               type: string
-              enum: [disabled, pending, released, failed]
+              enum: [pending, released, failed]
             pid:
               type: integer
               description: The QEMU process; absent when none runs.

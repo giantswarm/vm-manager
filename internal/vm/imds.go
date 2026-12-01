@@ -130,6 +130,19 @@ type ResultSource interface {
 	Result(vmID string, stage imds.Stage) (attest.Result, bool)
 }
 
+// Pinner is implemented by attestors that pin a VM's attestation key
+// (attest.Verifier); Load restores the pin from the VM's record.
+type Pinner interface {
+	Pin(vmID, akFingerprint string)
+}
+
+// NonceResetter is implemented by attestors that issue nonces
+// (attest.Verifier); every installed boot starts without the VM's earlier
+// nonces (startBoot).
+type NonceResetter interface {
+	ResetNonces(vmID string)
+}
+
 // Forgetter is implemented by attestors that hold per-VM state
 // (attest.Verifier: the pinned key, verdicts, nonces); Delete calls it.
 type Forgetter interface {
@@ -162,7 +175,7 @@ func (a recordingAttestor) SubmitQuote(ctx context.Context, vmID string, req imd
 	q := &Quote{Verified: res.Verified, Message: res.Message, At: a.s.clock.Now()}
 	if src, ok := a.inner.(ResultSource); ok {
 		if r, ok := src.Result(vmID, req.Stage); ok {
-			q.AKFingerprint, q.PCRs, q.Learned, q.LayerCertificates = r.AKFingerprint, r.PCRs, r.Learned, r.LayerCertificates
+			q.AKFingerprint, q.PCRs, q.LayerCertificates = r.AKFingerprint, r.PCRs, r.LayerCertificates
 		}
 	}
 	a.s.recordQuote(vmID, req.Stage, q)
@@ -179,33 +192,37 @@ func (s *Service) onNonce(vmID string) {
 	if e.rec.Attestation.NonceIssuedAt == nil {
 		e.rec.Attestation.NonceIssuedAt = s.now()
 	}
-	if e.rec.Attestation.Required && e.rec.State == StateBooting {
+	if e.rec.State == StateBooting {
 		e.rec.State = StateAttesting
 	}
 	s.save(e)
 	s.broadcastLocked()
 }
 
-// recordQuote stores the verdict, releases user-data when it applies,
-// consumes it on a verified ready-stage quote of a boot it was released to
-// (that boot is past Ignition) and keeps LastError on the first rejected quote of the boot (a retry that
-// verifies clears the rejection it replaces).
+// recordQuote stores the verdict of the running boot's quote, releases
+// user-data on a verified initrd quote (imds.ReleasesUserData), consumes it
+// on a verified ready-stage quote of a boot it was released to (that boot is
+// past Ignition) and refuses the boot on a rejected quote of any stage: its
+// QEMU is killed and the VM fails with the verdict (refuseLocked). A quote
+// of a boot that is gone or already refused is dropped.
 func (s *Service) recordQuote(vmID string, stage imds.Stage, q *Quote) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, err := s.lookup(vmID)
-	if err != nil {
+	if err != nil || e.proc == nil || e.proc.refused != "" {
 		return
 	}
-	prev := attestationError(e)
 	switch stage {
 	case imds.StageInitrd:
 		e.rec.Attestation.Initrd = q
 	case imds.StageReady:
 		e.rec.Attestation.Ready = q
 	}
-	if msg := attestationError(e); !q.Verified || e.rec.LastError == prev {
-		e.rec.LastError = msg
+	if !q.Verified {
+		// A vTPM that stalled in the firmware loses the measurements the
+		// quote is checked against (pcr 11 all zeros): the stall the run's
+		// console shows is named in front of the verdict.
+		s.refuseLocked(e, withVTPMFailure(e.rec.Paths.Console, fmt.Sprintf("%s attestation rejected: %s", stage, q.Message)))
 	}
 	if imds.ReleasesUserData(stage, q.Verified) {
 		e.rec.Attestation.UserDataReleased = true
@@ -239,24 +256,6 @@ func (s *Service) removeUserData(e *entry) {
 	if err := os.Remove(e.rec.Paths.UserData); err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.log.Error("removing consumed user-data", "id", e.rec.ID, "err", err)
 	}
-}
-
-// attestationError is LastError for the current boot's first rejected
-// quote, "" when none was rejected. A vTPM that stalled in the firmware
-// loses the measurements the quote is checked against (pcr 11 all zeros),
-// so the stall the run's console shows is named in front of the verdict;
-// the caller holds s.mu.
-func attestationError(e *entry) string {
-	a := e.rec.Attestation
-	for _, sq := range []struct {
-		stage imds.Stage
-		quote *Quote
-	}{{imds.StageInitrd, a.Initrd}, {imds.StageReady, a.Ready}} {
-		if sq.quote != nil && !sq.quote.Verified {
-			return withVTPMFailure(e.rec.Paths.Console, fmt.Sprintf("%s attestation rejected: %s", sq.stage, sq.quote.Message))
-		}
-	}
-	return ""
 }
 
 // IMDSDeps is the imds.Handler wiring of the named network's IMDS: a

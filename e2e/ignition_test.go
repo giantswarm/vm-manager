@@ -43,10 +43,6 @@ const (
 	ignitionFetchPassed = "fetch passed"
 	ignitionFilesPassed = "files passed"
 	ignitionFinished    = "Ignition finished successfully"
-	// The fetch loop against a gated /user-data (503), what TestAttestation
-	// expects on the console of a rejected VM.
-	ignitionFetchRetry  = "GET http://169.254.169.254/giantswarm/v1/user-data: attempt #2"
-	ignitionGatedResult = "GET result: Service Unavailable"
 )
 
 // Ceilings on top of the ones in network_imds_test.go: a reboot is one
@@ -84,13 +80,12 @@ func ignitionConfig(t *testing.T) string {
 }
 
 // TestIgnition proves the user-data path end to end through the MCP API:
-// create_vm with an Ignition config and require_attestation false, and the
-// first installed boot has the file, the unit (enabled, ran) and a clean
-// Ignition journal; a reboot_vm later shows Ignition idle, because
+// create_vm with an Ignition config, released by the verified initrd quote,
+// and the first installed boot has the file, the unit (enabled, ran) and a
+// clean Ignition journal; a reboot_vm later shows Ignition idle, because
 // ignition.firstboot is on the kernel command line of the first installed
-// boot only. The gate in front of /user-data (require_attestation true) is
-// TestAttestation's subject: released by a verified initrd quote, kept shut
-// on a rejected one.
+// boot only. A rejected quote ending the boot before any release is
+// TestAttestation's subject.
 func TestIgnition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), ignitionTestTimeout)
 	defer cancel()
@@ -98,7 +93,7 @@ func TestIgnition(t *testing.T) {
 	image := locateImage(t)
 	dir := stateDir(t)
 
-	srv := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
+	srv := startServer(ctx, t, dir, image.Dir)
 	m := newMCPClient(ctx, t, srv.URL)
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": ignitionNetwork, "cidr": ignitionCIDR}, nil)
 	userData := ignitionConfig(t)
@@ -107,16 +102,15 @@ func TestIgnition(t *testing.T) {
 		started := time.Now()
 		var v vm.VM
 		m.call(ctx, api.ToolCreateVM, map[string]any{
-			"name":                ignitionVMName,
-			"hostname":            ignitionVMName,
-			"network":             ignitionNetwork,
-			"user_data":           userData,
-			"require_attestation": false,
-			"wait_for":            string(vm.WaitReady),
+			"name":      ignitionVMName,
+			"hostname":  ignitionVMName,
+			"network":   ignitionNetwork,
+			"user_data": userData,
+			"wait_for":  string(vm.WaitReady),
 		}, &v)
 		t.Logf("create_vm returned after %.1fs: id %s state %s ip %s", time.Since(started).Seconds(), v.ID, v.State, v.IP)
 		require.Equal(t, vm.StateReady, v.State, "create_vm with wait_for ready: lastError %q\n%s", v.LastError, srv.logTail())
-		assert.True(t, v.Attestation.UserDataReleased, "require_attestation false releases user-data at boot")
+		assert.True(t, v.Attestation.UserDataReleased, "the verified initrd quote released user-data")
 		require.NotNil(t, v.BootedAt)
 		firstBoot := *v.BootedAt
 

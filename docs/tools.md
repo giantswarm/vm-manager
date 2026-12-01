@@ -119,10 +119,6 @@ It allocates a disk on the storage provider, a vTPM, a network lease and a vsock
       "description": "Network to attach to, default \"default\", which every caller shares and which refuses user_data",
       "type": "string"
     },
-    "require_attestation": {
-      "description": "Release user-data only after a verified initrd quote, default true; false releases it as soon as the installed boot starts",
-      "type": "boolean"
-    },
     "user_data": {
       "description": "CAPI bootstrap data as Ignition JSON, served at /user-data after attestation, deleted once the first boot is past Ignition; omit for the bare OS",
       "type": "string"
@@ -352,7 +348,7 @@ States: creating, installing, booting, attesting, ready, running, stopping, stop
 ## `get_vm_attestation`
 
 ```text
-Return the attestation of a VM's current boot: whether required, whether user-data was released, and the quote verdicts.
+Return the attestation of a VM's current boot: whether user-data was released, and the quote verdicts.
 
 The initrd quote gates user-data; the ready quote includes PCR 13. Reset on every installed boot.
 ```

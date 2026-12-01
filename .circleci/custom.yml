@@ -17,7 +17,7 @@
 # image and the chart, so one keyless attestor admits all three artifacts. The
 # chart's guestImage.tag defaults to its appVersion, so a release is complete
 # once this job is green, and its pods verify both attestation quotes of a VM
-# against the shipped values without a learn-mode boot.
+# against the shipped values: serve has no mode that records them.
 #
 # The job keeps no mkosi cache: like every image.yml build (the e2e image), it
 # installs the current Arch repositories, so the nightly e2e boots the package
@@ -96,10 +96,10 @@ jobs:
           no_output_timeout: 60m
       - run:
           name: Record and verify the golden PCR values with the release's container image
-          # A learn-mode boot records PCRs 0, 2-4, 6, 7 and 13 and the
-          # firmware build into images/build/policy.json, a boot without
-          # learn mode must verify against them (the script says how the
-          # image's measured inputs are booted).
+          # `vm-manager image golden` records PCRs 0, 2-4, 6 and 7 of a
+          # reference boot and the firmware build into
+          # images/build/policy.json, and a fresh VM must verify against them
+          # (the script says how the image's measured inputs are booted).
           # The host as the e2e runner prepares it: vhost_vsock is a module
           # (/dev/vhost-vsock carries the guests' READY=1), and Ubuntu's
           # AppArmor profile for /usr/bin/swtpm also confines the swtpm of the

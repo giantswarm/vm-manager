@@ -107,18 +107,13 @@ vm:
   defaultNetwork: default
   # -- Installer boot ceiling, then `failed`.
   installTimeout: 5m
-  # -- `READY=1` ceiling, then `running`; raise it when user-data runs
-  # `kubeadm init` with image pulls.
+  # -- Ceiling of an installed boot: without a verified ready-stage
+  # attestation quote by then the VM is killed and `failed`; attested without
+  # `READY=1` it is `running`. Raise it when user-data runs `kubeadm init`
+  # with image pulls.
   bootTimeout: 4m
   # -- Graceful power-down before SIGKILL, also on shutdown.
   stopTimeout: 30s
-  # -- How guest TPM quotes are judged: `verify` (against the image policy and
-  # its golden values) or `noop`.
-  attestation: verify
-  # -- Bring-up of a guest image without released golden values (a local
-  # build) or of another firmware only: accept golden PCRs the image policy has
-  # no value for and record them for `vm-manager image golden`.
-  learnGolden: false
   ovmf:
     # -- OVMF firmware code image and variable store template; empty probes
     # the known locations (the image ships Ubuntu's under /usr/share/OVMF).

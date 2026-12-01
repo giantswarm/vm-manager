@@ -24,16 +24,17 @@
 //  6. PCR 11 equals the policy's value for the stage's phase path;
 //  7. PCRs 0, 2-4, 6 and 7 equal the golden values (PCR 1 and 5 differ per
 //     VM, see goldenFirmwarePCRs; they are quoted and recorded, not
-//     compared); a PCR without a golden value is accepted only in learn mode
-//     (Options.LearnGolden) and reported in Result.Learned; PCR 13 is
-//     compared at the ready stage against the value computed from the
-//     policy's sysexts entries of the VM's Kubernetes and CNI versions (or
-//     the pcr13 entry of a VM without CNI), else against the golden value,
-//     and recorded
-//     when the policy has neither. A mismatch of a firmware PCR names the
-//     firmware build the values were recorded under next to the one this
-//     server boots (Policy.GoldenFirmware, Options.Firmware), which tells a
-//     firmware change apart from a boot that differs on the same firmware;
+//     compared); PCR 13 is compared at the ready stage against the value
+//     computed from the policy's sysexts entries of the VM's Kubernetes and
+//     CNI versions (or the pcr13 entry of a VM without CNI), or the
+//     os-separator alone for a VM without Kubernetes; it is never golden. A
+//     PCR the policy has no value for is rejected: golden
+//     values come from the build and release pipeline's reference boot
+//     (Recorder), never from the boot they judge. A mismatch of a firmware
+//     PCR names the firmware build the values were recorded under next to
+//     the one this server boots (Policy.GoldenFirmware, Options.Firmware),
+//     which tells a firmware change apart from a boot that differs on the
+//     same firmware;
 //  8. the PCR 12 events of the firmware event log (QuoteRequest.EventLog)
 //     and then the PCR 12 records of the userspace log replay to the quoted
 //     PCR 12, every one of them bound to what it claims (a command line
@@ -58,8 +59,14 @@
 //     served means none measured. Result.LayerCertificates records what the
 //     node measured, also when the comparison fails.
 //
-// Every verdict is kept per VM and stage (Results) for get_vm_attestation
-// and `vm-manager image golden`.
+// Every verdict is kept per VM and stage (Results) for get_vm_attestation.
+//
+// # Recording golden values
+//
+// A Recorder is the attestor of the reference boot `vm-manager image golden`
+// runs in the build and release pipeline: it takes every step above but the
+// golden comparison (7) and keeps the PCRs the boot measured, which the
+// command writes into the image's policy.json. serve never builds one.
 package attest
 
 import (
@@ -97,10 +104,6 @@ func (f PolicyProviderFunc) PolicyFor(ctx context.Context, vmID string) (Policy,
 // Options configure a Verifier; Policies is required.
 type Options struct {
 	Policies PolicyProvider
-	// LearnGolden accepts golden PCRs (GoldenIndexes) without a golden value
-	// and records the observed values (Result.Learned); for bring-up of a
-	// new image or firmware, never for production.
-	LearnGolden bool
 	// Firmware is the build of the firmware code image VMs boot with, named
 	// in a golden mismatch against the policy's GoldenFirmware; nil when
 	// unknown.
@@ -120,10 +123,9 @@ type Result struct {
 	// (tpmquote.Fingerprint), set once the quote parsed.
 	AKFingerprint string `json:"akFingerprint,omitempty"`
 	// PCRs are the quoted sha256 values by index, set once the PCR digest
-	// verified; the image golden command reads them from the ready stage.
+	// verified; the image golden command reads a Recorder's from the ready
+	// stage.
 	PCRs map[int]string `json:"pcrs,omitempty"`
-	// Learned lists the PCRs accepted without a golden value.
-	Learned []int `json:"learned,omitempty"`
 	// LayerCertificates are the sha256 digests of the layer certificates
 	// the ready quote's PCR 15 measured, in order, set once the userspace
 	// log replayed to the quoted value.
@@ -139,6 +141,9 @@ type Verifier struct {
 	opts   Options
 	log    *slog.Logger
 	nonces *nonce.Store
+	// recording skips the golden comparison and keeps the PCRs instead; set
+	// by NewRecorder only.
+	recording bool
 
 	mu  sync.Mutex
 	vms map[string]*vmState
@@ -162,6 +167,25 @@ func New(opts Options) (*Verifier, error) {
 		opts.Now = time.Now
 	}
 	return &Verifier{opts: opts, log: opts.Logger, nonces: nonce.New(nonce.WithClock(opts.Now)), vms: make(map[string]*vmState)}, nil
+}
+
+// Recorder implements imds.Attestor for the reference boot of an image whose
+// golden values the build and release pipeline records (`vm-manager image
+// golden`): it checks a quote as the Verifier does but for the golden
+// comparison, and its Result keeps the PCRs the boot measured. The command
+// creates the VMs it attests without user-data; serve never builds one.
+type Recorder struct {
+	*Verifier
+}
+
+// NewRecorder builds a Recorder.
+func NewRecorder(opts Options) (*Recorder, error) {
+	v, err := New(opts)
+	if err != nil {
+		return nil, err
+	}
+	v.recording = true
+	return &Recorder{Verifier: v}, nil
 }
 
 // Nonce implements imds.Attestor.
@@ -236,16 +260,16 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 	if want, got := strings.ToLower(policy.PCR11[phase]), res.PCRs[PCRUKI]; want != got {
 		return reject("pcr 11 mismatch for phase %s: expected %s, got %s", phase, want, got)
 	}
-	var mismatched, unknown, learned []string
-	sysext := ""
+	var mismatched, unknown []string
+	sysext, noSysext := "", ""
 	firmwareMismatch := false
 	compare := func(index int) {
 		got := res.PCRs[index]
 		want, sysexts, ok := policy.expected(index)
 		switch {
-		case !ok && (v.opts.LearnGolden || index == PCRSysext):
-			res.Learned = append(res.Learned, index)
-			learned = append(learned, fmt.Sprintf("%d=%s", index, got))
+		case v.recording:
+		case !ok && index == PCRSysext:
+			noSysext = sysexts
 		case !ok:
 			unknown = append(unknown, fmt.Sprint(index))
 		case want != got && sysexts != "":
@@ -270,8 +294,11 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 		}
 		return reject("%s", msg)
 	}
+	if noSysext != "" {
+		return reject("no pcr 13 value for %s in the image policy: its sysexts entries lack them", noSysext)
+	}
 	if len(unknown) > 0 {
-		return reject("no golden value for pcr %s in the image policy: record one with `vm-manager image golden` or run with --attestation-learn-golden", strings.Join(unknown, ","))
+		return reject("no golden value for pcr %s in the image policy: the build and release pipeline records them (vm-manager image golden)", strings.Join(unknown, ","))
 	}
 	kc, err := replayKernelConfig(req.EventLog, req.UserspaceLog, values[PCRKernelConfig])
 	if err != nil {
@@ -296,7 +323,11 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 	}
 
 	res.Verified = true
-	res.Message = fmt.Sprintf("verified: ak %s, pcr 11 phase %s", short(q.AKFingerprint), phase)
+	verdict := "verified"
+	if v.recording {
+		verdict = "recorded"
+	}
+	res.Message = fmt.Sprintf("%s: ak %s, pcr 11 phase %s", verdict, short(q.AKFingerprint), phase)
 	res.Message += ", " + kc.summary()
 	if sysext != "" {
 		res.Message += ", pcr 13 " + sysext
@@ -307,9 +338,6 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 	case n > 0:
 		res.Message += fmt.Sprintf(", pcr 15 %d layer certificates", n)
 	}
-	if len(learned) > 0 {
-		res.Message += "; accepted without golden value: " + strings.Join(learned, " ")
-	}
 	if !v.enroll(vmID, req.Stage, q.AKFingerprint) {
 		res.Verified = false
 		if pinned, ok := v.pinned(vmID); ok {
@@ -318,9 +346,6 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 		return reject("no ak enrolled for this vm: an initrd-stage quote must verify first")
 	}
 	v.store(vmID, req.Stage, res)
-	if len(res.Learned) > 0 {
-		v.log.Info("attestation accepted pcrs without golden value", "vm", vmID, "stage", req.Stage, "learn", v.opts.LearnGolden, "pcrs", strings.Join(learned, " "))
-	}
 	return imds.QuoteResult{Verified: true, Message: res.Message}, nil
 }
 
@@ -365,6 +390,13 @@ func (v *Verifier) Result(vmID string, stage imds.Stage) (Result, bool) {
 	return r.clone(), ok
 }
 
+// ResetNonces drops the nonces issued to a VM so far; the VM service calls
+// it before every boot of the VM, so a quote taken in an earlier boot (over
+// a nonce it fetched but did not post) cannot stand in for the new one.
+func (v *Verifier) ResetNonces(vmID string) {
+	v.nonces.Forget(vmID)
+}
+
 // Forget drops the pinned AK, results and nonces of a VM; the VM service
 // calls it when the VM is deleted.
 func (v *Verifier) Forget(vmID string) {
@@ -372,6 +404,18 @@ func (v *Verifier) Forget(vmID string) {
 	delete(v.vms, vmID)
 	v.mu.Unlock()
 	v.nonces.Forget(vmID)
+}
+
+// Pin restores the attestation key a VM enrolled under an earlier
+// vm-manager, from the fingerprint its record kept of the last verified
+// initrd quote; a VM with a pin already keeps it.
+func (v *Verifier) Pin(vmID, akFingerprint string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if st := v.stateLocked(vmID); st.ak == "" {
+		st.ak = akFingerprint
+		v.log.Info("attestation key restored from the vm record", "vm", vmID, "ak", akFingerprint)
+	}
 }
 
 func (v *Verifier) pinned(vmID string) (string, bool) {
@@ -429,7 +473,6 @@ func (r Result) clone() Result {
 		}
 		r.PCRs = pcrs
 	}
-	r.Learned = append([]int(nil), r.Learned...)
 	r.LayerCertificates = append([]string(nil), r.LayerCertificates...)
 	return r
 }

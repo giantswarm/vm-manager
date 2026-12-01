@@ -30,7 +30,10 @@ import (
 const (
 	isolationStateDir = "/var/lib/vm-manager"
 	isolationImageDir = "/images"
-	isolationTimeout  = 15 * time.Minute
+	// isolationGoldenDir is where the container's `vm-manager image golden`
+	// runs its reference VMs.
+	isolationGoldenDir = "/golden"
+	isolationTimeout   = 25 * time.Minute
 	// isolationBuildWithin bounds the image build: the binary plus, on a
 	// cold cache, the Dockerfile's apt layer.
 	isolationBuildWithin = 8 * time.Minute
@@ -76,13 +79,22 @@ func TestHostIsolation(t *testing.T) {
 	defer cancel()
 	requireHost(t)
 	image := locateImage(t)
+	dir := stateDir(t)
 	if err := exec.CommandContext(ctx, "docker", "version").Run(); err != nil {
 		t.Skipf("e2e: docker is not usable: %v", err)
 	}
-	requireSearchable(t, image.Dir)
+	// The artifacts are mounted where the build put them, read-only; the
+	// test's own image directory links to them and carries the golden
+	// values the container records for its own firmware, which differs
+	// from the host's.
+	artifacts := image.Artifacts
+	requireSearchable(t, artifacts)
+	imageDir := privateImageDir(t, artifacts, filepath.Join(dir, "images"))
+	require.NoError(t, os.Chmod(imageDir, 0o755)) // #nosec G302 -- public image content QEMU reads as each VM's user
 
 	ref := buildContainerImage(ctx, t)
-	c := runContainer(ctx, t, ref, image.Dir)
+	recordContainerGolden(ctx, t, ref, imageDir, artifacts)
+	c := runContainer(ctx, t, ref, imageDir, artifacts)
 	m := newMCPClient(ctx, t, c.url)
 
 	vms := []*isolationVM{
@@ -99,11 +111,10 @@ func TestHostIsolation(t *testing.T) {
 		}
 		started := time.Now()
 		m.call(ctx, api.ToolCreateVM, map[string]any{
-			"name":                x.name,
-			"hostname":            x.name,
-			"network":             x.network,
-			"require_attestation": false,
-			"wait_for":            string(vm.WaitReady),
+			"name":     x.name,
+			"hostname": x.name,
+			"network":  x.network,
+			"wait_for": string(vm.WaitReady),
 		}, &x.v)
 		require.Equal(t, vm.StateReady, x.v.State, "vm %s: lastError %q\n%s", x.name, x.v.LastError, c.logs(ctx))
 		t.Logf("vm %s (%s) ready after %.1fs, uid %d", x.name, x.v.ID, time.Since(started).Seconds(), x.v.UID)
@@ -230,7 +241,35 @@ type container struct {
 	url  string
 }
 
-func runContainer(ctx context.Context, t *testing.T, ref, imageDir string) *container {
+// recordContainerGolden records the image's golden values into imageDir
+// with the container image's own vm-manager, firmware, QEMU and swtpm, as
+// the release pipeline does (hack/guest-image-golden.sh), under the
+// container's security context; artifacts is mounted at its own path for
+// the links in imageDir, and the reference VMs run on a volume of their own,
+// as the server's state does (their QEMU and swtpm run as users of their
+// own, which a host directory would not admit).
+func recordContainerGolden(ctx context.Context, t *testing.T, ref, imageDir, artifacts string) {
+	t.Helper()
+	volume := "vmm-e2e-golden-" + randomHex(6)
+	require.NoError(t, exec.CommandContext(ctx, "docker", "volume", "create", volume).Run()) // #nosec G204 -- generated name
+	t.Cleanup(func() { _ = exec.Command("docker", "volume", "rm", "-f", volume).Run() })     // #nosec G204 -- generated name
+	args := append([]string{"run", "--rm", "--network", "host"}, isolationRunFlags...)
+	args = append(args,
+		"-v", imageDir+":"+isolationImageDir,
+		"-v", artifacts+":"+artifacts+":ro",
+		"-v", volume+":"+isolationGoldenDir,
+		ref, "image", "golden", imageID,
+		"--image-dir", isolationImageDir,
+		"--work-dir", isolationGoldenDir+"/w",
+		"--launcher", "process",
+	)
+	started := time.Now()
+	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput() // #nosec G204 -- arguments built above
+	t.Logf("vm-manager image golden in the container (%.1fs):\n%s", time.Since(started).Seconds(), out)
+	require.NoError(t, err, "vm-manager image golden in the container")
+}
+
+func runContainer(ctx context.Context, t *testing.T, ref, imageDir, artifacts string) *container {
 	t.Helper()
 	name := "vmm-e2e-" + randomHex(6)
 	volume := name + "-state"
@@ -241,6 +280,7 @@ func runContainer(ctx context.Context, t *testing.T, ref, imageDir string) *cont
 	args := append([]string{"run", "-d", "--name", name, "--network", "host"}, isolationRunFlags...)
 	args = append(args,
 		"-v", imageDir+":"+isolationImageDir+":ro",
+		"-v", artifacts+":"+artifacts+":ro",
 		"-v", volume+":"+isolationStateDir,
 		"--tmpfs", "/tmp",
 		ref, "-v", "serve",
@@ -249,7 +289,6 @@ func runContainer(ctx context.Context, t *testing.T, ref, imageDir string) *cont
 		"--state-dir", isolationStateDir,
 		"--image-dir", isolationImageDir,
 		"--stop-timeout", stopTimeout.String(),
-		flagLearnGolden,
 	)
 	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput() // #nosec G204 -- arguments built above
 	require.NoError(t, err, "docker run: %s", out)

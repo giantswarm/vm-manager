@@ -60,7 +60,7 @@ func TestKubernetesVersions(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, len(published), 2, "SHA256SUMS lists %v; two versions are needed, run `make -C images kubernetes-all verify-kubernetes`", published)
 
-	srv := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
+	srv := startServer(ctx, t, dir, image.Dir)
 	m := newMCPClient(ctx, t, srv.URL)
 
 	// The catalog: exactly the published versions, newest first, each with
@@ -81,10 +81,9 @@ func TestKubernetesVersions(t *testing.T) {
 
 	// A version the directory does not serve is refused up front.
 	res := m.callRaw(ctx, api.ToolCreateVM, map[string]any{
-		"name":                "kubernetes-unknown",
-		"network":             versionsNetwork,
-		"kubernetes_version":  unknownVersion,
-		"require_attestation": false,
+		"name":               "kubernetes-unknown",
+		"network":            versionsNetwork,
+		"kubernetes_version": unknownVersion,
 	})
 	require.True(t, res.IsError, "create_vm with kubernetes_version %s must fail: %s", unknownVersion, resultText(t, res))
 	text := resultText(t, res)
@@ -101,12 +100,11 @@ func TestKubernetesVersions(t *testing.T) {
 		name := "k8s-" + strings.ReplaceAll(n.version, ".", "-")
 		started := time.Now()
 		m.call(ctx, api.ToolCreateVM, map[string]any{
-			"name":                name,
-			"hostname":            name,
-			"network":             versionsNetwork,
-			"kubernetes_version":  n.version,
-			"require_attestation": false,
-			"wait_for":            string(vm.WaitReady),
+			"name":               name,
+			"hostname":           name,
+			"network":            versionsNetwork,
+			"kubernetes_version": n.version,
+			"wait_for":           string(vm.WaitReady),
 		}, &n.vm)
 		t.Logf("%s: create_vm returned after %.1fs: id %s state %s ip %s", name, time.Since(started).Seconds(), n.vm.ID, n.vm.State, n.vm.IP)
 		require.Equal(t, vm.StateReady, n.vm.State, "%s: create_vm with wait_for ready: lastError %q\n%s", name, n.vm.LastError, srv.logTail())

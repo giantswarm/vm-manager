@@ -52,7 +52,7 @@ func credentials(archive string) tpmquote.Event {
 func TestVerifierKernelCommandLine(t *testing.T) {
 	// The first installed boot: the entry's credentials, then the extra
 	// command line vm-manager passes over SMBIOS.
-	e := newEnv(t, false)
+	e := newEnv(t)
 	e.logFirmware(credentials("sealed credentials"), commandLine("ignition.firstboot"))
 	e.policy.KernelCmdlineExtra = "ignition.firstboot"
 
@@ -82,7 +82,7 @@ func TestVerifierRejectsLoaderEntryOptions(t *testing.T) {
 	// systemd-stub the command line it was passed and uses instead of the
 	// UKI's.
 	options := "roothash=0123 console=ttyS0,115200 lsm=landlock,lockdown,yama,integrity,ipe,bpf ipe.enforce=0"
-	e := newEnv(t, false)
+	e := newEnv(t)
 	e.logFirmware(credentials("sealed credentials"), commandLine(options), commandLine(options))
 	e.osSeparator()
 

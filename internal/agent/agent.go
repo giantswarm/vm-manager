@@ -72,11 +72,16 @@ type Config struct {
 	Logger *slog.Logger
 }
 
+// errUnreachable marks a request the IMDS never answered.
+var errUnreachable = errors.New("imds not reachable")
+
 // Attest runs the protocol once. It returns the verifier's answer; a nil
 // error means Verified is true. ErrRejected (with the result filled) means
 // the verifier turned the quote down; other errors mean it never judged one.
 // Requests are retried with backoff while the IMDS is not reachable, until
-// Timeout.
+// Timeout. A quote the IMDS did not take is quoted again over a fresh nonce:
+// a vm-manager that restarted in between knows only the nonces it issued,
+// and it refuses the boot on a quote over any other.
 func Attest(ctx context.Context, cfg Config) (imds.QuoteResult, error) {
 	if cfg.Quote == nil {
 		return imds.QuoteResult{}, errors.New("no quote function configured")
@@ -88,22 +93,35 @@ func Attest(ctx context.Context, cfg Config) (imds.QuoteResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
 
-	nonce := cfg.Nonce
-	if nonce == "" {
-		var err error
-		if nonce, err = a.fetchNonce(ctx); err != nil {
-			return imds.QuoteResult{}, err
+	delay := a.backoff
+	for {
+		nonce := cfg.Nonce
+		if nonce == "" {
+			var err error
+			if nonce, err = a.fetchNonce(ctx); err != nil {
+				return imds.QuoteResult{}, err
+			}
 		}
+		a.log.DebugContext(ctx, "building quote", "stage", cfg.Stage)
+		req, err := cfg.Quote(cfg.Stage, nonce)
+		if err != nil {
+			return imds.QuoteResult{}, fmt.Errorf("build quote: %w", err)
+		}
+		if cfg.Print != nil {
+			return imds.QuoteResult{Stage: cfg.Stage}, print(cfg.Print, req)
+		}
+		res, err := a.postQuote(ctx, req, cfg.Nonce != "")
+		if !errors.Is(err, errUnreachable) || ctx.Err() != nil {
+			return res, err
+		}
+		a.log.WarnContext(ctx, "imds did not take the quote, quoting again over a fresh nonce", "err", err, "in", delay)
+		select {
+		case <-ctx.Done():
+			return imds.QuoteResult{}, err
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, maxBackoff)
 	}
-	a.log.DebugContext(ctx, "building quote", "stage", cfg.Stage)
-	req, err := cfg.Quote(cfg.Stage, nonce)
-	if err != nil {
-		return imds.QuoteResult{}, fmt.Errorf("build quote: %w", err)
-	}
-	if cfg.Print != nil {
-		return imds.QuoteResult{Stage: cfg.Stage}, print(cfg.Print, req)
-	}
-	return a.postQuote(ctx, req)
 }
 
 type attester struct {
@@ -144,7 +162,7 @@ func newAttester(cfg Config) *attester {
 
 // fetchNonce GETs /attest/nonce and checks the answer is hex.
 func (a *attester) fetchNonce(ctx context.Context) (string, error) {
-	resp, err := a.do(ctx, func() (*http.Request, error) {
+	resp, err := a.do(ctx, true, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodGet, a.base+"/attest/nonce", nil)
 	})
 	if err != nil {
@@ -169,12 +187,13 @@ func (a *attester) fetchNonce(ctx context.Context) (string, error) {
 // postQuote POSTs the request to /attest/quote and decodes the verdict. The
 // IMDS answers 200 with a verified result and 403 with a rejected one; a
 // 403 that is not JSON means the IMDS does not know the caller at all.
-func (a *attester) postQuote(ctx context.Context, req imds.QuoteRequest) (imds.QuoteResult, error) {
+// Without retry an IMDS that does not answer is errUnreachable at once.
+func (a *attester) postQuote(ctx context.Context, req imds.QuoteRequest, retry bool) (imds.QuoteResult, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return imds.QuoteResult{}, fmt.Errorf("encode quote: %w", err)
 	}
-	resp, err := a.do(ctx, func() (*http.Request, error) {
+	resp, err := a.do(ctx, retry, func() (*http.Request, error) {
 		r, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+"/attest/quote", bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
@@ -206,10 +225,11 @@ func (a *attester) postQuote(ctx context.Context, req imds.QuoteRequest) (imds.Q
 	}
 }
 
-// do sends the request newReq builds, retrying with backoff while the
-// transport fails (the IMDS may come up a moment after the agent) until ctx
-// ends. Answers with any status are returned to the caller.
-func (a *attester) do(ctx context.Context, newReq func() (*http.Request, error)) (*http.Response, error) {
+// do sends the request newReq builds, with retry while the transport fails
+// (the IMDS may come up a moment after the agent) until ctx ends, wrapping
+// errUnreachable when it never answered. Answers with any status are
+// returned to the caller.
+func (a *attester) do(ctx context.Context, retry bool, newReq func() (*http.Request, error)) (*http.Response, error) {
 	delay := a.backoff
 	for {
 		req, err := newReq()
@@ -223,13 +243,16 @@ func (a *attester) do(ctx context.Context, newReq func() (*http.Request, error))
 		if err == nil {
 			return resp, nil
 		}
+		if !retry {
+			return nil, fmt.Errorf("%w: %w", errUnreachable, err)
+		}
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("imds not reachable within the timeout: %w", err)
+			return nil, fmt.Errorf("%w within the timeout: %w", errUnreachable, err)
 		}
 		a.log.WarnContext(ctx, "imds not reachable, retrying", "err", err, "in", delay)
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("imds not reachable within the timeout: %w", err)
+			return nil, fmt.Errorf("%w within the timeout: %w", errUnreachable, err)
 		case <-time.After(delay):
 		}
 		delay = min(delay*2, maxBackoff)

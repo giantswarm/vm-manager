@@ -13,7 +13,6 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -401,35 +400,6 @@ func TestHandlerPanicsOnMissingDeps(t *testing.T) {
 	assert.PanicsWithValue(t, "imds: Deps.Attestor is nil", func() {
 		Handler(Deps{Resolver: &fakeResolver{}, Reports: &fakeSink{}, Artifacts: FSArtifacts{}})
 	})
-}
-
-func TestNoopAttestor(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	a := &NoopAttestor{Now: func() time.Time { return now }}
-	ctx := context.Background()
-
-	nonce, err := a.Nonce(ctx, vmID)
-	require.NoError(t, err)
-	assert.Len(t, nonce, 64)
-
-	res, err := a.SubmitQuote(ctx, "other-vm", QuoteRequest{Nonce: nonce})
-	require.NoError(t, err)
-	assert.False(t, res.Verified, "nonce is bound to the VM it was issued to")
-
-	res, err = a.SubmitQuote(ctx, vmID, QuoteRequest{Nonce: nonce})
-	require.NoError(t, err)
-	assert.True(t, res.Verified)
-
-	res, err = a.SubmitQuote(ctx, vmID, QuoteRequest{Nonce: nonce})
-	require.NoError(t, err)
-	assert.False(t, res.Verified, "nonces are single-use")
-
-	nonce, err = a.Nonce(ctx, vmID)
-	require.NoError(t, err)
-	now = now.Add(NonceTTL + time.Second)
-	res, err = a.SubmitQuote(ctx, vmID, QuoteRequest{Nonce: nonce})
-	require.NoError(t, err)
-	assert.False(t, res.Verified, "nonces expire after NonceTTL")
 }
 
 func TestReleasesUserData(t *testing.T) {

@@ -75,7 +75,7 @@ func TestPersistentEtc(t *testing.T) {
 	image := locateImage(t)
 	dir := stateDir(t)
 
-	srv := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
+	srv := startServer(ctx, t, dir, image.Dir)
 	m := newMCPClient(ctx, t, srv.URL)
 
 	var n vm.NetworkInfo
@@ -83,11 +83,10 @@ func TestPersistentEtc(t *testing.T) {
 
 	var v vm.VM
 	m.call(ctx, api.ToolCreateVM, map[string]any{
-		"name":                etcVMName,
-		"hostname":            etcHostname,
-		"network":             etcNetwork,
-		"require_attestation": false,
-		"wait_for":            string(vm.WaitReady),
+		"name":     etcVMName,
+		"hostname": etcHostname,
+		"network":  etcNetwork,
+		"wait_for": string(vm.WaitReady),
 	}, &v)
 	require.Equal(t, vm.StateReady, v.State, "create_vm with wait_for ready: lastError %q\n%s", v.LastError, srv.logTail())
 	require.NotNil(t, v.BootedAt, "bootedAt")

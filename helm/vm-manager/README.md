@@ -47,10 +47,8 @@ chart installs it as `components.vm-manager`.
 | vm.networkSubnet | string | `"192.168.127.0/24"` | CIDR of the default network, created at startup when missing. |
 | vm.defaultNetwork | string | `"default"` | Its name; `create_vm` attaches to it unless told otherwise. |
 | vm.installTimeout | string | `"5m"` | Installer boot ceiling, then `failed`. |
-| vm.bootTimeout | string | `"4m"` | `READY=1` ceiling, then `running`; raise it when user-data runs `kubeadm init` with image pulls. |
+| vm.bootTimeout | string | `"4m"` | Ceiling of an installed boot: without a verified ready-stage attestation quote by then the VM is killed and `failed`; attested without `READY=1` it is `running`. Raise it when user-data runs `kubeadm init` with image pulls. |
 | vm.stopTimeout | string | `"30s"` | Graceful power-down before SIGKILL, also on shutdown. |
-| vm.attestation | string | `"verify"` | How guest TPM quotes are judged: `verify` (against the image policy and its golden values) or `noop`. |
-| vm.learnGolden | bool | `false` | Bring-up of a guest image without released golden values (a local build) or of another firmware only: accept golden PCRs the image policy has no value for and record them for `vm-manager image golden`. |
 | vm.ovmf.code | string | `""` | OVMF firmware code image and variable store template; empty probes the known locations (the image ships Ubuntu's under /usr/share/OVMF). |
 | vm.ovmf.vars | string | `""` |  |
 | metrics.enabled | bool | `true` | Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz. |

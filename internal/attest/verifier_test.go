@@ -49,7 +49,7 @@ type env struct {
 	firmware []tpmquote.Event
 }
 
-func newEnv(t *testing.T, learn bool) *env {
+func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{t: t, ctx: context.Background(), sim: quotetest.Open(t), now: time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)}
 	e.ak = e.sim.NewAK(tpmquote.AKTemplate)
@@ -73,13 +73,13 @@ func newEnv(t *testing.T, learn bool) *env {
 		e.policy.Golden[attest.Bank][i] = hex.EncodeToString(values[i])
 	}
 	require.NoError(t, e.policy.Validate())
-	e.newVerifier(learn, nil)
+	e.newVerifier(nil)
 	return e
 }
 
 // newVerifier replaces the verifier; firmware is the build it is told VMs
 // boot with.
-func (e *env) newVerifier(learn bool, firmware *attest.Firmware) {
+func (e *env) newVerifier(firmware *attest.Firmware) {
 	e.t.Helper()
 	var err error
 	e.v, err = attest.New(attest.Options{
@@ -90,21 +90,33 @@ func (e *env) newVerifier(learn bool, firmware *attest.Firmware) {
 			}
 			return e.policy, nil
 		}),
-		LearnGolden: learn,
-		Firmware:    firmware,
-		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Now:         func() time.Time { return e.now },
+		Firmware: firmware,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:      func() time.Time { return e.now },
 	})
 	require.NoError(e.t, err)
 }
 
-// toReady moves the guest on: the remaining phases into PCR 11, a sysext
-// into PCR 13.
+// newRecorder replaces the verifier with the Recorder of a reference boot;
+// e.v is its Verifier.
+func (e *env) newRecorder() {
+	e.t.Helper()
+	r, err := attest.NewRecorder(attest.Options{
+		Policies: attest.PolicyProviderFunc(func(_ context.Context, _ string) (attest.Policy, error) { return e.policy, nil }),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:      func() time.Time { return e.now },
+	})
+	require.NoError(e.t, err)
+	e.v = r.Verifier
+}
+
+// toReady moves the guest on: the remaining phases into PCR 11, the
+// initrd's os-separator into PCR 13, as a VM without Kubernetes.
 func (e *env) toReady() {
 	for _, phase := range []string{"leave-initrd", "sysinit", "ready"} {
 		e.sim.Extend(11, phase)
 	}
-	e.sim.Extend(13, "kubernetes sysext")
+	e.sim.Extend(13, attest.OSSeparator)
 }
 
 // request builds what the agent posts: a fresh nonce, a quote over the
@@ -167,7 +179,7 @@ func (e *env) submit(req imds.QuoteRequest) imds.QuoteResult {
 }
 
 func TestVerifierAcceptsInitrdAndReady(t *testing.T) {
-	e := newEnv(t, false)
+	e := newEnv(t)
 
 	res := e.submit(e.request(e.ak, imds.StageInitrd))
 	assert.True(t, res.Verified, res.Message)
@@ -180,33 +192,28 @@ func TestVerifierAcceptsInitrdAndReady(t *testing.T) {
 	assert.Equal(t, tpmquote.Fingerprint(&e.ak.Public), r.AKFingerprint)
 	assert.Len(t, r.PCRs, 10)
 	assert.Equal(t, e.policy.PCR11[attest.PhaseInitrd], r.PCRs[11])
-	assert.Empty(t, r.Learned)
 	assert.Equal(t, e.now, r.At)
 
-	// Ready: PCR 13 has no golden value yet and is recorded, not required.
+	// Ready: a VM without Kubernetes has the os-separator alone in PCR 13,
+	// computed from the policy, never golden.
 	e.toReady()
 	res = e.submit(e.request(e.ak, imds.StageReady))
 	assert.True(t, res.Verified, res.Message)
-	assert.Contains(t, res.Message, "accepted without golden value: 13=")
+	assert.Contains(t, res.Message, ", pcr 13 no Kubernetes")
 	r, ok = e.v.Result(vmID, imds.StageReady)
 	require.True(t, ok)
-	assert.Equal(t, []int{13}, r.Learned)
+	assert.Equal(t, attest.SysextPCR(), r.PCRs[13])
 	assert.Len(t, r.PCRs, 12)
 	assert.Empty(t, r.LayerCertificates, "none served, none measured")
 	assert.Equal(t, e.policy.PCR11[attest.PhaseReady], r.PCRs[11], "software-predicted phase path matches the TPM")
-
-	// Once golden has PCR 13 it is compared.
-	e.policy.Golden[attest.Bank][13] = r.PCRs[13]
-	res = e.submit(e.request(e.ak, imds.StageReady))
-	assert.True(t, res.Verified, res.Message)
-	assert.NotContains(t, res.Message, "without golden")
+	// A golden 13 an older recording kept is ignored.
 	e.policy.Golden[attest.Bank][13] = e.policy.Golden[attest.Bank][0]
 	res = e.submit(e.request(e.ak, imds.StageReady))
-	assert.False(t, res.Verified)
-	assert.Contains(t, res.Message, "golden mismatch: pcr 13 expected "+e.policy.Golden[attest.Bank][0])
+	assert.True(t, res.Verified, res.Message)
+	delete(e.policy.Golden[attest.Bank], 13)
 
-	// A pcr13 entry for the VM's Kubernetes version wins over the (wrong)
-	// golden value; a version without an entry falls back to golden.
+	// A pcr13 entry for the VM's Kubernetes version is compared; a version
+	// without an entry is rejected.
 	e.policy.PCR13 = map[string]string{"1.36.4": r.PCRs[13]}
 	e.policy.KubernetesVersion = "1.36.4"
 	res = e.submit(e.request(e.ak, imds.StageReady))
@@ -219,15 +226,14 @@ func TestVerifierAcceptsInitrdAndReady(t *testing.T) {
 	e.policy.KubernetesVersion = "1.35.0"
 	res = e.submit(e.request(e.ak, imds.StageReady))
 	assert.False(t, res.Verified)
-	assert.Contains(t, res.Message, "golden mismatch: pcr 13 expected "+e.policy.Golden[attest.Bank][0]+", got "+r.PCRs[13], "no pcr13 entry for 1.35.0: golden 13 applies")
-	e.policy.Golden[attest.Bank][13] = r.PCRs[13]
-	res = e.submit(e.request(e.ak, imds.StageReady))
-	assert.True(t, res.Verified, res.Message)
-	assert.NotContains(t, res.Message, "kubernetes")
+	assert.Equal(t, "no pcr 13 value for kubernetes 1.35.0 in the image policy: its sysexts entries lack them", res.Message)
+
+	// Without Kubernetes, anything but the os-separator alone is rejected.
 	e.policy.PCR13, e.policy.KubernetesVersion = nil, ""
-	e.policy.Golden[attest.Bank][13] = e.policy.Golden[attest.Bank][0]
+	e.sim.Extend(13, "an extension nobody asked for")
 	res = e.submit(e.request(e.ak, imds.StageReady))
 	assert.False(t, res.Verified)
+	assert.Contains(t, res.Message, "golden mismatch: pcr 13 expected "+attest.SysextPCR()+" for no Kubernetes")
 
 	results := e.v.Results(vmID)
 	assert.Len(t, results, 2)
@@ -246,14 +252,13 @@ func TestVerifierAcceptsInitrdAndReady(t *testing.T) {
 	require.NoError(t, json.Unmarshal(shape["pcrs"], &pcrs))
 	assert.Len(t, pcrs["11"], 64)
 	readyGolden := attest.GoldenFromPCRs(r.PCRs)
-	assert.Len(t, readyGolden, 7, "pcrs 0, 2-4, 6, 7 and 13")
-	delete(readyGolden, 13)
+	assert.Len(t, readyGolden, 6, "pcrs 0, 2-4, 6 and 7")
 	assert.Equal(t, attest.GoldenFromPCRs(results[imds.StageInitrd].PCRs), readyGolden, "the golden firmware pcrs do not move between the stages")
 }
 
 func TestVerifierRejectsPolicyMismatch(t *testing.T) {
 	t.Run("pcr 11", func(t *testing.T) {
-		e := newEnv(t, false)
+		e := newEnv(t)
 		want := e.policy.PCR11[attest.PhaseReady]
 		e.policy.PCR11[attest.PhaseInitrd] = want
 		res := e.submit(e.request(e.ak, imds.StageInitrd))
@@ -262,7 +267,7 @@ func TestVerifierRejectsPolicyMismatch(t *testing.T) {
 	})
 
 	t.Run("golden", func(t *testing.T) {
-		e := newEnv(t, false)
+		e := newEnv(t)
 		e.policy.Golden[attest.Bank][4] = e.policy.Golden[attest.Bank][1]
 		res := e.submit(e.request(e.ak, imds.StageInitrd))
 		assert.False(t, res.Verified)
@@ -288,9 +293,9 @@ func TestVerifierRejectsPolicyMismatch(t *testing.T) {
 			{name: "booted build unknown", recorded: recorded, pcr: 0},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				e := newEnv(t, false)
+				e := newEnv(t)
 				e.policy.GoldenFirmware = tt.recorded
-				e.newVerifier(false, tt.booted)
+				e.newVerifier(tt.booted)
 				e.policy.Golden[attest.Bank][tt.pcr] = e.policy.Golden[attest.Bank][1]
 				res := e.submit(e.request(e.ak, imds.StageInitrd))
 				assert.False(t, res.Verified)
@@ -301,12 +306,12 @@ func TestVerifierRejectsPolicyMismatch(t *testing.T) {
 		}
 
 		// A PCR 13 mismatch alone says nothing about the firmware.
-		e := newEnv(t, false)
+		e := newEnv(t)
 		e.policy.GoldenFirmware = recorded
-		e.newVerifier(false, other)
+		e.newVerifier(other)
 		require.True(t, e.submit(e.request(e.ak, imds.StageInitrd)).Verified)
 		e.toReady()
-		e.policy.Golden[attest.Bank][13] = e.policy.Golden[attest.Bank][1]
+		e.sim.Extend(13, "an extension nobody asked for")
 		res := e.submit(e.request(e.ak, imds.StageReady))
 		assert.False(t, res.Verified)
 		assert.Contains(t, res.Message, "golden mismatch: pcr 13 expected ")
@@ -314,19 +319,19 @@ func TestVerifierRejectsPolicyMismatch(t *testing.T) {
 	})
 
 	t.Run("golden missing", func(t *testing.T) {
-		e := newEnv(t, false)
+		e := newEnv(t)
 		delete(e.policy.Golden[attest.Bank], 0)
 		delete(e.policy.Golden[attest.Bank], 7)
 		res := e.submit(e.request(e.ak, imds.StageInitrd))
 		assert.False(t, res.Verified)
 		assert.Contains(t, res.Message, "no golden value for pcr 0,7 in the image policy")
-		assert.Contains(t, res.Message, "--attestation-learn-golden")
+		assert.Contains(t, res.Message, "the build and release pipeline records them (vm-manager image golden)")
 		r, _ := e.v.Result(vmID, imds.StageInitrd)
 		assert.Len(t, r.PCRs, 10, "observed values are kept even on rejection")
 	})
 
 	t.Run("no policy", func(t *testing.T) {
-		e := newEnv(t, false)
+		e := newEnv(t)
 		e.policyErr = fmt.Errorf("%w: image x has no policy.json", attest.ErrNoPolicy)
 		res := e.submit(e.request(e.ak, imds.StageInitrd))
 		assert.False(t, res.Verified)
@@ -338,36 +343,79 @@ func TestVerifierRejectsPolicyMismatch(t *testing.T) {
 	})
 }
 
-func TestVerifierLearnGolden(t *testing.T) {
-	e := newEnv(t, true)
+func TestRecorder(t *testing.T) {
+	e := newEnv(t)
 	golden := e.policy.Golden[attest.Bank]
 	e.policy.Golden = nil
+	e.newRecorder()
 
 	res := e.submit(e.request(e.ak, imds.StageInitrd))
 	assert.True(t, res.Verified, res.Message)
-	assert.Contains(t, res.Message, "accepted without golden value: 0="+golden[0])
-	r, _ := e.v.Result(vmID, imds.StageInitrd)
-	assert.Equal(t, []int{0, 2, 3, 4, 6, 7}, r.Learned)
-	for i, want := range golden {
-		assert.Equal(t, want, r.PCRs[i], "pcr %d", i)
-	}
-
+	assert.Contains(t, res.Message, "recorded: ak ")
 	e.toReady()
 	res = e.submit(e.request(e.ak, imds.StageReady))
 	assert.True(t, res.Verified, res.Message)
-	r, _ = e.v.Result(vmID, imds.StageReady)
-	assert.Equal(t, []int{0, 2, 3, 4, 6, 7, 13}, r.Learned)
-	assert.Len(t, attest.GoldenFromPCRs(r.PCRs), len(attest.GoldenIndexes), "everything image golden needs")
+	r, _ := e.v.Result(vmID, imds.StageReady)
+	recorded := attest.GoldenFromPCRs(r.PCRs)
+	assert.Len(t, recorded, len(attest.GoldenIndexes), "everything image golden needs")
+	for _, i := range attest.GoldenIndexes {
+		assert.Equal(t, golden[i], recorded[i], "pcr %d", i)
+	}
 
-	// Learn mode does not excuse a wrong value.
-	e.policy.Golden = map[string]map[int]string{attest.Bank: {3: golden[0]}}
-	res = e.submit(e.request(e.ak, imds.StageReady))
+}
+
+// TestRecorderChecksPCR11 and TestRecorderPinsTheKey: the reference boot is
+// checked as every boot is, but for its golden values. (One simulator per
+// test: it is a process-wide singleton.)
+// TestVerifierResetNonces: a nonce issued before the VM's boot started is
+// unknown after it, the quote over it rejected.
+func TestVerifierResetNonces(t *testing.T) {
+	e := newEnv(t)
+	kept := e.request(e.ak, imds.StageInitrd)
+	e.v.ResetNonces(vmID)
+	res := e.submit(kept)
 	assert.False(t, res.Verified)
-	assert.Contains(t, res.Message, "golden mismatch: pcr 3")
+	assert.Equal(t, "unknown or expired nonce", res.Message)
+	assert.True(t, e.submit(e.request(e.ak, imds.StageInitrd)).Verified, "a nonce of the new boot")
+}
+
+func TestRecorderChecksPCR11(t *testing.T) {
+	e := newEnv(t)
+	e.policy.Golden = nil
+	e.policy.PCR11[attest.PhaseInitrd] = strings.Repeat("0", 64)
+	e.newRecorder()
+	res := e.submit(e.request(e.ak, imds.StageInitrd))
+	assert.False(t, res.Verified)
+	assert.Contains(t, res.Message, "pcr 11 mismatch for phase enter-initrd")
+}
+
+// TestVerifierPin: a key restored from the VM's record after a restart of
+// vm-manager is the pin its next quotes must match, the ready quote of a
+// boot that straddles the restart included.
+func TestVerifierPin(t *testing.T) {
+	e := newEnv(t)
+	other := e.sim.NewAK(tpmquote.AKTemplate)
+	e.v.Pin(vmID, tpmquote.Fingerprint(&e.ak.Public))
+	e.v.Pin(vmID, tpmquote.Fingerprint(&other.Public))
+	e.toReady()
+	res := e.submit(e.request(e.ak, imds.StageReady))
+	assert.True(t, res.Verified, res.Message)
+	res = e.submit(e.request(other, imds.StageReady))
+	assert.False(t, res.Verified, "the first pin stands")
+	assert.Contains(t, res.Message, "not the key enrolled")
+}
+
+func TestRecorderPinsTheKey(t *testing.T) {
+	e := newEnv(t)
+	e.newRecorder()
+	require.True(t, e.submit(e.request(e.ak, imds.StageInitrd)).Verified)
+	res := e.submit(e.request(e.sim.NewAK(tpmquote.AKTemplate), imds.StageInitrd))
+	assert.False(t, res.Verified)
+	assert.Contains(t, res.Message, "not the key enrolled")
 }
 
 func TestVerifierPinsAK(t *testing.T) {
-	e := newEnv(t, false)
+	e := newEnv(t)
 	other := e.sim.NewAK(tpmquote.AKTemplate)
 	fp, otherFP := tpmquote.Fingerprint(&e.ak.Public), tpmquote.Fingerprint(&other.Public)
 	require.NotEqual(t, fp, otherFP)
@@ -415,7 +463,7 @@ func TestVerifierPinsAK(t *testing.T) {
 }
 
 func TestVerifierRejectsBadQuotes(t *testing.T) {
-	e := newEnv(t, false)
+	e := newEnv(t)
 
 	t.Run("nonce replay and binding", func(t *testing.T) {
 		req := e.request(e.ak, imds.StageInitrd)
@@ -496,7 +544,7 @@ func TestVerifierRejectsBadQuotes(t *testing.T) {
 // (internal/agent/quote, what vm-agent attest posts) against the verifier:
 // the two halves of the protocol meet on one simulator.
 func TestVerifierAcceptsAgentQuotes(t *testing.T) {
-	e := newEnv(t, false)
+	e := newEnv(t)
 	// No event logs: the host's are not the guest's and may be unreadable.
 	none := filepath.Join(t.TempDir(), "absent")
 	agent := quote.Options{TPM: e.sim.Transport(), FirmwareLog: none, UserspaceLog: none}
@@ -522,7 +570,6 @@ func TestVerifierAcceptsAgentQuotes(t *testing.T) {
 	assert.True(t, res.Verified, res.Message)
 	ready, _ := e.v.Result(vmID, imds.StageReady)
 	assert.Equal(t, r.AKFingerprint, ready.AKFingerprint)
-	assert.Equal(t, []int{13}, ready.Learned)
 
 	// The verifier's own test key is a different AK and is turned away.
 	res = e.submit(e.request(e.ak, imds.StageReady))
@@ -606,7 +653,7 @@ func TestVerifierComparesLayerCertificates(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newEnv(t, false)
+			e := newEnv(t)
 			e.policy.LayerCertificates = tc.served
 			require.True(t, e.submit(e.request(e.ak, imds.StageInitrd)).Verified)
 			e.toReady()
@@ -659,7 +706,7 @@ func TestVerifierPCR15FollowsThePolicy(t *testing.T) {
 		{name: "legacy image served certificates it measured", legacy: true, served: []string{cert}, words: []string{layercert.Word(cert)}, want: "its image does not measure them"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newEnv(t, false)
+			e := newEnv(t)
 			if tc.legacy {
 				e.policy.PCR15 = ""
 			}

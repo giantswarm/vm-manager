@@ -34,6 +34,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/apierr"
 	"github.com/giantswarm/vm-manager/internal/images"
 	"github.com/giantswarm/vm-manager/internal/imds"
+	"github.com/giantswarm/vm-manager/internal/imds/imdstest"
 	"github.com/giantswarm/vm-manager/internal/network"
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
 	"github.com/giantswarm/vm-manager/internal/storage"
@@ -65,7 +66,8 @@ type harness struct {
 	imageDir string
 	imgs     *vmtest.Images
 	metrics  *metricsRecorder
-	// attestor, when set, is the Options.Attestor of the next start.
+	// attestor is the Options.Attestor of the next start; newHarnessWith
+	// sets an imdstest.Attestor.
 	attestor imds.Attestor
 	// detach is the Options.DetachOnClose of the next start.
 	detach bool
@@ -156,7 +158,7 @@ func newHarness(t *testing.T) *harness {
 // the files in the image directory) before the service starts.
 func newHarnessWith(t *testing.T, prepare func(imageDir string, img *images.Image)) *harness {
 	t.Helper()
-	h := &harness{t: t, ctx: context.Background(), stateDir: t.TempDir(), imageDir: t.TempDir(), metrics: &metricsRecorder{}}
+	h := &harness{t: t, ctx: context.Background(), stateDir: t.TempDir(), imageDir: t.TempDir(), metrics: &metricsRecorder{}, attestor: &imdstest.Attestor{}}
 	d := vmtest.NewDeps(t.TempDir(), time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC))
 	h.ev, h.clock, h.rt, h.tpm, h.store, h.nets, h.notify, h.vsock = d.Events, d.Clock, d.Runtime, d.TPM, d.Storage, d.Networks, d.Notifier, d.Vsock
 	for _, f := range []string{"giantswarm-vm-base_0.1.0.efi", "giantswarm-vm-base_0.1.0.raw", "OVMF_CODE.fd", "OVMF_VARS.fd"} {
@@ -265,10 +267,42 @@ func (h *harness) install(id string) *vmtest.Instance {
 	return h.waitInstances(2)
 }
 
+// ready attests the running boot as the guest's vm-agent does, with a
+// verified initrd and ready-stage quote, and sends READY=1.
 func (h *harness) ready(id string, cid uint32) *vm.VM {
 	h.t.Helper()
-	require.Eventually(h.t, func() bool { return h.notify.Notify(cid, map[string]string{"READY": "1", "STATUS": "up"}) }, waitAtMost, waitEvery)
+	h.quote(id, imds.StageInitrd)
+	h.quote(id, imds.StageReady)
+	h.sendReady(cid)
 	return h.waitState(id, vm.StateReady)
+}
+
+// sendReady delivers READY=1 from the guest with the given CID.
+func (h *harness) sendReady(cid uint32) {
+	h.t.Helper()
+	require.Eventually(h.t, func() bool { return h.notify.Notify(cid, map[string]string{"READY": "1", "STATUS": "up"}) }, waitAtMost, waitEvery)
+}
+
+// quote posts a quote of the stage through the VM's IMDS attestor, as the
+// guest's vm-agent does, once the VM boots from its disk; the harness'
+// attestor judges it.
+func (h *harness) quote(id string, stage imds.Stage) *vm.VM {
+	h.t.Helper()
+	var v *vm.VM
+	require.Eventually(h.t, func() bool {
+		var err error
+		v, err = h.svc.Get(id)
+		require.NoError(h.t, err)
+		return v.State == vm.StateBooting || v.State == vm.StateAttesting || v.State == vm.StateRunning || v.State == vm.StateReady
+	}, waitAtMost, waitEvery, "vm %s is not booting", id)
+	a := h.svc.IMDSDeps(v.Network).Attestor
+	nonce, err := a.Nonce(h.ctx, id)
+	require.NoError(h.t, err)
+	_, err = a.SubmitQuote(h.ctx, id, imds.QuoteRequest{Stage: stage, Nonce: nonce})
+	require.NoError(h.t, err)
+	v, err = h.svc.Get(id)
+	require.NoError(h.t, err)
+	return v
 }
 
 func (h *harness) lan() *vmtest.Network {
@@ -412,7 +446,7 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	assert.Equal(t, a.Credentials[qemu.CredentialMachineID], b.Credentials[qemu.CredentialMachineID])
 	assert.NotContains(t, b.Credentials, qemu.CredentialInstallTarget)
 	assert.Equal(t, 1, h.tpm.Running(), "a fresh swtpm per phase, the installer's is gone")
-	assert.True(t, v.Attestation.UserDataReleased, "no attestation required: released at boot")
+	assert.False(t, v.Attestation.UserDataReleased, "gated until the initrd quote verifies")
 
 	v = h.ready(v.ID, v.CID)
 	assert.NotNil(t, v.ReadyAt)
@@ -486,7 +520,11 @@ func TestCreateWaitForReady(t *testing.T) {
 		t.Fatalf("Create returned before READY: %+v %v", r.v, r.err)
 	case <-time.After(20 * time.Millisecond):
 	}
-	require.Eventually(t, func() bool { return h.notify.Notify(inst.Spec().VsockCID, map[string]string{"READY": "1"}) }, waitAtMost, waitEvery)
+	vms := h.svc.List()
+	require.Len(t, vms, 1)
+	h.quote(vms[0].ID, imds.StageInitrd)
+	h.quote(vms[0].ID, imds.StageReady)
+	h.sendReady(inst.Spec().VsockCID)
 	select {
 	case r := <-done:
 		require.NoError(t, r.err)
@@ -722,68 +760,98 @@ func TestUnresponsiveVTPM(t *testing.T) {
 	})
 }
 
-// rejectingAttestor is the verifier refusing a quote whose nonce matched:
-// with reason set, every such quote is rejected with it.
-type rejectingAttestor struct {
-	imds.NoopAttestor
-	reason string
-}
-
-func (a *rejectingAttestor) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteRequest) (imds.QuoteResult, error) {
-	res, err := a.NoopAttestor.SubmitQuote(ctx, vmID, req)
-	if err != nil || !res.Verified || a.reason == "" {
-		return res, err
-	}
-	return imds.QuoteResult{Message: a.reason}, nil
-}
-
-// TestAttestationRejected: a rejected quote is LastError through READY=1,
-// behind the vTPM stall when the run's console shows one.
-func TestAttestationRejected(t *testing.T) {
+// TestBootRefused: a boot is killed and the VM failed with the reason when a
+// quote of any stage is rejected, when it reaches READY=1 without a verified
+// ready-stage quote, and when it has none within the boot timeout; the next
+// boot (Start) is judged anew.
+func TestBootRefused(t *testing.T) {
 	const mismatch = "pcr 11 mismatch for phase enter-initrd: expected c6bc2f42, got 00000000"
-	boot := func(t *testing.T, console string) (*harness, *rejectingAttestor, *vm.VM) {
+	boot := func(t *testing.T, reject, console string) (*harness, *vm.VM) {
 		h := newHarness(t)
-		att := &rejectingAttestor{reason: mismatch}
-		h.attestor = att
+		h.attestor = &imdstest.Attestor{Reject: reject}
 		h.restart()
-		s := h.spec("attest")
-		s.RequireAttestation = true
-		v, err := h.svc.Create(h.ctx, s)
+		v, err := h.svc.Create(h.ctx, h.spec("refused"))
 		require.NoError(t, err)
 		h.install(v.ID)
 		require.NoError(t, os.WriteFile(v.Paths.Console, []byte(console), 0o600))
-		return h, att, v
+		return h, v
 	}
-	quote := func(h *harness, id string, stage imds.Stage) *vm.VM {
+	refused := func(h *harness, v *vm.VM, want string) *vm.VM {
 		h.t.Helper()
-		a := h.svc.IMDSDeps(testNetwork).Attestor
-		nonce, err := a.Nonce(h.ctx, id)
-		require.NoError(h.t, err)
-		_, err = a.SubmitQuote(h.ctx, id, imds.QuoteRequest{Stage: stage, Nonce: nonce})
-		require.NoError(h.t, err)
-		v, err := h.svc.Get(id)
-		require.NoError(h.t, err)
+		v = h.waitState(v.ID, vm.StateFailed)
+		assert.Equal(h.t, want, v.LastError)
+		assert.Nil(h.t, v.ReadyAt, "never ready")
+		assert.Contains(h.t, h.ev.List(), "qemu.kill", "the untrusted guest is killed, not asked to power down")
+		assert.Zero(h.t, h.tpm.Running())
 		return v
 	}
 
-	t.Run("firmware vTPM stall, then READY=1", func(t *testing.T) {
-		h, _, v := boot(t, "BdsDxe: loading Boot0001\nEFI stub: WARNING: Failed to measure data for event 1: 0x8000000000000007\ntpm_crb MSFT0101:00: ready\n")
-		want := "vtpm not responding: the guest's TPM calls failed (console: EFI stub: WARNING: Failed to measure data for event 1: 0x8000000000000007); initrd attestation rejected: " + mismatch
-		v = quote(h, v.ID, imds.StageInitrd)
-		assert.Equal(t, want, v.LastError)
-		v = h.ready(v.ID, v.CID)
-		assert.Equal(t, want, v.LastError, "READY=1 keeps the rejection")
+	t.Run("rejected initrd quote after a firmware vTPM stall", func(t *testing.T) {
+		h, v := boot(t, mismatch, "BdsDxe: loading Boot0001\nEFI stub: WARNING: Failed to measure data for event 1: 0x8000000000000007\ntpm_crb MSFT0101:00: ready\n")
+		h.quote(v.ID, imds.StageInitrd)
+		v = refused(h, v, "vtpm not responding: the guest's TPM calls failed (console: EFI stub: WARNING: Failed to measure data for event 1: 0x8000000000000007); initrd attestation rejected: "+mismatch)
 		assert.False(t, v.Attestation.UserDataReleased)
+		require.False(t, h.notify.Notify(v.CID, map[string]string{"READY": "1"}), "a READY=1 of the killed boot reaches nothing")
 	})
-	t.Run("no marker keeps the plain mismatch; a verified retry clears it", func(t *testing.T) {
-		h, att, v := boot(t, "tpm_crb MSFT0101:00: ready\n")
-		v = h.ready(v.ID, v.CID)
-		v = quote(h, v.ID, imds.StageReady)
-		assert.Equal(t, "ready attestation rejected: "+mismatch, v.LastError)
-		assert.Equal(t, vm.StateReady, v.State)
-		att.reason = ""
-		v = quote(h, v.ID, imds.StageReady)
+	t.Run("rejected ready quote", func(t *testing.T) {
+		h, v := boot(t, "", "")
+		h.quote(v.ID, imds.StageInitrd)
+		h.attestor.(*imdstest.Attestor).Reject = mismatch
+		h.quote(v.ID, imds.StageReady)
+		v = refused(h, v, "ready attestation rejected: "+mismatch)
+		assert.True(t, v.Attestation.UserDataReleased, "the verified initrd quote released it")
+		assert.Nil(t, v.UserDataConsumedAt, "a rejected ready quote consumes nothing")
+	})
+	t.Run("READY=1 without a ready quote", func(t *testing.T) {
+		h, v := boot(t, "", "")
+		h.quote(v.ID, imds.StageInitrd)
+		h.sendReady(v.CID)
+		v = refused(h, v, "READY=1 without a verified ready-stage attestation quote of this boot: the boot skipped attestation")
+
+		// The next boot is judged anew: attested, it is ready.
+		v, err := h.svc.Start(h.ctx, v.ID)
+		require.NoError(t, err)
 		assert.Empty(t, v.LastError)
+		assert.Nil(t, v.Attestation.Ready, "the attestation is reset on every boot")
+		v = h.ready(v.ID, v.CID)
+		assert.Empty(t, v.LastError)
+	})
+	t.Run("READY=1 without any quote", func(t *testing.T) {
+		h, v := boot(t, "", "")
+		h.sendReady(v.CID)
+		refused(h, v, "READY=1 without a verified ready-stage attestation quote of this boot: the boot skipped attestation")
+	})
+	t.Run("a ready quote without the initrd quote of the same boot", func(t *testing.T) {
+		h, v := boot(t, "", "")
+		h.quote(v.ID, imds.StageReady)
+		h.sendReady(v.CID)
+		refused(h, v, "READY=1 without a verified ready-stage attestation quote of this boot: the boot skipped attestation")
+	})
+	t.Run("a nonce of the previous boot", func(t *testing.T) {
+		h, v := boot(t, "", "")
+		v = h.ready(v.ID, v.CID)
+		// The guest fetches a nonce and keeps it, with a quote of this boot's
+		// PCRs, for the next boot.
+		a := h.svc.IMDSDeps(testNetwork).Attestor
+		kept, err := a.Nonce(h.ctx, v.ID)
+		require.NoError(t, err)
+		_, err = h.svc.Stop(h.ctx, v.ID)
+		require.NoError(t, err)
+		h.waitState(v.ID, vm.StateStopped)
+		_, err = h.svc.Start(h.ctx, v.ID)
+		require.NoError(t, err)
+		h.waitState(v.ID, vm.StateBooting)
+		res, err := a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageInitrd, Nonce: kept})
+		require.NoError(t, err)
+		assert.False(t, res.Verified, "the next boot starts without the nonces of the one before")
+		refused(h, v, "initrd attestation rejected: unknown or expired nonce")
+	})
+	t.Run("no ready quote within the boot timeout", func(t *testing.T) {
+		h, v := boot(t, "", "")
+		h.quote(v.ID, imds.StageInitrd)
+		h.waitTimers(1)
+		h.clock.Advance(vm.DefaultBootTimeout)
+		refused(h, v, "no verified ready-stage attestation quote within 4m0s: the boot did not attest")
 	})
 }
 
@@ -817,12 +885,16 @@ func TestUnexpectedExitAndBootTimeout(t *testing.T) {
 	v := h.create("flaky")
 	inst := h.install(v.ID)
 
-	// No READY within BootTimeout: degraded to running, still up.
+	// Attested, but no READY within BootTimeout: degraded to running, still
+	// up.
+	h.quote(v.ID, imds.StageInitrd)
+	h.quote(v.ID, imds.StageReady)
 	h.waitTimers(1)
 	h.clock.Advance(vm.DefaultBootTimeout)
 	v = h.waitState(v.ID, vm.StateRunning)
 	assert.Contains(t, v.LastError, "no READY=1 within 4m0s")
-	v = h.ready(v.ID, v.CID)
+	h.sendReady(v.CID)
+	v = h.waitState(v.ID, vm.StateReady)
 	assert.Empty(t, v.LastError, "a late READY clears the note")
 
 	// Guest powers itself off.
@@ -851,9 +923,7 @@ func TestUnexpectedExitAndBootTimeout(t *testing.T) {
 
 func TestAttestationGating(t *testing.T) {
 	h := newHarness(t)
-	s := h.spec("attested")
-	s.RequireAttestation = true
-	v, err := h.svc.Create(h.ctx, s)
+	v, err := h.svc.Create(h.ctx, h.spec("attested"))
 	require.NoError(t, err)
 	h.install(v.ID)
 
@@ -1225,7 +1295,7 @@ func newSigner(t *testing.T) ssh.Signer {
 
 func TestOptionsDefaults(t *testing.T) {
 	_, err := vm.New(vm.Options{})
-	require.ErrorContains(t, err, "Images, Networks, Notify, Runtime, StateDir, Storage, TPM")
+	require.ErrorContains(t, err, "Attestor, Images, Networks, Notify, Runtime, StateDir, Storage, TPM")
 	code, vars := vm.FindOVMF()
 	assert.NotEmpty(t, code)
 	assert.NotEmpty(t, vars)

@@ -82,7 +82,7 @@ Design decisions and their reasons are in [docs/design.md](docs/design.md), the 
 | The current boot's attestation verdicts | `GET /api/v1/vms/{id}/attestation` | `get_vm_attestation` | no |
 | Create a network (`name`, `cidr`, `dns_search_domain`); IMDS always on | `POST /api/v1/networks` | `create_network` | yes |
 | Delete a network; `conflict` while a VM is attached | `DELETE /api/v1/networks/{name}` | `delete_network` | yes, destructive |
-| Create a VM (`name`, `image`, `kubernetes_version`, `cni_version`, `cpus` 2, `memory_mib` 2048, `disk_gib` 20, `network` default, `user_data` (not on the default network), `hostname`, `metadata`, `require_attestation` true, `layer_certificates`, `wait_for` ready) | `POST /api/v1/vms` | `create_vm` | yes |
+| Create a VM (`name`, `image`, `kubernetes_version`, `cni_version`, `cpus` 2, `memory_mib` 2048, `disk_gib` 20, `network` default, `user_data` (not on the default network), `hostname`, `metadata`, `layer_certificates`, `wait_for` ready) | `POST /api/v1/vms` | `create_vm` | yes |
 | Boot a stopped or failed VM from its disk | `POST /api/v1/vms/{id}/start` | `start_vm` | yes |
 | Power a VM down (ACPI, then SIGTERM/SIGKILL after `--stop-timeout`) | `POST /api/v1/vms/{id}/stop` | `stop_vm` | yes |
 | Stop, then start | `POST /api/v1/vms/{id}/reboot` | `reboot_vm` | yes |
@@ -113,11 +113,11 @@ runs two boots:
 | `creating` | resources allocated, nothing running yet |
 | `installing` | **installer boot**: QEMU boots the image's UKI directly (`-kernel`) with the image attached read-only and the blank target disk; `vm-sysinstall.service` runs `systemd-sysinstall` onto the target and reboots; QEMU runs with `-no-reboot`, its exit ends the phase. About 12 s. |
 | `booting` | **installed boot**: OVMF, systemd-boot, the UKI from the target's ESP. Every later boot (`start_vm`, `reboot_vm`, a reboot from inside the guest) is this phase, each a new QEMU process. |
-| `attesting` | `require_attestation` is set and the guest fetched its first nonce |
-| `ready` | the guest's service manager sent `READY=1` over vsock: 11 to 15 s after the installed boot starts for the bare image, longer when user-data runs `kubeadm`, which `READY=1` waits for |
-| `running` | the process is up but `READY=1` did not arrive within `--boot-timeout`; `lastError` says so, a late `READY=1` still moves it to `ready` |
+| `attesting` | the guest fetched its first nonce |
+| `ready` | the boot's ready-stage quote verified and the guest's service manager sent `READY=1` over vsock: 11 to 15 s after the installed boot starts for the bare image, longer when user-data runs `kubeadm`, which `READY=1` waits for |
+| `running` | the boot attested but `READY=1` did not arrive within `--boot-timeout`; `lastError` says so, a late `READY=1` still moves it to `ready` |
 | `stopping`, `stopped` | `stop_vm`: ACPI power-down, SIGTERM and SIGKILL after `--stop-timeout`; a guest that powers itself off also lands in `stopped`. The disk stays, `start_vm` boots it again. |
-| `failed` | the installer exited non-zero or hit `--install-timeout` (the console tail is in `lastError`), or the installed boot's process died; `start_vm` retries an installed disk, `delete_vm` cleans up |
+| `failed` | the installer exited non-zero or hit `--install-timeout` (the console tail is in `lastError`), the installed boot's process died, or vm-manager killed a boot that failed its attestation (a rejected quote, `READY=1` or `--boot-timeout` without a verified ready-stage quote; the reason is in `lastError`); `start_vm` boots an installed disk again, judged anew, `delete_vm` cleans up |
 | `deleting` | `delete_vm`: stop if running, remove disk, vTPM state, lease, port forwards and record |
 
 `wait_for` picks how long `create_vm` blocks: `none` returns at once and `get_vm` follows
@@ -188,7 +188,7 @@ the contract of `--image-dir`:
 |---|---|
 | `giantswarm-vm-base_<v>.efi` | the UKI: kernel, initrd (systemd-networkd, systemd-imdsd, `vm-agent`, Ignition), command line with `roothash=`, `.pcrsig` / `.pcrpkey` for PCR 11 |
 | `giantswarm-vm-base_<v>.raw` | the disk image: ESP with systemd-boot and the UKI, erofs root, verity hash and signature partitions |
-| `policy.json` | `pcr11` per phase path (computed with `systemd-measure calculate` by `make -C images verify`), `sysexts` (the sha256 of every Kubernetes and CNI sysext, from which PCR 13 is computed), `golden.sha256` for PCRs 0, 2-4, 6, 7, 13 and `golden_firmware` (the firmware build they belong to) once `vm-manager image golden` ran; a released guest image artifact carries them |
+| `policy.json` | `pcr11` per phase path (computed with `systemd-measure calculate` by `make -C images verify`), `sysexts` (the sha256 of every Kubernetes and CNI sysext, from which PCR 13 is computed), `golden.sha256` for PCRs 0, 2-4, 6, 7 and `golden_firmware` (the firmware build they belong to) once `vm-manager image golden` ran; a released guest image artifact carries them |
 | `sysupdate/base/` | the A/B OS update artifacts the image's `/usr/lib/sysupdate.d/` transfers name, with `SHA256SUMS` and `SHA256SUMS.gpg` |
 | `sysupdate/kubernetes/` | `kubernetes_<kv>.raw` per Kubernetes version, `SHA256SUMS`, `SHA256SUMS.gpg` |
 
@@ -220,8 +220,8 @@ Keys are generated per build (`make -C images keys`, git-ignored `images/keys/`)
 verity certificate, the PCR signing key for the UKI, and the PGP key behind `SHA256SUMS`,
 whose public half ships in the image as `/etc/systemd/import-pubring.pgp`. vm-manager only
 serves signed artifacts and never holds a private key. PCR 11 values are reproducible from
-the UKI; PCR 13 from the sysext's `SHA256SUMS` line; the firmware PCRs are learned once
-per image and host firmware, see below.
+the UKI; PCR 13 from the sysext's `SHA256SUMS` line; the firmware PCRs are recorded once
+per image and firmware build by a reference boot, see below.
 
 Container images for these guests carry a dm-verity signature per layer, since IPE lets
 the guest run code only from signed dm-verity devices: `vm-manager layers sign` signs an
@@ -233,7 +233,7 @@ image's layers in its registry and `vm-manager layers verify` checks them as a n
 The guest proves its integrity to vm-manager over the IMDS, twice per boot. `GET
 /attest/nonce` returns a 32-byte nonce valid for 5 minutes and one use; `POST /attest/quote`
 carries `{stage, nonce, ak_pub, ek_pub, quote, signature, pcrs: {sha256: {...}}, event_log,
-userspace_log}`. The verifier (`internal/attest`, `--attestation=verify`, the default)
+userspace_log}`. The verifier (`internal/attest`) judges every quote; nothing turns it off. It
 checks the signature over the quote with the attestation key, the nonce, that the quoted
 PCR digest matches the PCR values sent, and then the values:
 
@@ -242,21 +242,24 @@ PCR digest matches the PCR values sent, and then the values:
 | 11 | `policy.json` `pcr11[<phase path>]` | the exact UKI (kernel, initrd, command line) and its boot phase |
 | 0, 2, 3, 4, 6, 7 | `policy.json` `golden.sha256` | firmware code, option ROMs, boot loader and UKI, Secure Boot policy |
 | 12 | replay of `event_log` (systemd-boot's and systemd-stub's events) and then `userspace_log` (the initrd's `os-separator`), every event bound to what it claims: a command line's digest is that of its UTF-16 text, a credential archive is accepted by its description at most once per kind (systemd-boot's entry credentials, systemd-stub's per-UKI and global credentials), add-ons, UKI profiles and configuration extensions are rejected; the command lines must be exactly the one vm-manager passed through `io.systemd.stub.kernel-cmdline-extra` (`ignition.firstboot` on the first installed boot) or none | the kernel command line: a loader entry's `options` or any other command line that replaced or extended the UKI's own fails the boot's attestation |
-| 13 (ready stage) | computed from `policy.json` `sysexts` for the VM's Kubernetes and CNI versions, golden 13 for a VM without one | the exact Kubernetes and CNI sysexts, or none |
+| 13 (ready stage) | computed from `policy.json` `sysexts` for the VM's Kubernetes and CNI versions, the os-separator alone for a VM without Kubernetes; never golden | the exact Kubernetes and CNI sysexts, or none |
 | 15 (ready stage; required when `policy.json` has `"pcr15": "layer-certificates"`, which every image of this repository sets) | replay of `userspace_log`, every record bound to its word (sha256 of a `machine-id:`, `file-system:` or `layer-certificate:` word, anything else rejected); its `layer-certificate:<sha256>` words against the VM's `layer_certificates`, in order | the installation layer certificates the initrd enrolled, exactly those served |
 | 1, 5 | recorded, not compared | SMBIOS tables with per-VM credentials, the boot entry, the GPT with per-install UUIDs |
 
 The attestation key is pinned per VM on the first verified initrd quote (trust on first
-use: vm-manager created the VM and its vTPM moments earlier); a later quote from a
-different key is rejected. Only the initrd stage releases `/user-data`; the ready stage
-is recorded for `get_vm_attestation`, which shows both verdicts, the PCRs quoted, whether
-user-data was released and, in learn mode, which values were learned. A rejected quote
-fails `vm-agent-attest.service` visibly (exit 2, reason on the console, e.g.
-`golden mismatch: pcr 0 expected ..., got ...`) but does not stop the boot: with
-`require_attestation` (the default) the IMDS keeps answering 503, Ignition's fetch stage
-retries for its 2-minute timeout and the boot ends in `emergency.target` without ever
-seeing the bootstrap secret; with `require_attestation: false` user-data was released when
-the boot started and the verdict is on record only.
+use: vm-manager created the VM and its vTPM moments earlier), kept in the VM's record so a
+restarted vm-manager pins it again; a later quote from a different key is rejected. Only
+a verified initrd quote releases `/user-data`, for every VM; the ready stage is what makes
+the boot `ready`. `get_vm_attestation` shows both verdicts, the PCRs quoted and whether
+user-data was released.
+
+A boot that fails its attestation is killed, not powered down, and the VM is `failed`
+with the reason in `lastError`: a rejected quote of either stage, on any boot (e.g.
+`initrd attestation rejected: golden mismatch: pcr 0 expected ..., got ...`, also on the
+console from `vm-agent-attest.service`), `READY=1` without a verified ready-stage quote of
+the same boot (a boot that skipped the agent: a masked unit, a command line that turns it
+off), and a boot without one by `--boot-timeout`. A rejected initrd quote ends the boot
+before user-data is released. `start_vm` boots the VM again and judges that boot anew.
 
 Caveats. PCR 1 and 5 cannot be pinned across VMs, because EDK2 measures the SMBIOS tables
 (which carry vm-manager's per-VM credential strings) and the boot entry with the ESP's
@@ -277,23 +280,20 @@ pull`, the pod's init container, refuses without that signature): the `guest-ima
 `.circleci/custom.yml` runs `hack/guest-image-golden.sh`, which boots the release's guest
 image on the release's container image as a pod of the release does, with its
 vm-manager, QEMU, swtpm and OVMF (the firmware PCRs measure its OVMF code and variable
-store and its virtio-net option ROM): a learn-mode boot, `vm-manager image golden`, then a
-fresh VM that must verify against the recorded values with nothing learned. A pod of a
-release therefore verifies both quotes of its first VM without a learn-mode boot, and a
-release that moves the firmware ships the values of the new build.
+store and its virtio-net option ROM): `vm-manager image golden` boots a reference VM of the
+image, records the PCRs of its ready quote, and boots a fresh VM that must verify against
+them. A pod of a release therefore verifies both quotes of its first VM, and a release
+that moves the firmware ships the values of the new build.
 
-Learn mode versus golden. A local build's `policy.json` has no golden values and the
-verifier rejects every quote. Bring-up of such an image, or of another firmware, is:
-start `serve` with `--attestation-learn-golden` (missing golden PCRs are accepted and
-recorded on the VM), boot one VM, `vm-manager image golden <image> --from-vm <id>` writes
-its verified ready-stage PCRs and the server's firmware build into the image's
-`policy.json`, restart without the flag (`hack/guest-image-golden.sh <vm-manager image>
-<image dir>`, `make guest-image-golden`, does all of it for a container image). From then
-on a boot on other firmware is
-rejected; `e2e/attestation_test.go` proves it with a second OVMF build (`golden mismatch`
-on PCR 0 and 7, user-data gated, Ignition in its fetch loop). Learn mode is never for
-production, it would accept any firmware; `--attestation=noop` (opt-in) verifies nothing
-and does not gate user-data.
+Golden values come from that recording only. A local build's `policy.json` has none, and
+the verifier rejects every quote of it: record them the same way, `vm-manager image golden
+<image> --image-dir <dir>` on the host whose firmware the server boots, or
+`hack/guest-image-golden.sh <vm-manager image> <image dir>` (`make guest-image-golden`)
+for a container image. The reference boot is checked as every boot is but for the golden
+comparison, gets no user-data, and runs in the command's own process: `serve` has no mode
+that accepts a PCR without a golden value. A boot on other firmware is then refused;
+`e2e/attestation_test.go` proves it with a second OVMF build (`golden mismatch` on PCR 0
+and 7, the VM killed before user-data is released).
 
 What invalidates golden values. They belong to one image and one firmware build. A new
 image changes PCR 4 (boot loader and UKI), and PCR 13 with its Kubernetes sysext; a new
@@ -309,20 +309,11 @@ another build fail every quote with `golden mismatch: pcr 0`, and the verdict sa
 build they were recorded for and which one boots; when the build is the recorded one, it
 says so, and the boot itself differs.
 
-Recording golden values again. Learn mode accepts only a PCR without a golden value, so
-over stale values the learn boot fails with the same mismatch: `vm-manager image golden
-<image> --clear` removes them first. In the pod, whose state claim (the chart's
-`persistence`) holds the image directory and its `policy.json`, `vm-manager image` reaches
-the pod's server and directory without flags:
-
-```sh
-kubectl -n <namespace> exec deploy/vm-manager -c vm-manager -- vm-manager image golden <image> --clear
-# chart value vm.learnGolden: true; the upgrade restarts the pod, which reads the policy at start
-# create one VM with require_attestation: true and wait for ready (create_vm, POST /api/v1/vms), then
-kubectl -n <namespace> exec deploy/vm-manager -c vm-manager -- \
-  vm-manager image golden <image> --from-vm <id> --token <bearer token, with OAuth on>
-# delete the VM and set vm.learnGolden: false: after that restart every boot is compared
-```
+Recording golden values again. In the pod the firmware changes only with a release of
+vm-manager, whose guest image artifact carries the values for it. On a host install a
+system update may replace the firmware package: run `vm-manager image golden <image>` there
+again (as root next to a running server, with a `--vm-uid-base` apart from the server's)
+and restart the server, which reads the policy at start.
 
 Without a state claim the pod fetches the guest image at every start and forgets the
 values recorded into it; a released artifact brings its own values back each time.
@@ -436,12 +427,10 @@ Every flag has an environment fallback named in `vm-manager serve --help`; flags
 | `--network-subnet` | `VM_MANAGER_NETWORK_SUBNET` | `192.168.127.0/24` | CIDR of the default network, created at startup when missing |
 | `--default-network` | `VM_MANAGER_DEFAULT_NETWORK` | `default` | its name; `create_vm` attaches to it unless told otherwise, and refuses `user_data` on it: every caller's VMs share it, so a bootstrapped node goes on a network of its cluster's own |
 | `--install-timeout` | `VM_MANAGER_INSTALL_TIMEOUT` | `5m` | installer boot ceiling, then `failed` |
-| `--boot-timeout` | `VM_MANAGER_BOOT_TIMEOUT` | `4m` | `READY=1` ceiling, then `running`; raise it when user-data runs `kubeadm init` with image pulls |
+| `--boot-timeout` | `VM_MANAGER_BOOT_TIMEOUT` | `4m` | ceiling of an installed boot: without a verified ready-stage quote by then it is killed and the VM `failed`, attested without `READY=1` it is `running`; raise it when user-data runs `kubeadm init` with image pulls |
 | `--stop-timeout` | `VM_MANAGER_STOP_TIMEOUT` | `30s` | graceful power-down before SIGKILL, also on shutdown |
 | `--ovmf-code`, `--ovmf-vars` | `VM_MANAGER_OVMF_CODE`, `VM_MANAGER_OVMF_VARS` | first pair found: `/usr/share/edk2/x64/OVMF_CODE.4m.fd`, `/usr/share/OVMF/OVMF_CODE_4M.fd`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd` | firmware code image and variable store template (copied per VM) |
 | `--notify-port` | `VM_MANAGER_NOTIFY_PORT` | `0` (kernel picks) | vsock port for the guests' `READY=1` |
-| `--attestation` | `VM_MANAGER_ATTESTATION` | `verify` | `verify` or `noop` |
-| `--attestation-learn-golden` | `VM_MANAGER_ATTESTATION_LEARN_GOLDEN` | `false` | bring-up only, see [Attestation](#attestation) |
 | `--metrics-enabled`, `--metrics-guest-series-limit` | `VM_MANAGER_METRICS_ENABLED`, `VM_MANAGER_METRICS_GUEST_SERIES_LIMIT` | `true`, `1000` (also the maximum) | see [Metrics](#metrics) |
 | `--enable-oauth`, `--oauth-base-url`, `--oauth-provider`, `--oauth-trusted-audiences`, `--sso-allow-private-ip-jwks-hosts`, `--allow-public-client-registration` | `VM_MANAGER_OAUTH_ENABLED`, `VM_MANAGER_OAUTH_BASE_URL`, `VM_MANAGER_OAUTH_PROVIDER`, `OAUTH_TRUSTED_AUDIENCES`, `SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS`, `VM_MANAGER_OAUTH_ALLOW_PUBLIC_REGISTRATION` | off, —, `dex`, —, —, `false` | see [Identity](#identity) |
 | `--dex-issuer-url`, `--dex-client-id`, `--dex-client-secret`, `--dex-ca-file` | `DEX_ISSUER_URL`, `DEX_CLIENT_ID`, `DEX_CLIENT_SECRET`, `DEX_CA_FILE` | — | the Dex provider; `--allow-private-oauth-urls` (`VM_MANAGER_OAUTH_ALLOW_PRIVATE_URLS`) is deprecated and has no effect |
@@ -514,7 +503,7 @@ See [docs/development.md](docs/development.md): `make test`, `make lint`,
 `make test-integration` (real QEMU, OVMF, swtpm, the storage provider), `make agent`,
 `make image` / `make -C images` and `make image-verify`, `make e2e` (seven boot tests on
 KVM with the built image, about 6 min, 45 m ceiling), the package layout, the local loop
-in learn mode followed by `image golden`, debugging recipes and the "Adding a tool"
+with `image golden` recording the golden values of a local build, debugging recipes and the "Adding a tool"
 checklist.
 
 ## Status and roadmap
@@ -522,7 +511,7 @@ checklist.
 Prototype. Waves 1 to 3 of [docs/plan.md](docs/plan.md) are on `main` and proven by the
 e2e suite on the development host: install 12 s, installed boot to `READY=1` 11-15 s,
 reboot to ready 11 s, Kubernetes sysext pull 2 s, a CAPI-shaped control plane Ready 85 s
-after `create_vm`, a worker joined 46 s after its own, attestation learn / golden / tamper
+after `create_vm`, a worker joined 46 s after its own, attestation record / golden / tamper
 in 111 s. Wave 4 is in progress: CI with the image build and a KVM e2e job, these docs,
 VMs as transient systemd units so that they survive vm-manager restarts, and
 multi-version publishing of the Kubernetes sysext directory.

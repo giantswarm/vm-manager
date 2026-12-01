@@ -42,7 +42,7 @@ func TestNetworkIMDSPortSecurity(t *testing.T) {
 	image := locateImage(t)
 	dir := stateDir(t)
 	imageDir := privateImageDir(t, image.Dir, filepath.Join(dir, "images"), images.SysupdateDirName)
-	srv := startServer(ctx, t, dir, imageDir, flagLearnGolden)
+	srv := startServer(ctx, t, dir, imageDir)
 	m := newMCPClient(ctx, t, srv.URL)
 	var info vm.NetworkInfo
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": portSecurityNetwork, "cidr": portSecurityCIDR}, &info)

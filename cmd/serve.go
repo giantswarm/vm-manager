@@ -48,19 +48,6 @@ const (
 // every VM gets its graceful stop, then the escalation must finish too.
 const closeGrace = 10 * time.Second
 
-// Values of --attestation.
-const (
-	// attestationNoop accepts every quote that echoes a nonce; nothing about
-	// the TPM is checked and user-data gating is not enforced. Opt-in for
-	// hosts without a policy for their image.
-	attestationNoop = "noop"
-	// attestationVerify, the default, verifies quotes against the image
-	// policy (internal/attest). Without golden values in policy.json every
-	// quote is rejected until `vm-manager image golden` recorded them from a
-	// VM booted with --attestation-learn-golden.
-	attestationVerify = "verify"
-)
-
 type serveOptions struct {
 	listen  string
 	mcpPath string
@@ -75,8 +62,6 @@ type serveOptions struct {
 	ovmfCode       string
 	ovmfVars       string
 	notifyPort     int
-	attestation    string
-	learnGolden    bool
 	launcher       string
 	detachVMs      bool
 	vmUIDBase      uint32
@@ -130,8 +115,6 @@ environment variable named next to it; flags win over the environment.`,
 	f.BoolVar(&o.detachVMs, "detach-vms-on-exit", envBool("VM_MANAGER_DETACH_VMS_ON_EXIT", true), "Leave running VMs to the next vm-manager on shutdown instead of stopping them; effective with the systemd launcher only, which the next start reattaches to (VM_MANAGER_DETACH_VMS_ON_EXIT)")
 	f.BoolVar(&o.metricsEnabled, "metrics-enabled", envBool("VM_MANAGER_METRICS_ENABLED", true), "Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz: per-VM host metrics and the guests' systemd-report families (VM_MANAGER_METRICS_ENABLED)")
 	f.IntVar(&o.metricsGuestSeriesLimit, "metrics-guest-series-limit", envInt("VM_MANAGER_METRICS_GUEST_SERIES_LIMIT", metrics.DefaultMaxGuestSeries), "Series kept per VM from one systemd-report upload, at most the default; the rest are counted in vm_guest_report_series_dropped_total (VM_MANAGER_METRICS_GUEST_SERIES_LIMIT)")
-	f.StringVar(&o.attestation, "attestation", envOr("VM_MANAGER_ATTESTATION", attestationVerify), "How guest TPM quotes are judged: verify checks signature, nonce, PCR digest, PCR 11 against the image's policy.json and PCRs 0, 2-4, 6, 7 (13 at ready) against its golden values, pinning the attestation key per VM; noop accepts any quote with a valid nonce and does not enforce user-data gating (VM_MANAGER_ATTESTATION)")
-	f.BoolVar(&o.learnGolden, "attestation-learn-golden", envBool("VM_MANAGER_ATTESTATION_LEARN_GOLDEN", false), "With --attestation=verify, accept golden PCRs that have no value in the image policy and record the observed values on the VM's attestation for `vm-manager image golden`; bring-up of a new image or firmware only: boot one VM with it, run `vm-manager image golden`, restart without (VM_MANAGER_ATTESTATION_LEARN_GOLDEN)")
 	f.BoolVar(&o.oauthEnabled, "enable-oauth", envBool("VM_MANAGER_OAUTH_ENABLED", false), "Require an OAuth 2.1 bearer token on the MCP endpoint and the REST API, validated against the platform IdP (mcp-oauth); the caller's identity travels with every request (VM_MANAGER_OAUTH_ENABLED)")
 	f.StringVar(&o.oauthBaseURL, "oauth-base-url", envOr("VM_MANAGER_OAUTH_BASE_URL", ""), "Public base URL of this server: the issuer of its OAuth metadata, https or loopback http (VM_MANAGER_OAUTH_BASE_URL)")
 	f.StringVar(&o.oauthProvider, "oauth-provider", envOr("VM_MANAGER_OAUTH_PROVIDER", server.ProviderDex), "Identity provider: dex or google (VM_MANAGER_OAUTH_PROVIDER)")
@@ -182,15 +165,6 @@ func (o *serveOptions) complete() error {
 	}
 	if o.metricsGuestSeriesLimit < 1 || o.metricsGuestSeriesLimit > metrics.DefaultMaxGuestSeries {
 		return fmt.Errorf("--metrics-guest-series-limit: %d must be 1..%d: the guests' series are tenant data, so the limit can be lowered, never raised", o.metricsGuestSeriesLimit, metrics.DefaultMaxGuestSeries)
-	}
-	if o.attestation == "" {
-		o.attestation = attestationVerify
-	}
-	if o.attestation != attestationNoop && o.attestation != attestationVerify {
-		return fmt.Errorf("--attestation: %q is not %s or %s", o.attestation, attestationNoop, attestationVerify)
-	}
-	if o.learnGolden && o.attestation != attestationVerify {
-		return fmt.Errorf("--attestation-learn-golden needs --attestation=%s", attestationVerify)
 	}
 	if o.launcher == "" {
 		o.launcher = string(proc.LauncherAuto)
@@ -293,7 +267,7 @@ func runServe(ctx context.Context, o *serveOptions) error {
 		Logger:         log,
 	})
 	hostSvc := host.New(host.Options{OVMFCode: o.ovmfCode, Logger: log})
-	c, err := newComponents(ctx, o, bootFirmware(ctx, hostSvc, o.ovmfCode, log), reg, log)
+	c, err := newComponents(ctx, o, bootFirmware(ctx, hostSvc, o.ovmfCode, log), verifier, reg, log)
 	if err != nil {
 		return err
 	}
@@ -324,7 +298,7 @@ func runServe(ctx context.Context, o *serveOptions) error {
 		return errors.Join(err, c.close(log))
 	}
 	log.Info("vm-manager starting", "version", build.Version, "commit", build.Commit, "listen", o.listen, "rest", api.Prefix, "mcp", o.mcpPath,
-		"stateDir", o.stateDir, "imageDir", o.imageDir, "oauth", o.oauthEnabled, "metrics", o.metricsEnabled, "attestation", o.attestation)
+		"stateDir", o.stateDir, "imageDir", o.imageDir, "oauth", o.oauthEnabled, "metrics", o.metricsEnabled)
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -394,7 +368,18 @@ type components struct {
 	stopTimeout time.Duration
 }
 
-func newComponents(ctx context.Context, o *serveOptions, fw *attest.Firmware, reg *metrics.Registry, log *slog.Logger) (_ *components, err error) {
+// newAttestor builds the imds.Attestor of the VM service from the options
+// newComponents fills in: attest.New for serve, attest.NewRecorder for the
+// reference boot of `vm-manager image golden`.
+type newAttestor func(attest.Options) (imds.Attestor, error)
+
+// verifier is serve's newAttestor: every quote is judged against the image
+// policy and its golden values.
+func verifier(opts attest.Options) (imds.Attestor, error) {
+	return attest.New(opts)
+}
+
+func newComponents(ctx context.Context, o *serveOptions, fw *attest.Firmware, attestorFor newAttestor, reg *metrics.Registry, log *slog.Logger) (_ *components, err error) {
 	// c is a local, not the named result: the error returns below hand back
 	// nil, and the deferred close must still see the partially built set.
 	c := &components{stopTimeout: o.stopTimeout}
@@ -435,7 +420,17 @@ func newComponents(ctx context.Context, o *serveOptions, fw *attest.Firmware, re
 	}
 	warnStaleGolden(c.images, fw, log)
 
-	attestor, err := c.attestor(o, fw, log)
+	// The verifier reads each VM's image policy from the VM service, which
+	// is built after it, so the provider resolves c.vm at call time (quotes
+	// only arrive once a VM boots, long after both exist). fw, the firmware
+	// VMs boot with, is named in a golden mismatch.
+	attestor, err := attestorFor(attest.Options{
+		Policies: attest.PolicyProviderFunc(func(ctx context.Context, vmID string) (attest.Policy, error) {
+			return c.vm.PolicyFor(ctx, vmID)
+		}),
+		Firmware: fw,
+		Logger:   log,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -477,29 +472,6 @@ func newComponents(ctx context.Context, o *serveOptions, fw *attest.Firmware, re
 		return nil, err
 	}
 	return c, nil
-}
-
-// attestor builds the imds.Attestor for --attestation. The verifier reads
-// each VM's image policy from the VM service, which is built after it, so
-// the provider resolves c.vm at call time (quotes only arrive once a VM
-// boots, long after both exist). fw, the firmware VMs boot with, is named in
-// a golden mismatch.
-func (c *components) attestor(o *serveOptions, fw *attest.Firmware, log *slog.Logger) (imds.Attestor, error) {
-	if o.attestation != attestationVerify {
-		log.Warn("attestation=noop: guest quotes are not verified and user-data gating is not enforced; run with --attestation=verify")
-		return &imds.NoopAttestor{}, nil
-	}
-	if o.learnGolden {
-		log.Warn("attestation-learn-golden: golden PCRs without a value in the image policy are accepted and recorded; disable once `vm-manager image golden` ran")
-	}
-	return attest.New(attest.Options{
-		Policies: attest.PolicyProviderFunc(func(ctx context.Context, vmID string) (attest.Policy, error) {
-			return c.vm.PolicyFor(ctx, vmID)
-		}),
-		LearnGolden: o.learnGolden,
-		Firmware:    fw,
-		Logger:      log,
-	})
 }
 
 // ensureDefaultNetwork creates the default network unless the state dir

@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/vm-manager/internal/imds"
+	"github.com/giantswarm/vm-manager/internal/imds/imdstest"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -86,7 +87,7 @@ func fakeQuote(stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
 }
 
 func TestAttestVerifiedThroughTheRealIMDS(t *testing.T) {
-	attestor := &imds.NoopAttestor{}
+	attestor := &imdstest.Attestor{}
 	url := newIMDS(t, anyVM{}, attestor)
 
 	res, err := Attest(context.Background(), Config{
@@ -199,7 +200,7 @@ func TestAttestRetriesUntilTheIMDSIsUp(t *testing.T) {
 	require.NoError(t, ln.Close())
 
 	srv := httptest.NewUnstartedServer(imds.Handler(imds.Deps{
-		Resolver: anyVM{}, Attestor: &imds.NoopAttestor{}, Reports: noReports{}, Artifacts: noArtifacts{}, Log: quiet,
+		Resolver: anyVM{}, Attestor: &imdstest.Attestor{}, Reports: noReports{}, Artifacts: noArtifacts{}, Log: quiet,
 	}))
 	started := make(chan struct{})
 	t.Cleanup(func() {
@@ -226,6 +227,45 @@ func TestAttestRetriesUntilTheIMDSIsUp(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, res.Verified)
 	assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond, "waited for the IMDS")
+}
+
+// TestAttestQuotesAgainOverAFreshNonce: an IMDS that drops the quote's
+// connection (vm-manager restarting between the nonce and the quote) gets a
+// new quote over a new nonce, since the next vm-manager knows only the
+// nonces it issued and refuses the boot on any other.
+func TestAttestQuotesAgainOverAFreshNonce(t *testing.T) {
+	attestor := &imdstest.Attestor{}
+	handler := imds.Handler(imds.Deps{Resolver: anyVM{}, Attestor: attestor, Reports: noReports{}, Artifacts: noArtifacts{}, Log: quiet})
+	var posts atomic.Int32
+	var nonces []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/attest/quote") && posts.Add(1) == 1 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			require.NoError(t, err)
+			_ = conn.Close()
+			return
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		if strings.HasSuffix(r.URL.Path, "/attest/nonce") {
+			nonces = append(nonces, rec.Body.String())
+		}
+		for k, v := range rec.Header() {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	}))
+	t.Cleanup(srv.Close)
+
+	res, err := Attest(context.Background(), Config{
+		IMDSURL: srv.URL + imds.BasePath, Stage: imds.StageInitrd, Quote: fakeQuote, Logger: quiet, Backoff: time.Millisecond,
+	})
+	require.NoError(t, err)
+	assert.True(t, res.Verified)
+	assert.Equal(t, int32(2), posts.Load(), "the dropped quote and the one over the fresh nonce")
+	require.Len(t, nonces, 2, "a nonce per quote")
+	assert.NotEqual(t, nonces[0], nonces[1])
 }
 
 func TestAttestGivesUpAtTheTimeout(t *testing.T) {

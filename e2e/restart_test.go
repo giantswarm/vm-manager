@@ -32,16 +32,15 @@ func TestRestart(t *testing.T) {
 	image := locateImage(t)
 	dir := stateDir(t)
 
-	srv := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
+	srv := startServer(ctx, t, dir, image.Dir)
 	m := newMCPClient(ctx, t, srv.URL)
 	var n vm.NetworkInfo
 	m.call(ctx, api.ToolCreateNetwork, map[string]any{"name": restartNetwork, "cidr": restartCIDR}, &n)
 	var v vm.VM
 	m.call(ctx, api.ToolCreateVM, map[string]any{
-		"name":                restartVMName,
-		"network":             restartNetwork,
-		"require_attestation": false,
-		"wait_for":            string(vm.WaitReady),
+		"name":     restartVMName,
+		"network":  restartNetwork,
+		"wait_for": string(vm.WaitReady),
 	}, &v)
 	require.Equal(t, vm.StateReady, v.State, "create_vm with wait_for ready: lastError %q\n%s", v.LastError, srv.logTail())
 	procs := vmProcesses(t, v)
@@ -65,10 +64,9 @@ func TestRestart(t *testing.T) {
 	// the notify port recorded in the state dir.
 	var booting vm.VM
 	m.call(ctx, api.ToolCreateVM, map[string]any{
-		"name":                restartVMName + "-2",
-		"network":             restartNetwork,
-		"require_attestation": false,
-		"wait_for":            string(vm.WaitInstalled),
+		"name":     restartVMName + "-2",
+		"network":  restartNetwork,
+		"wait_for": string(vm.WaitInstalled),
 	}, &booting)
 	require.True(t, booting.State.Live(), "second vm: state %s lastError %q", booting.State, booting.LastError)
 	require.Nil(t, booting.ReadyAt, "the second vm is not ready yet")
@@ -84,7 +82,7 @@ func TestRestart(t *testing.T) {
 	assert.Contains(t, srv.logTail(), "vm left running", "the server logged the handover")
 
 	// The next server on the same state dir reattaches before it is ready.
-	srv2 := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
+	srv2 := startServer(ctx, t, dir, image.Dir)
 	reattachSeconds := srv2.startup.Seconds()
 	m2 := newMCPClient(ctx, t, srv2.URL)
 	var after vm.VM

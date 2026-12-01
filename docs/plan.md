@@ -15,7 +15,7 @@ restarts (transient systemd services, persisted notify port, state-dir lock, rea
 caches (4 min on a cache hit), the fast KVM e2e subset on hosted runners on every PR (about
 10 min), the full suite nightly; #40/#41 made the last two intermittent tests deterministic.
 Final verification on `main` after #37: all nine e2e tests green in 593 s on the dev host (install 14 s, boot to READY 11-15 s, reboot 11 s, sysext pull 2 s, control plane
-Ready 83 s, worker join 45 s, attestation learn/golden/tamper 110 s, reattach 0.2 s).
+Ready 83 s, worker join 45 s, attestation record/golden/tamper 110 s, reattach 0.2 s).
 
 Follow-ups recorded by reviews and agents, not yet scheduled:
 - `images/scripts/fetch-kubernetes-packages` caches by version, not `pkgver-pkgrel`; a

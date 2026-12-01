@@ -44,7 +44,7 @@ func TestSystemdImdsd(t *testing.T) {
 	resolver := &fakeResolver{instances: map[netip.Addr]Instance{addr: testInstance()}}
 	srv := httptest.NewServer(Handler(Deps{
 		Resolver:  resolver,
-		Attestor:  &NoopAttestor{},
+		Attestor:  &fakeAttestor{nonce: strings.Repeat("ab", 32), verified: true},
 		Reports:   &fakeSink{},
 		Artifacts: FSArtifacts{FS: fstest.MapFS{}},
 		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),

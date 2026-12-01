@@ -75,13 +75,11 @@ vm_manager_network_frames_dropped_total{network="lan"} 3
 # HELP vm_manager_network_leases VMs holding a lease on the virtual network.
 # TYPE vm_manager_network_leases gauge
 vm_manager_network_leases{network="lan"} 2
-# HELP vm_manager_vm_attestation 1 for the VM's attestation state (disabled, pending, released, failed), 0 for the others.
+# HELP vm_manager_vm_attestation 1 for the VM's attestation state (pending, released, failed), 0 for the others.
 # TYPE vm_manager_vm_attestation gauge
-vm_manager_vm_attestation{name="node1",state="disabled",vm="vm1"} 0
 vm_manager_vm_attestation{name="node1",state="failed",vm="vm1"} 0
 vm_manager_vm_attestation{name="node1",state="pending",vm="vm1"} 0
 vm_manager_vm_attestation{name="node1",state="released",vm="vm1"} 1
-vm_manager_vm_attestation{name="node2",state="disabled",vm="vm2"} 0
 vm_manager_vm_attestation{name="node2",state="failed",vm="vm2"} 0
 vm_manager_vm_attestation{name="node2",state="pending",vm="vm2"} 1
 vm_manager_vm_attestation{name="node2",state="released",vm="vm2"} 0

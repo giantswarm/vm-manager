@@ -44,13 +44,10 @@ func TestCreateVMRequestDefaults(t *testing.T) {
 	assert.Equal(t, DefaultMemoryMiB, s.MemoryMiB)
 	assert.Equal(t, DefaultDiskGiB, s.DiskGiB)
 	assert.Equal(t, "lab", s.Network)
-	assert.True(t, s.RequireAttestation)
 	assert.Equal(t, vm.WaitReady, s.WaitFor)
 	assert.Nil(t, s.UserData)
 
-	off := false
-	s = CreateVMRequest{Name: "n", RequireAttestation: &off, WaitFor: "none", UserData: "{}", CPUs: 4, Network: "other"}.spec("lab")
-	assert.False(t, s.RequireAttestation)
+	s = CreateVMRequest{Name: "n", WaitFor: "none", UserData: "{}", CPUs: 4, Network: "other"}.spec("lab")
 	assert.Equal(t, vm.WaitNone, s.WaitFor)
 	assert.Equal(t, []byte("{}"), s.UserData)
 	assert.Equal(t, 4, s.CPUs)

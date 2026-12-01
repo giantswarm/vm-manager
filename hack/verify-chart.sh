@@ -23,7 +23,7 @@ DEX=(--set oauth.enabled=true --set global.domain=example.test
 # mounted from the node, its own seccomp filter, the process launcher, the
 # state and image directories.
 got=$(args)
-for flag in '--launcher=process' '--state-dir=/var/lib/vm-manager' '--image-dir=/var/lib/vm-manager/images' '--listen=:8080' '--attestation=verify'; do
+for flag in '--launcher=process' '--state-dir=/var/lib/vm-manager' '--image-dir=/var/lib/vm-manager/images' '--listen=:8080'; do
   echo "$got" | grep -qx -- "$flag" || fail "default render lacks $flag, got: $got"
 done
 server_sc() { deployment "$@" | sed -n '/^ *- name: vm-manager$/,$p' | sed -n '/^ *securityContext:$/,/^ *image:/p'; }
@@ -109,6 +109,17 @@ fi
 if render --set guestImage.allowUnsigned=true >/dev/null 2>&1; then
   fail "the chart still takes guestImage.allowUnsigned: no value accepts an unsigned guest image"
 fi
+# Every quote is verified against the image's golden values: no flag turns
+# attestation off or records golden values, and the chart refuses the old
+# values.
+if deployment | grep -q -- '--attestation'; then
+  fail "the server still takes an attestation mode"
+fi
+for value in vm.attestation=noop vm.learnGolden=true; do
+  if render --set "$value" >/dev/null 2>&1; then
+    fail "the chart still takes ${value%%=*}: every quote is verified against the image's golden values"
+  fi
+done
 # A released chart pulls the digest its release signed (guest-image.digest,
 # written by the release pipeline before it packages the chart); a set tag or
 # digest wins over it.

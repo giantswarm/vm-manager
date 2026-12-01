@@ -50,10 +50,10 @@ const (
 	// WaitInstalled returns once the installer exited and the VM boots from its disk.
 	WaitInstalled WaitFor = "installed"
 	// WaitAttested returns once user-data is released: after a verified initrd
-	// quote, or as soon as the installed boot starts when attestation is not
-	// required.
+	// quote.
 	WaitAttested WaitFor = "attested"
-	// WaitReady returns once the guest sent READY=1.
+	// WaitReady returns once the guest sent READY=1 after a verified
+	// ready-stage quote of the same boot.
 	WaitReady WaitFor = "ready"
 )
 
@@ -109,8 +109,6 @@ type Spec struct {
 	// network name.
 	Region string `json:"region,omitempty"`
 	Zone   string `json:"zone,omitempty"`
-	// RequireAttestation gates /user-data behind a verified initrd quote.
-	RequireAttestation bool `json:"requireAttestation"`
 	// LayerCertificates are the installation's layer certificates, one
 	// canonical PEM certificate per element in the caller's order
 	// (layercert.Normalize), served as /layer-certificates; the ready quote
@@ -121,27 +119,24 @@ type Spec struct {
 }
 
 // Quote is the recorded outcome of one attestation stage. AKFingerprint,
-// PCRs and Learned are filled when the configured Attestor is the verifier
-// (internal/attest): the sha256 fingerprint of the key that signed the
-// quote, the quoted sha256 PCR values by index, the PCRs accepted without a
-// golden value in the image policy, and the layer certificates measured.
+// PCRs and LayerCertificates are filled from the Attestor's result when it
+// keeps one (internal/attest): the sha256 fingerprint of the key that signed
+// the quote, the quoted sha256 PCR values by index and the layer
+// certificates measured.
 type Quote struct {
 	Verified      bool           `json:"verified"`
 	Message       string         `json:"message,omitempty"`
 	At            time.Time      `json:"at"`
 	AKFingerprint string         `json:"akFingerprint,omitempty"`
 	PCRs          map[int]string `json:"pcrs,omitempty"`
-	Learned       []int          `json:"learned,omitempty"`
 	// LayerCertificates are the sha256 digests of the layer certificates
 	// the ready quote measured into PCR 15, in order.
 	LayerCertificates []string `json:"layerCertificates,omitempty"`
 }
 
 // Attestation summarizes the current boot's attestation; it is reset on every
-// installed boot so user-data is gated again.
+// installed boot so user-data is gated again and the boot is judged anew.
 type Attestation struct {
-	// Required mirrors Spec.RequireAttestation.
-	Required bool `json:"required"`
 	// UserDataReleased says whether /user-data is served.
 	UserDataReleased bool `json:"userDataReleased"`
 	// NonceIssuedAt is when the guest first asked for a nonce in this boot.

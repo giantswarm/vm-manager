@@ -2,9 +2,8 @@
 // IMDS issues a nonce per GET /attest/nonce and a quote must carry it back
 // as its qualifying data. A Store keeps the outstanding nonces per VM so one
 // nonce proves three things at once: it was issued to this VM, it is younger
-// than the TTL and it has not been used before. imds.NoopAttestor and
-// attest.Verifier are both built on it, so the guest sees one contract
-// whichever Attestor answers.
+// than the TTL and it has not been used before. attest.Verifier and
+// attest.Recorder are built on it.
 package nonce
 
 import (

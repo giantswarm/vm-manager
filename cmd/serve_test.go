@@ -162,7 +162,7 @@ func TestNewComponentsFailureCleansUp(t *testing.T) {
 	require.NoError(t, os.WriteFile(notADir, []byte("x"), 0o600))
 	o := &serveOptions{stateDir: stateDir, imageDir: notADir, networkSubnet: "192.168.222.0/24", defaultNetwork: "default", stopTimeout: time.Second}
 
-	c, err := newComponents(context.Background(), o, nil, metrics.New(metrics.Options{}), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c, err := newComponents(context.Background(), o, nil, verifier, metrics.New(metrics.Options{}), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	require.ErrorContains(t, err, "load images")
 	assert.Nil(t, c)
 }
@@ -190,7 +190,6 @@ func TestServeOptionsComplete(t *testing.T) {
 	o = base()
 	require.NoError(t, o.complete())
 	assert.Equal(t, metrics.DefaultMaxGuestSeries, o.metricsGuestSeriesLimit, "an unset limit is the default")
-	assert.Equal(t, attestationVerify, o.attestation, "empty means the default, verify")
 	o = base()
 	o.metricsGuestSeriesLimit = -1
 	assert.ErrorContains(t, o.complete(), "--metrics-guest-series-limit")
@@ -200,18 +199,6 @@ func TestServeOptionsComplete(t *testing.T) {
 	o = base()
 	o.metricsGuestSeriesLimit = 10
 	require.NoError(t, o.complete(), "the limit can be lowered")
-
-	o = base()
-	o.attestation = "maybe"
-	assert.ErrorContains(t, o.complete(), "--attestation: \"maybe\"")
-
-	o = base()
-	o.attestation, o.learnGolden = attestationNoop, true
-	assert.ErrorContains(t, o.complete(), "--attestation-learn-golden needs --attestation=verify")
-
-	o = base()
-	o.attestation, o.learnGolden = attestationVerify, true
-	require.NoError(t, o.complete())
 
 	o = base()
 	require.NoError(t, o.complete())
@@ -226,20 +213,29 @@ func TestServeOptionsComplete(t *testing.T) {
 	assert.Equal(t, os.FileMode(0o755), st.Mode().Perm(), "every VM's user may read the images")
 }
 
-// TestAttestorWiring builds both attestors; the verifier resolves the VM
-// service lazily, so it must not need c.vm at construction.
+// TestAttestorWiring builds serve's verifier and the reference boot's
+// recorder from what newComponents passes; the policy provider resolves the
+// VM service lazily, so neither needs it at construction. serve has no flag
+// that selects another attestor.
 func TestAttestorWiring(t *testing.T) {
-	c := &components{}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	a, err := c.attestor(&serveOptions{attestation: attestationNoop}, nil, log)
-	require.NoError(t, err)
-	assert.IsType(t, &imds.NoopAttestor{}, a)
-
-	a, err = c.attestor(&serveOptions{attestation: attestationVerify, learnGolden: true}, &attest.Firmware{SHA256: "00"}, log)
+	opts := attest.Options{
+		Policies: attest.PolicyProviderFunc(func(context.Context, string) (attest.Policy, error) {
+			t.Fatal("an unknown nonce is rejected before the policy is consulted")
+			return attest.Policy{}, nil
+		}),
+		Firmware: &attest.Firmware{SHA256: "00"},
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	a, err := verifier(opts)
 	require.NoError(t, err)
 	assert.IsType(t, &attest.Verifier{}, a)
-	_, err = a.SubmitQuote(context.Background(), "vm-1", imds.QuoteRequest{Stage: imds.StageInitrd, Nonce: "00"})
-	assert.NoError(t, err, "an unknown nonce is a rejection, not an error, and the policy is never consulted")
+	res, err := a.SubmitQuote(context.Background(), "vm-1", imds.QuoteRequest{Stage: imds.StageInitrd, Nonce: "00"})
+	require.NoError(t, err, "an unknown nonce is a rejection, not an error")
+	assert.False(t, res.Verified)
+
+	for _, name := range []string{"attestation", "attestation-learn-golden"} {
+		assert.Nil(t, newServeCmd().Flags().Lookup(name), "--%s is gone: every quote is verified against the image's golden values", name)
+	}
 }
 
 // TestWarnStaleGolden names the image whose golden values belong to another
