@@ -901,7 +901,26 @@ func nilIfEmpty(s []string) []string {
 // or a partition table the image's disk does not have, is rejected.
 func TestVerifierBootConfig(t *testing.T) {
 	const image = "giantswarm-vm-base_0.1.0"
+	// What the env's boot measured of its configuration: the boot
+	// variables and loader.conf, each with its digest.
 	var recorded []string
+	for _, ev := range quotetest.BootConfig(image) {
+		name := ""
+		switch ev.Type {
+		case tpmquote.EventEFIVariableBoot:
+			v, err := tpmquote.ParseVariable(ev.Data)
+			require.NoError(t, err)
+			name = v.Name
+		case tpmquote.EventTag:
+			if ev.PCR == attest.PCRBootLoaderConfig {
+				name = attest.LoaderConf
+			}
+		}
+		if name != "" {
+			recorded = append(recorded, name+"="+hex.EncodeToString(ev.Digests[tpm2.TPMAlgSHA256]))
+		}
+	}
+	require.Len(t, recorded, 4)
 	t.Run("the first verified boot", func(t *testing.T) {
 		e := newEnv(t)
 		res := e.submit(e.request(e.ak, imds.StageInitrd))
@@ -909,17 +928,14 @@ func TestVerifierBootConfig(t *testing.T) {
 		assert.Contains(t, res.Message, ", pcr 1 and 5 boot configuration recorded, gpt of 8 partitions")
 		r, ok := e.v.Result(vmID, imds.StageInitrd)
 		require.True(t, ok)
-		require.Len(t, r.BootConfig, 4)
+		assert.Equal(t, recorded, r.BootConfig, "the boot variables and loader.conf, in log order")
 		assert.True(t, strings.HasPrefix(r.BootConfig[0], "BootOrder="), r.BootConfig[0])
-		assert.True(t, strings.HasPrefix(r.BootConfig[3], attest.LoaderConf+"="), r.BootConfig[3])
-		recorded = r.BootConfig
 
 		e.policy.BootConfig = recorded
 		res = e.submit(e.request(e.ak, imds.StageInitrd))
 		require.True(t, res.Verified, res.Message)
 		assert.Contains(t, res.Message, ", pcr 1 and 5 boot configuration as on the first verified boot, gpt of 8 partitions")
 	})
-	require.NotEmpty(t, recorded)
 
 	for name, tc := range map[string]struct {
 		boot []tpmquote.Event
