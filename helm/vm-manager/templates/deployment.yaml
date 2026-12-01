@@ -150,31 +150,23 @@ spec:
             - --stop-timeout={{ .Values.vm.stopTimeout }}
             - --metrics-enabled={{ .Values.metrics.enabled }}
             - --metrics-guest-series-limit={{ .Values.metrics.guestSeriesLimit }}
-            {{- if .Values.oauth.enabled }}
-            - --enable-oauth=true
+            {{- if .Values.metrics.enabled }}
+            - --metrics-token-file=/etc/vm-manager/metrics/{{ include "vm-manager.metricsTokenKey" . }}
+            {{- end }}
+            {{- /* OAuth is not optional: every request but the probes needs a token the identity provider issued. */}}
             - --oauth-base-url={{ include "vm-manager.oauthBaseURL" . }}
             - --oauth-provider={{ .Values.oauth.provider }}
             {{- with include "vm-manager.oauthTrustedAudiences" . }}
             - --oauth-trusted-audiences={{ . }}
             {{- end }}
-            {{- if .Values.oauth.sso.allowPrivateIPs }}
-            - --sso-allow-private-ips=true
-            {{- end }}
             {{- with .Values.oauth.sso.allowPrivateIPJWKSHosts }}
             - --sso-allow-private-ip-jwks-hosts={{ join "," . }}
-            {{- end }}
-            {{- if .Values.oauth.allowPublicClientRegistration }}
-            - --allow-public-client-registration=true
             {{- end }}
             {{- if eq .Values.oauth.provider "dex" }}
             - --dex-issuer-url={{ include "vm-manager.oauthDexIssuerURL" . }}
             - --dex-client-id={{ include "vm-manager.oauthDexClientID" . }}
-            {{- if .Values.oauth.dex.allowPrivateURLs }}
-            - --allow-private-oauth-urls=true
-            {{- end }}
             {{- if include "vm-manager.oauthDexCASecretName" . }}
             - --dex-ca-file=/etc/vm-manager/idp-ca/{{ include "vm-manager.oauthDexCASecretKey" . }}
-            {{- end }}
             {{- end }}
             {{- end }}
             {{- if .Values.logging.verbose }}
@@ -189,7 +181,6 @@ spec:
             {{- with include "vm-manager.otelEnv" . | trim }}
             {{- . | nindent 12 }}
             {{- end }}
-            {{- if .Values.oauth.enabled }}
             {{- if eq .Values.oauth.provider "google" }}
             {{- if .Values.oauth.google.clientID }}
             - name: GOOGLE_CLIENT_ID
@@ -212,7 +203,6 @@ spec:
                 secretKeyRef:
                   name: {{ include "vm-manager.oauthSecretName" . }}
                   key: dex-client-secret
-            {{- end }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -243,7 +233,7 @@ spec:
             {{- $_ := set $resources "limits" (merge (dict (include "vm-manager.deviceResource" .) "1") ($resources.limits | default dict)) }}
             {{- toYaml $resources | nindent 12 }}
           {{- $idpCA := "" }}
-          {{- if and .Values.oauth.enabled (eq .Values.oauth.provider "dex") }}{{ $idpCA = include "vm-manager.oauthDexCASecretName" . }}{{ end }}
+          {{- if eq .Values.oauth.provider "dex" }}{{ $idpCA = include "vm-manager.oauthDexCASecretName" . }}{{ end }}
           volumeMounts:
             {{- /* The image directory is <state>/images: one volume, the guest image and its golden values persist with the state. */}}
             - name: state
@@ -253,6 +243,11 @@ spec:
             {{- if $idpCA }}
             - name: idp-ca
               mountPath: /etc/vm-manager/idp-ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics-token
+              mountPath: /etc/vm-manager/metrics
               readOnly: true
             {{- end }}
       volumes:
@@ -288,6 +283,15 @@ spec:
             items:
               - key: {{ include "vm-manager.oauthDexCASecretKey" . }}
                 path: {{ include "vm-manager.oauthDexCASecretKey" . }}
+        {{- end }}
+        {{- if .Values.metrics.enabled }}
+        {{- /* The scrape token the ServiceMonitor presents; mounted as a directory, so the kubelet's update of a rotated Secret reaches the file vm-manager reads on every scrape. */}}
+        - name: metrics-token
+          secret:
+            secretName: {{ include "vm-manager.metricsTokenSecretName" . }}
+            items:
+              - key: {{ include "vm-manager.metricsTokenKey" . }}
+                path: {{ include "vm-manager.metricsTokenKey" . }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

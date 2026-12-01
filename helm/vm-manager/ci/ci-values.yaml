@@ -1,0 +1,11 @@
+# The identity contract every install sets (the agent-platform meta chart's
+# global.identity): the chart has no anonymous mode and renders nothing
+# without an identity provider. app-build-suite's template validation
+# (.abs/main.yaml helm-template-extra-values) and `make helm-lint
+# helm-template` render with it.
+global:
+  domain: example.test
+  identity:
+    issuerUrl: https://dex.example.test
+    clientId: platform-client
+    existingSecret: idp

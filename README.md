@@ -1,7 +1,7 @@
 # vm-manager
 
-OAuth client registration: CIMD is enabled by default. DCR is deprecated by MCP
-2026-07-28 and remains a compatibility fallback. See
+Every request but the probes needs a bearer token: there is no anonymous mode. OAuth
+client registration is by CIMD; dynamic registration refuses every request. See
 [registration, consent, egress and TLS configuration](docs/oauth-client-registration.md).
 
 
@@ -89,7 +89,7 @@ Design decisions and their reasons are in [docs/design.md](docs/design.md), the 
 | Stop if running, remove disk, vTPM state, lease, forwards and record | `DELETE /api/v1/vms/{id}` | `delete_vm` | yes, destructive |
 | Run a command as root in the guest over ssh on its vsock (`command` array; non-zero exit is a result) | `POST /api/v1/vms/{id}/exec` | `exec_vm` | yes, destructive |
 | Expose a guest TCP port on a host loopback address (`port`) | `POST /api/v1/vms/{id}/forward` | `forward_port` | yes |
-| Prometheus exposition, health | `GET /metrics`, `GET /healthz`, `GET /readyz` | — | no |
+| Prometheus exposition (a token, see [Metrics](#metrics)); health, without a token | `GET /metrics`; `GET /healthz`, `GET /readyz` | — | no |
 
 Request bodies use the tool argument names (snake_case); resources come back as the
 service records them (camelCase). Errors are `{"error":{"code","message"}}` with a stable
@@ -367,9 +367,13 @@ backend behind the same interface is a listed follow-up.
 
 ## Metrics
 
-`GET /metrics` is the Prometheus exposition (`--metrics-enabled`, default on). It is served
-outside the OAuth guard like the probes, because scrapers do not run OAuth flows and the
-exposition holds no secrets; firewall the path or disable it when that is not acceptable.
+`GET /metrics` is the Prometheus exposition (`--metrics-enabled`, default on). It names
+every VM, so it sits behind the same guard as the API, and no setting serves it without a
+token: it accepts the OAuth tokens of [Identity](#identity) and the scrape token in
+`--metrics-token-file`, a credential of the scraper's own (at least 32 bytes) that opens
+`/metrics` and nothing else. The file is read on every scrape, so a rotated Secret takes
+effect without a restart. The chart generates the token into the Secret
+`<fullname>-metrics` and its ServiceMonitor presents it (`authorization` with that Secret).
 Host side, per VM: `vm_manager_vm_state{vm,name,state}` (1/0), `vm_manager_vm_attestation`,
 `vm_manager_vm_info`, `vm_manager_vm_created_timestamp_seconds`,
 `vm_manager_vm_install_seconds`, `vm_manager_vm_boot_to_ready_seconds` (plus
@@ -399,9 +403,10 @@ sampler. Spans: `POST /mcp`, `mcp.<method>` per JSON-RPC request (`gen_ai.tool.n
 
 ## Identity
 
-The caller, not the host user. With `--enable-oauth` vm-manager is an OAuth 2.1 resource
-server ([mcp-oauth](https://github.com/giantswarm/mcp-oauth)) in front of **both** the MCP
-endpoint and the REST API; providers `dex` (with `--dex-ca-file` for a Dex with a private certificate; a Dex on a
+The caller, not the host user. vm-manager is an OAuth 2.1 resource server
+([mcp-oauth](https://github.com/giantswarm/mcp-oauth)) in front of the MCP endpoint, the REST
+API and `/metrics`, always: `serve` does not start without an identity provider, and no
+flag, variable or chart value turns the guard off. Providers `dex` (with `--dex-ca-file` for a Dex with a private certificate; a Dex on a
 private address and an egress proxy through `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` need
 no flag) and `google`. Nobody logs in to vm-manager
 itself: muster forwards the session's IdP id_token byte-identical and the portal sends the
@@ -409,22 +414,23 @@ signed-in user's, both validated against the IdP's JWKS because their audience i
 `--oauth-trusted-audiences`, also when the issuer host's JWKS endpoint is private (a
 `jwks_uri` on another host that resolves privately goes in `--sso-allow-private-ip-jwks-hosts`);
 a token for none of the trusted audiences is refused with `401`. Tokens from this server's
-own OAuth flow work too, `--allow-public-client-registration` opens dynamic registration
-for labs. The caller (`internal/identity`: subject, email, groups, source `sso|oauth`) is on
+own OAuth flow work too; clients identify themselves by a client ID metadata document
+([OAuth client registration](docs/oauth-client-registration.md)), and dynamic registration
+refuses every request: no initial access token is configured. The caller (`internal/identity`: subject, email, groups, source `sso|oauth`) is on
 the request context and in the debug log of every authenticated request; VM records do not
 carry it yet.
 
-`/healthz`, `/readyz`, `/metrics` and the OAuth metadata endpoints stay outside the guard.
-Without `--enable-oauth` the API is anonymous, which is why the default listener is
-`127.0.0.1:8080`: only for a listener nothing but the local user or a trusted proxy can
-reach.
+`/healthz` and `/readyz`, which answer `ok` and nothing else, and the OAuth endpoints
+(metadata, authorize, token, callback) stay outside the guard. A lab or a test runs the same
+way, against its own identity provider: the e2e suite and the release pipeline's golden
+script use `hack/testidp`, a test OpenID provider whose id_tokens the server validates like
+Dex's ([development](docs/development.md#local-loop)).
 
 ## Running
 
 ```sh
 make build
-./vm-manager serve                       # 127.0.0.1:8080, anonymous, verify attestation
-./vm-manager serve --listen 0.0.0.0:8080 --enable-oauth --oauth-base-url https://vmm.example \
+./vm-manager serve --listen 0.0.0.0:8080 --oauth-base-url https://vmm.example \
   --dex-issuer-url https://dex.example/dex --dex-client-id ... --dex-client-secret ... \
   --oauth-trusted-audiences agent-platform
 ```
@@ -444,9 +450,9 @@ Every flag has an environment fallback named in `vm-manager serve --help`; flags
 | `--stop-timeout` | `VM_MANAGER_STOP_TIMEOUT` | `30s` | graceful power-down before SIGKILL, also on shutdown |
 | `--ovmf-code`, `--ovmf-vars` | `VM_MANAGER_OVMF_CODE`, `VM_MANAGER_OVMF_VARS` | `/usr/share/vm-manager/firmware/OVMF_CODE.fd`, `OVMF_VARS.fd` | code image and variable store template (copied per VM) of vm-manager's own firmware (`firmware/README.md`; `make firmware` fetches it into `firmware/build`). Every VM boots it with SMM and Secure Boot, the image certificate enrolled as PK, KEK and db |
 | `--notify-port` | `VM_MANAGER_NOTIFY_PORT` | `0` (kernel picks) | vsock port for the guests' `READY=1` |
-| `--metrics-enabled`, `--metrics-guest-series-limit` | `VM_MANAGER_METRICS_ENABLED`, `VM_MANAGER_METRICS_GUEST_SERIES_LIMIT` | `true`, `1000` (also the maximum) | see [Metrics](#metrics) |
-| `--enable-oauth`, `--oauth-base-url`, `--oauth-provider`, `--oauth-trusted-audiences`, `--sso-allow-private-ip-jwks-hosts`, `--allow-public-client-registration` | `VM_MANAGER_OAUTH_ENABLED`, `VM_MANAGER_OAUTH_BASE_URL`, `VM_MANAGER_OAUTH_PROVIDER`, `OAUTH_TRUSTED_AUDIENCES`, `SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS`, `VM_MANAGER_OAUTH_ALLOW_PUBLIC_REGISTRATION` | off, —, `dex`, —, —, `false` | see [Identity](#identity) |
-| `--dex-issuer-url`, `--dex-client-id`, `--dex-client-secret`, `--dex-ca-file` | `DEX_ISSUER_URL`, `DEX_CLIENT_ID`, `DEX_CLIENT_SECRET`, `DEX_CA_FILE` | — | the Dex provider; `--allow-private-oauth-urls` (`VM_MANAGER_OAUTH_ALLOW_PRIVATE_URLS`) is deprecated and has no effect |
+| `--metrics-enabled`, `--metrics-guest-series-limit`, `--metrics-token-file` | `VM_MANAGER_METRICS_ENABLED`, `VM_MANAGER_METRICS_GUEST_SERIES_LIMIT`, `VM_MANAGER_METRICS_TOKEN_FILE` | `true`, `1000` (also the maximum), — | see [Metrics](#metrics) |
+| `--oauth-base-url`, `--oauth-provider`, `--oauth-trusted-audiences`, `--sso-allow-private-ip-jwks-hosts` | `VM_MANAGER_OAUTH_BASE_URL`, `VM_MANAGER_OAUTH_PROVIDER`, `OAUTH_TRUSTED_AUDIENCES`, `SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS` | required, `dex`, —, — | see [Identity](#identity) |
+| `--dex-issuer-url`, `--dex-client-id`, `--dex-client-secret`, `--dex-ca-file` | `DEX_ISSUER_URL`, `DEX_CLIENT_ID`, `DEX_CLIENT_SECRET`, `DEX_CA_FILE` | — | the Dex provider; the first three are required with it |
 | `--google-client-id`, `--google-client-secret` | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | — | the Google provider |
 | `--launcher` | `VM_MANAGER_LAUNCHER` | `auto` | `systemd` (transient services under the user or system manager), `process` (plain children), or `auto` |
 | `--detach-vms-on-exit` | `VM_MANAGER_DETACH_VMS_ON_EXIT` | `true` | with the systemd launcher, leave VMs running on shutdown and reattach on the next start |

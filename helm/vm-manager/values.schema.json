@@ -235,7 +235,15 @@
             "properties": {
                 "enabled": {
                     "type": "boolean",
-                    "description": "Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz."
+                    "description": "Serve the Prometheus exposition at GET /metrics, behind the same guard as the API: an OAuth token, or the scrape token the chart generates into the Secret `<fullname>-metrics` (key `token`), kept across upgrades. The ServiceMonitor scrapes with it; it opens nothing but /metrics."
+                },
+                "existingSecret": {
+                    "type": "string",
+                    "description": "Existing Secret with the scrape token (at least 32 bytes) instead of the generated one, for a renderer without cluster access (`helm template`), which would generate a new token on every render."
+                },
+                "existingSecretKey": {
+                    "type": "string",
+                    "description": "Key of the scrape token in `metrics.existingSecret`."
                 },
                 "guestSeriesLimit": {
                     "type": "integer",
@@ -286,7 +294,7 @@
                         },
                         "auth": {
                             "type": "object",
-                            "description": "How muster authenticates to this server; rendered only with `oauth.enabled`. `forwardToken` makes muster forward the session's IdP id_token byte-identical. `requiredAudiences` are extra audiences that token must carry, trusted as bearer audiences by construction.",
+                            "description": "How muster authenticates to this server. `forwardToken` makes muster forward the session's IdP id_token byte-identical. `requiredAudiences` are extra audiences that token must carry, trusted as bearer audiences by construction.",
                             "additionalProperties": false,
                             "properties": {
                                 "forwardToken": {
@@ -403,10 +411,6 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "allowPublicClientRegistration": {
-                    "type": "boolean",
-                    "description": "Accept unauthenticated dynamic client registration (labs only)."
-                },
                 "baseURL": {
                     "type": "string",
                     "description": "Public base URL of this server: the issuer of its own OAuth metadata (https, or http on loopback). Empty derives `https://<fullname>.<global.domain>` when `global.domain` is set."
@@ -415,10 +419,6 @@
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "allowPrivateURLs": {
-                            "type": "boolean",
-                            "description": "Deprecated, no effect: the Dex client reaches a private or loopback issuer and follows HTTP_PROXY, HTTPS_PROXY and NO_PROXY without it."
-                        },
                         "caSecret": {
                             "type": "object",
                             "description": "Secret with the CA of a Dex that serves a private certificate; mounted and passed as `--dex-ca-file`. Empty name falls back to `global.identity.ca.secretName` / `global.identity.ca.key`.",
@@ -445,10 +445,6 @@
                             "description": "Dex issuer URL. Empty falls back to `global.identity.issuerUrl`."
                         }
                     }
-                },
-                "enabled": {
-                    "type": "boolean",
-                    "description": "Make vm-manager an OAuth 2.1 resource server (mcp-oauth): the MCP endpoint and the REST API require a bearer token the platform identity provider issued, and every call carries the caller's identity. On the Agent Platform muster forwards the session's IdP id_token to this server (MCPServer `auth.forwardToken`, rendered below), validated against the IdP's JWKS when its audience is in `trustedAudiences`. Off: anonymous — only for a server nothing but a trusted proxy can reach."
                 },
                 "existingSecret": {
                     "type": "string",
@@ -482,10 +478,6 @@
                             "items": {
                                 "type": "string"
                             }
-                        },
-                        "allowPrivateIPs": {
-                            "type": "boolean",
-                            "description": "Deprecated, no effect: the issuer host's JWKS endpoint may resolve to a private address without it; list any other JWKS host in allowPrivateIPJWKSHosts."
                         }
                     }
                 },
@@ -631,7 +623,7 @@
             "properties": {
                 "enabled": {
                     "type": "boolean",
-                    "description": "Render a ServiceMonitor for `GET /metrics` (`vm_manager_*` and `vm_guest_*`). Also needs `metrics.enabled`; the meta chart turns this on once the tenant label is set."
+                    "description": "Render a ServiceMonitor for `GET /metrics` (`vm_manager_*` and `vm_guest_*`), scraping with the scrape token of `metrics`, which the Prometheus Operator (or Alloy) reads from its Secret in the release namespace. Also needs `metrics.enabled`; the meta chart turns this on once the tenant label is set."
                 },
                 "interval": {
                     "type": "string",

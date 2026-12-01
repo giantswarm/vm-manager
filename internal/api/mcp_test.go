@@ -24,6 +24,7 @@ import (
 	brandmcpgo "github.com/giantswarm/mcp-toolkit/brand/mcpgo"
 	mcpclient "github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
+	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -34,7 +35,6 @@ import (
 	"github.com/giantswarm/vm-manager/internal/imds/imdstest"
 	"github.com/giantswarm/vm-manager/internal/layercert/layercerttest"
 	"github.com/giantswarm/vm-manager/internal/metrics"
-	"github.com/giantswarm/vm-manager/internal/server"
 	"github.com/giantswarm/vm-manager/internal/vm"
 	"github.com/giantswarm/vm-manager/internal/vm/vmtest"
 )
@@ -137,11 +137,21 @@ var testBuild = buildinfo.Info{Version: "test", Commit: "abc1234", Date: "2026-0
 func newTestServer(t *testing.T) (*httptest.Server, api.Services) {
 	t.Helper()
 	svc := newServices(t)
-	srv, err := server.New(server.Config{Addr: "127.0.0.1:0", MCPPath: "/mcp"}, svc, api.NewMCPServer(svc, testBuild), nil)
-	require.NoError(t, err)
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(apiHandler(svc))
 	t.Cleanup(ts.Close)
 	return ts, svc
+}
+
+// apiHandler mounts the REST API and the MCP endpoint at the paths the
+// server does. The server's OAuth guard in front of both is internal/server's
+// to test: the contract here is what an admitted caller gets.
+func apiHandler(svc api.Services) http.Handler {
+	rest := http.NewServeMux()
+	api.NewREST(svc, nil).Register(rest)
+	mux := http.NewServeMux()
+	mux.Handle(api.Prefix+"/", rest)
+	mux.Handle("/mcp", mcpserver.NewStreamableHTTPServer(api.NewMCPServer(svc, testBuild), mcpserver.WithEndpointPath("/mcp")))
+	return mux
 }
 
 // mcpSession is an initialized client with a call helper.
@@ -386,9 +396,7 @@ func TestMCPContract(t *testing.T) {
 func TestCreateVMAttachesToConfiguredDefaultNetwork(t *testing.T) {
 	services := newServices(t)
 	services.DefaultNetwork = testNetwork
-	srv, err := server.New(server.Config{Addr: "127.0.0.1:0", MCPPath: "/mcp"}, services, api.NewMCPServer(services, testBuild), nil)
-	require.NoError(t, err)
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(apiHandler(services))
 	t.Cleanup(ts.Close)
 	session, initRes := newMCPSession(t, ts.URL)
 

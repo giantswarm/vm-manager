@@ -1,10 +1,9 @@
 {{- if .Values.muster.mcpServer.enabled }}
 {{- /*
-Registers this server with muster. Tools appear as x_<name>_<tool>. With
-oauth.enabled the CR carries the auth block: muster forwards the session's IdP
-id_token (forwardToken), which this server validates through its trusted
-audiences, and requests the requiredAudiences at login. Without OAuth muster
-connects anonymously.
+Registers this server with muster. Tools appear as x_<name>_<tool>. The CR
+carries the auth block: muster forwards the session's IdP id_token
+(forwardToken), which this server validates through its trusted audiences,
+and requests the requiredAudiences at login.
 */}}
 apiVersion: muster.giantswarm.io/v1alpha1
 kind: MCPServer
@@ -36,7 +35,6 @@ spec:
   approval:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  {{- if .Values.oauth.enabled }}
   auth:
     type: oauth
     forwardToken: {{ .Values.muster.mcpServer.auth.forwardToken }}
@@ -44,5 +42,4 @@ spec:
     requiredAudiences:
       {{- toYaml . | nindent 6 }}
     {{- end }}
-  {{- end }}
 {{- end }}

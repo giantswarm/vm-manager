@@ -180,21 +180,25 @@ func TestAttachIdentityForwardedIDToken(t *testing.T) {
 	assert.Equal(t, identity.SourceOAuth, seen.id.Source)
 }
 
-// TestServerGuardsRESTAndMCPButNotProbes wires OAuth through the assembled
-// server: probes stay open, the API and the MCP endpoint demand a token.
-func TestServerGuardsRESTAndMCPButNotProbes(t *testing.T) {
+// TestServerGuardsEverythingButProbes wires OAuth through the assembled
+// server: the probes stay open, the API, the MCP endpoint and the exposition
+// demand a token, and no client registers without one.
+func TestServerGuardsEverythingButProbes(t *testing.T) {
 	idp := newFakeIdP(t)
 	svc := bareHost(t)
-	cfg := idp.config()
 	exposition := metrics.New(metrics.Options{ProcRoot: t.TempDir()}).Handler()
-	srv, err := New(Config{Addr: "127.0.0.1:0", OAuth: &cfg, Metrics: exposition}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), quiet())
+	srv, err := New(Config{Addr: "127.0.0.1:0", OAuth: idp.config(), Metrics: exposition}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), quiet())
 	require.NoError(t, err)
-	t.Cleanup(func() { srv.oauth.shutdown(context.Background()) })
+	t.Cleanup(func() { srv.auth.shutdown(context.Background()) })
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
 	status := func(method, path, bearer string) int {
-		req, err := http.NewRequest(method, ts.URL+path, nil)
+		var body io.Reader
+		if path == "/oauth/register" {
+			body = strings.NewReader(`{"redirect_uris":["http://127.0.0.1:33418/callback"],"token_endpoint_auth_method":"none","client_name":"anyone"}`)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, body)
 		require.NoError(t, err)
 		if bearer != "" {
 			req.Header.Set("Authorization", "Bearer "+bearer)
@@ -210,10 +214,14 @@ func TestServerGuardsRESTAndMCPButNotProbes(t *testing.T) {
 	}
 	assert.Equal(t, http.StatusOK, status(http.MethodGet, "/healthz", ""))
 	assert.Equal(t, http.StatusOK, status(http.MethodGet, "/readyz", ""))
-	assert.Equal(t, http.StatusOK, status(http.MethodGet, "/metrics", ""), "the exposition is scraped without a token")
+	assert.Equal(t, http.StatusUnauthorized, status(http.MethodGet, "/metrics", ""), "the exposition needs a token")
+	assert.Equal(t, http.StatusUnauthorized, status(http.MethodGet, "/metrics", "not-a-token"))
 	assert.Equal(t, http.StatusUnauthorized, status(http.MethodGet, "/api/v1/host", ""), "REST needs a token")
+	assert.Equal(t, http.StatusUnauthorized, status(http.MethodGet, "/api/v1/host", "not-a-token"))
 	assert.Equal(t, http.StatusUnauthorized, status(http.MethodGet, "/api/v1/openapi.yaml", ""))
 	assert.Equal(t, http.StatusUnauthorized, status(http.MethodPost, "/mcp", ""), "MCP needs a token")
+	assert.Equal(t, http.StatusUnauthorized, status(http.MethodPost, "/mcp", "not-a-token"))
+	assert.GreaterOrEqual(t, status(http.MethodPost, "/oauth/register", ""), 400, "no client registers without an initial access token")
 	assert.Equal(t, http.StatusOK, status(http.MethodGet, "/.well-known/oauth-authorization-server", ""), "metadata stays public")
 	assert.Equal(t, http.StatusOK, status(http.MethodGet, "/.well-known/oauth-protected-resource/mcp", ""), "resource metadata names the MCP path")
 }
@@ -221,16 +229,15 @@ func TestServerGuardsRESTAndMCPButNotProbes(t *testing.T) {
 func TestOAuthServerConfig(t *testing.T) {
 	rootCAs := x509.NewCertPool()
 	cfg := OAuthConfig{
-		BaseURL:                       "https://vmm.example.com",
-		TrustedAudiences:              []string{"agent-platform"},
-		AllowPrivateIPJWKSHosts:       []string{"keys.internal.example"},
-		AllowPublicClientRegistration: true,
+		BaseURL:                 "https://vmm.example.com",
+		TrustedAudiences:        []string{"agent-platform"},
+		AllowPrivateIPJWKSHosts: []string{"keys.internal.example"},
 	}
 	assert.Equal(t, &oauth.ServerConfig{
 		EnableClientIDMetadataDocuments: true,
 		Issuer:                          "https://vmm.example.com",
 		AllowRefreshTokenRotation:       true,
-		AllowPublicClientRegistration:   true,
+		AllowPublicClientRegistration:   false,
 		MaxClientsPerIP:                 10,
 		TrustedAudiences:                []string{"agent-platform"},
 		AllowPrivateIPJWKSHosts:         []string{"keys.internal.example"},

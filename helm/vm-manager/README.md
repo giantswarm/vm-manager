@@ -1,7 +1,7 @@
 # vm-manager
 
-CIMD is enabled by default. DCR is deprecated by MCP 2026-07-28 and remains a
-compatibility fallback; see the [OAuth registration guide](../../docs/oauth-client-registration.md).
+MCP clients register by CIMD; dynamic client registration refuses every request.
+See the [OAuth registration guide](../../docs/oauth-client-registration.md).
 
 VM provisioning service for the Agent Platform — KVM virtual machines with an instance metadata service, a vTPM with measured boot, an immutable image and attestation, exposed as REST and MCP
 
@@ -11,8 +11,10 @@ device plugin (a DaemonSet of the chart, `devicePlugin`), seven capabilities
 and its own seccomp filter, always installed, QEMU and swtpm as its children
 (`--launcher process`) each VM's under a user of its own, the state directory on
 an optional claim and the guest image fetched into it at pod start
-(`guestImage`). Its Pod Security exceptions are listed in docs/install.md. With `oauth.enabled` it is an OAuth 2.1 resource server
-against the platform identity (`global.identity`), and with
+(`guestImage`). Its Pod Security exceptions are listed in docs/install.md. It is an OAuth 2.1 resource server
+against the platform identity (`global.identity`), always: the chart has no anonymous mode
+and does not render without an identity provider; `GET /metrics` also takes the scrape
+token the chart generates, which its ServiceMonitor presents. With
 `muster.mcpServer.enabled` it registers with muster under the `agent-platform`
 tool group, next to agent-manager and model-manager. The agent-platform meta
 chart installs it as `components.vm-manager`.
@@ -49,31 +51,29 @@ chart installs it as `components.vm-manager`.
 | vm.installTimeout | string | `"5m"` | Installer boot ceiling, then `failed`. |
 | vm.bootTimeout | string | `"4m"` | Ceiling of an installed boot: without a verified ready-stage attestation quote by then the VM is killed and `failed`; attested without `READY=1` it is `running`. Raise it when user-data runs `kubeadm init` with image pulls. |
 | vm.stopTimeout | string | `"30s"` | Graceful power-down before SIGKILL, also on shutdown. |
-| metrics.enabled | bool | `true` | Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz. |
+| metrics.enabled | bool | `true` | Serve the Prometheus exposition at GET /metrics, behind the same guard as the API: an OAuth token, or the scrape token the chart generates into the Secret `<fullname>-metrics` (key `token`), kept across upgrades. The ServiceMonitor scrapes with it; it opens nothing but /metrics. |
+| metrics.existingSecret | string | `""` | Existing Secret with the scrape token (at least 32 bytes) instead of the generated one, for a renderer without cluster access (`helm template`), which would generate a new token on every render. |
+| metrics.existingSecretKey | string | `"token"` | Key of the scrape token in `metrics.existingSecret`. |
 | metrics.guestSeriesLimit | int | `1000` | Series kept per VM from one systemd-report upload, 1 to 1000: the guests' series are tenant data, so the limit can be lowered, never raised. |
 | mcp.path | string | `"/mcp"` | MCP endpoint path (the REST API is always served). |
-| oauth.enabled | bool | `false` | Make vm-manager an OAuth 2.1 resource server (mcp-oauth): the MCP endpoint and the REST API require a bearer token the platform identity provider issued, and every call carries the caller's identity. On the Agent Platform muster forwards the session's IdP id_token to this server (MCPServer `auth.forwardToken`, rendered below), validated against the IdP's JWKS when its audience is in `trustedAudiences`. Off: anonymous — only for a server nothing but a trusted proxy can reach. |
 | oauth.baseURL | string | `""` | Public base URL of this server: the issuer of its own OAuth metadata (https, or http on loopback). Empty derives `https://<fullname>.<global.domain>` when `global.domain` is set. |
 | oauth.provider | string | `"dex"` | Identity provider: `dex` or `google`. |
 | oauth.dex.issuerURL | string | `""` | Dex issuer URL. Empty falls back to `global.identity.issuerUrl`. |
 | oauth.dex.clientID | string | `""` | Dex OAuth client ID. Empty falls back to `global.identity.clientId`. |
 | oauth.dex.clientSecret | string | `""` | Dex OAuth client secret (prefer `oauth.existingSecret`). |
-| oauth.dex.allowPrivateURLs | bool | `false` | Deprecated, no effect: the Dex client reaches a private or loopback issuer and follows HTTP_PROXY, HTTPS_PROXY and NO_PROXY without it. |
 | oauth.dex.caSecret | object | `{"key":"ca.crt","name":""}` | Secret with the CA of a Dex that serves a private certificate; mounted and passed as `--dex-ca-file`. Empty name falls back to `global.identity.ca.secretName` / `global.identity.ca.key`. |
 | oauth.google.clientID | string | `""` | Google OAuth client ID (not secret; may also come from the Secret key `google-client-id` when empty). |
 | oauth.google.clientSecret | string | `""` | Google OAuth client secret (prefer `oauth.existingSecret`). |
 | oauth.existingSecret | string | `""` | Existing Secret with the provider credentials: `dex-client-secret` (dex) or `google-client-secret` (+ optional `google-client-id`) (google). Empty falls back to `global.identity.existingSecret`, whose `dex-client-secret` is the platform client's; without that, the chart renders a Secret from the values above. |
 | oauth.trustedAudiences | list | `[]` | OAuth client IDs whose IdP id_tokens are accepted as bearer tokens (SSO token forwarding). Empty falls back to `[global.identity.clientId]`, the platform client MCP clients and the muster CLI log in with. The server trusts the union of this list and `muster.mcpServer.auth.requiredAudiences` (in that order, without duplicates). |
-| oauth.sso.allowPrivateIPs | bool | `false` | Deprecated, no effect: the issuer host's JWKS endpoint may resolve to a private address without it; list any other JWKS host in allowPrivateIPJWKSHosts. |
 | oauth.sso.allowPrivateIPJWKSHosts | list | `[]` | Hosts, other than the issuer's own, whose JWKS may resolve to an RFC 1918 or RFC 4193 address: a jwks_uri the IdP's discovery document puts on another host. Exact hostnames, no port. Loopback and link-local stay refused. |
-| oauth.allowPublicClientRegistration | bool | `false` | Accept unauthenticated dynamic client registration (labs only). |
 | muster.mcpServer.enabled | bool | `false` | Register this server with muster by rendering an `mcpservers.muster.giantswarm.io` CR in the release namespace. Tools then appear as `x_<name>_<tool>`. The CR carries `agent-platform.giantswarm.io/tool-group: agent-platform`: the platform's own management surface, next to agent-manager and model-manager. |
 | muster.mcpServer.name | string | `"vm-manager"` | MCPServer CR name (drives the tool prefix). |
 | muster.mcpServer.displayName | string | `"VM Manager"` | Human-friendly name the Dev Portal shows for this server, rendered as the `ui.giantswarm.io/display-name` annotation. Empty renders none. |
 | muster.mcpServer.autoStart | bool | `true` | Start the server connection when muster initializes. |
 | muster.mcpServer.description | string | `"VM provisioning on the platform's KVM node (images, networks, VMs with measured boot and attestation); call get_host first, then list_images and list_networks, then create_vm"` | Human-readable description shown by muster. |
 | muster.mcpServer.labels | object | `{}` | Extra labels on the MCPServer CR (merged last: they may override the tool-group label). |
-| muster.mcpServer.auth | object | `{"forwardToken":true,"requiredAudiences":[]}` | How muster authenticates to this server; rendered only with `oauth.enabled`. `forwardToken` makes muster forward the session's IdP id_token byte-identical. `requiredAudiences` are extra audiences that token must carry, trusted as bearer audiences by construction. |
+| muster.mcpServer.auth | object | `{"forwardToken":true,"requiredAudiences":[]}` | How muster authenticates to this server. `forwardToken` makes muster forward the session's IdP id_token byte-identical. `requiredAudiences` are extra audiences that token must carry, trusted as bearer audiences by construction. |
 | muster.mcpServer.approval | object | `{"rule":"Allow","tools":{"create_network":"Allow","create_vm":"Allow","delete_network":"Allow","delete_vm":"Allow","exec_vm":"Allow","forward_port":"Allow","get_host":"Allow","get_image":"Allow","get_info":"Allow","get_network":"Allow","get_vm":"Allow","get_vm_attestation":"Allow","get_vm_console":"Allow","get_vm_metrics":"Allow","list_images":"Allow","list_networks":"Allow","list_vms":"Allow","reboot_vm":"Allow","start_vm":"Allow","stop_vm":"Allow"}}` | The connector's tool approval (the MCPServer's `spec.approval`). Every tool of this release is listed explicitly ("Allow all" preset: a platform management server), so the connector arrives reviewed. `rule` covers tools without their own entry, new ones included. Values: Allow | Ask | Block (Block hides and refuses). Override per tool in installation values; `null` renders none (`{}` does not: Helm merges it into the default) and the connector runs every tool, shown as not reviewed. On a governed platform muster asks an agent caller before every tool not on its safe list, whatever these settings say; on a trusted platform these settings apply. Needs a muster whose MCPServer CRD carries `spec.approval`. Details: https://github.com/giantswarm/agent-platform/blob/main/docs/tool-approval.md |
 | networkPolicy.ingressPods | list | `[{"app.kubernetes.io/name":"muster"}]` | Callers of the API in the release namespace, each a pod label map (matchLabels). The default admits muster, which serves vm-manager's tools. |
 | networkPolicy.ingressNamespaces | list | `[]` | Namespaces whose every pod may call the API (label kubernetes.io/metadata.name). |
@@ -89,7 +89,7 @@ chart installs it as `components.vm-manager`.
 | devicePlugin.resources | object | `{"requests":{"cpu":"10m","memory":"32Mi"}}` | Resources of the device plugin. |
 | service.type | string | `"ClusterIP"` | Service type. |
 | service.port | int | `8080` | Service port (container listens on 8080). |
-| serviceMonitor.enabled | bool | `false` | Render a ServiceMonitor for `GET /metrics` (`vm_manager_*` and `vm_guest_*`). Also needs `metrics.enabled`; the meta chart turns this on once the tenant label is set. |
+| serviceMonitor.enabled | bool | `false` | Render a ServiceMonitor for `GET /metrics` (`vm_manager_*` and `vm_guest_*`), scraping with the scrape token of `metrics`, which the Prometheus Operator (or Alloy) reads from its Secret in the release namespace. Also needs `metrics.enabled`; the meta chart turns this on once the tenant label is set. |
 | serviceMonitor.interval | string | `""` | Scrape interval; empty uses the Prometheus Operator default. |
 | serviceMonitor.labels | object | `{}` | Labels on the ServiceMonitor, beside the chart's own. The Giant Swarm observability platform routes a scrape to a Mimir tenant by `observability.giantswarm.io/tenant`; a monitor without it writes to no tenant. |
 | serviceMonitor.scrapers | list | `[{"matchLabels":{"app.kubernetes.io/instance":"alloy-metrics"},"namespace":"kube-system"}]` | The collectors that scrape the monitor, each `{namespace, matchLabels}`: while it is rendered, the NetworkPolicy admits them on the API port. The default is the Giant Swarm observability platform's alloy-metrics. |

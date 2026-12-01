@@ -116,9 +116,17 @@ vm:
   stopTimeout: 30s
 
 metrics:
-  # -- Serve the Prometheus exposition at GET /metrics, outside the OAuth
-  # guard like /healthz.
+  # -- Serve the Prometheus exposition at GET /metrics, behind the same guard
+  # as the API: an OAuth token, or the scrape token the chart generates into
+  # the Secret `<fullname>-metrics` (key `token`), kept across upgrades. The
+  # ServiceMonitor scrapes with it; it opens nothing but /metrics.
   enabled: true
+  # -- Existing Secret with the scrape token (at least 32 bytes) instead of
+  # the generated one, for a renderer without cluster access (`helm template`),
+  # which would generate a new token on every render.
+  existingSecret: ""
+  # -- Key of the scrape token in `metrics.existingSecret`.
+  existingSecretKey: token
   # -- Series kept per VM from one systemd-report upload, 1 to 1000: the
   # guests' series are tenant data, so the limit can be lowered, never raised.
   guestSeriesLimit: 1000  # @schema minimum: 1; maximum: 1000
@@ -127,15 +135,14 @@ mcp:
   # -- MCP endpoint path (the REST API is always served).
   path: /mcp
 
+# vm-manager is an OAuth 2.1 resource server (mcp-oauth), always: the MCP
+# endpoint, the REST API and the exposition require a bearer token the
+# platform identity provider issued, and every call carries the caller's
+# identity. There is no anonymous mode. On the Agent Platform muster forwards
+# the session's IdP id_token to this server (MCPServer `auth.forwardToken`),
+# validated against the IdP's JWKS when its audience is in
+# `trustedAudiences`.
 oauth:
-  # -- Make vm-manager an OAuth 2.1 resource server (mcp-oauth): the MCP
-  # endpoint and the REST API require a bearer token the platform identity
-  # provider issued, and every call carries the caller's identity. On the
-  # Agent Platform muster forwards the session's IdP id_token to this server
-  # (MCPServer `auth.forwardToken`, rendered below), validated against the
-  # IdP's JWKS when its audience is in `trustedAudiences`. Off: anonymous —
-  # only for a server nothing but a trusted proxy can reach.
-  enabled: false
   # -- Public base URL of this server: the issuer of its own OAuth metadata
   # (https, or http on loopback). Empty derives
   # `https://<fullname>.<global.domain>` when `global.domain` is set.
@@ -149,9 +156,6 @@ oauth:
     clientID: ""
     # -- Dex OAuth client secret (prefer `oauth.existingSecret`).
     clientSecret: ""
-    # -- Deprecated, no effect: the Dex client reaches a private or loopback
-    # issuer and follows HTTP_PROXY, HTTPS_PROXY and NO_PROXY without it.
-    allowPrivateURLs: false
     # -- Secret with the CA of a Dex that serves a private certificate;
     # mounted and passed as `--dex-ca-file`. Empty name falls back to
     # `global.identity.ca.secretName` / `global.identity.ca.key`.
@@ -177,17 +181,11 @@ oauth:
   # (in that order, without duplicates).
   trustedAudiences: []
   sso:
-    # -- Deprecated, no effect: the issuer host's JWKS endpoint may resolve to
-    # a private address without it; list any other JWKS host in
-    # allowPrivateIPJWKSHosts.
-    allowPrivateIPs: false
     # -- Hosts, other than the issuer's own, whose JWKS may resolve to an
     # RFC 1918 or RFC 4193 address: a jwks_uri the IdP's discovery document puts
     # on another host. Exact hostnames, no port. Loopback and link-local stay
     # refused.
     allowPrivateIPJWKSHosts: []  # @schema item: string
-  # -- Accept unauthenticated dynamic client registration (labs only).
-  allowPublicClientRegistration: false
 
 muster:
   mcpServer:
@@ -209,9 +207,8 @@ muster:
     # -- Extra labels on the MCPServer CR (merged last: they may override the
     # tool-group label).
     labels: {}  # @schema additionalProperties: true
-    # -- How muster authenticates to this server; rendered only with
-    # `oauth.enabled`. `forwardToken` makes muster forward the session's IdP
-    # id_token byte-identical. `requiredAudiences` are extra audiences that
+    # -- How muster authenticates to this server. `forwardToken` makes muster
+    # forward the session's IdP id_token byte-identical. `requiredAudiences` are extra audiences that
     # token must carry, trusted as bearer audiences by construction.
     auth:
       forwardToken: true
@@ -327,8 +324,10 @@ service:
 
 serviceMonitor:
   # -- Render a ServiceMonitor for `GET /metrics` (`vm_manager_*` and
-  # `vm_guest_*`). Also needs `metrics.enabled`; the meta chart turns this on
-  # once the tenant label is set.
+  # `vm_guest_*`), scraping with the scrape token of `metrics`, which the
+  # Prometheus Operator (or Alloy) reads from its Secret in the release
+  # namespace. Also needs `metrics.enabled`; the meta chart turns this on once
+  # the tenant label is set.
   enabled: false
   # -- Scrape interval; empty uses the Prometheus Operator default.
   interval: ""

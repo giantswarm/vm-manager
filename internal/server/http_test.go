@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,8 +17,51 @@ import (
 	"github.com/giantswarm/vm-manager/internal/api"
 	"github.com/giantswarm/vm-manager/internal/buildinfo"
 	"github.com/giantswarm/vm-manager/internal/host"
+	"github.com/giantswarm/vm-manager/internal/identity"
 	"github.com/giantswarm/vm-manager/internal/metrics"
 )
+
+// testBearer is the token staticAuth admits.
+const testBearer = "test-token"
+
+// staticAuth admits testBearer the way the OAuth guard admits a validated
+// token, so the routes behind it can be tested without an identity provider;
+// the production guard is tested in oauth_test.go and oauth_realchain_test.go.
+type staticAuth struct{}
+
+func (staticAuth) register(*http.ServeMux) {}
+
+func (staticAuth) protect(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+testBearer {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		id := &identity.Identity{Subject: "sub-test", Email: "test@vm-manager.test", Source: identity.SourceSSO}
+		next.ServeHTTP(w, r.WithContext(identity.ContextWith(r.Context(), id)))
+	})
+}
+
+func (staticAuth) shutdown(context.Context) {}
+
+// do sends one request, with testBearer when authorized, and returns the
+// status and content type.
+func do(t *testing.T, method, url, body string, authorized bool) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
+	require.NoError(t, err)
+	if authorized {
+		req.Header.Set("Authorization", "Bearer "+testBearer)
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	return resp.StatusCode, resp.Header.Get("Content-Type")
+}
 
 // bareHost is a host without any of the VM prerequisites.
 func bareHost(t *testing.T) api.Services {
@@ -29,50 +74,48 @@ func bareHost(t *testing.T) api.Services {
 
 func TestProbesAndRoutes(t *testing.T) {
 	svc := bareHost(t)
-	srv, err := New(Config{Addr: "127.0.0.1:0"}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), nil)
+	srv, err := newServer(Config{Addr: "127.0.0.1:0"}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), staticAuth{}, quiet())
 	require.NoError(t, err)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	get := func(path string) (int, string) {
-		resp, err := http.Get(ts.URL + path)
-		require.NoError(t, err)
-		_ = resp.Body.Close()
-		return resp.StatusCode, resp.Header.Get("Content-Type")
-	}
-	status, _ := get("/healthz")
+	status, _ := do(t, http.MethodGet, ts.URL+"/healthz", "", false)
 	assert.Equal(t, http.StatusOK, status)
-	status, _ = get("/readyz")
+	status, _ = do(t, http.MethodGet, ts.URL+"/readyz", "", false)
 	assert.Equal(t, http.StatusOK, status, "readiness is the listener, not the host prerequisites")
-	status, _ = get("/metrics")
+	status, _ = do(t, http.MethodGet, ts.URL+"/metrics", "", true)
 	assert.Equal(t, http.StatusNotFound, status, "no exposition unless configured")
-	status, ctype := get("/api/v1/host")
+	status, _ = do(t, http.MethodGet, ts.URL+"/api/v1/host", "", false)
+	assert.Equal(t, http.StatusUnauthorized, status, "the API refuses a caller without a token")
+	status, ctype := do(t, http.MethodGet, ts.URL+"/api/v1/host", "", true)
 	assert.Equal(t, http.StatusOK, status, "an unready host is still described")
 	assert.Equal(t, "application/json", ctype)
-	status, ctype = get("/api/v1/does-not-exist")
+	status, ctype = do(t, http.MethodGet, ts.URL+"/api/v1/does-not-exist", "", true)
 	assert.Equal(t, http.StatusNotFound, status)
 	assert.Equal(t, "application/json", ctype, "REST 404s keep the JSON error body")
 
 	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"t"}}}`
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initialize))
-	require.NoError(t, err)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode, "the MCP endpoint is mounted at the default path")
+	status, _ = do(t, http.MethodPost, ts.URL+"/mcp", initialize, false)
+	assert.Equal(t, http.StatusUnauthorized, status, "the MCP endpoint refuses a caller without a token")
+	status, _ = do(t, http.MethodPost, ts.URL+"/mcp", initialize, true)
+	assert.Equal(t, http.StatusOK, status, "the MCP endpoint is mounted at the default path")
 }
 
 func TestMetricsMounted(t *testing.T) {
 	svc := bareHost(t)
 	reg := metrics.New(metrics.Options{Version: "test", ProcRoot: t.TempDir()})
-	srv, err := New(Config{Addr: "127.0.0.1:0", Metrics: reg.Handler()}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), nil)
+	srv, err := newServer(Config{Addr: "127.0.0.1:0", Metrics: reg.Handler()}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), staticAuth{}, quiet())
 	require.NoError(t, err)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	resp, err := http.Get(ts.URL + "/metrics")
+	status, _ := do(t, http.MethodGet, ts.URL+"/metrics", "", false)
+	assert.Equal(t, http.StatusUnauthorized, status, "the exposition names every VM: no token, no metrics")
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/metrics", nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+testBearer)
+	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
@@ -82,9 +125,61 @@ func TestMetricsMounted(t *testing.T) {
 	assert.Contains(t, string(body), `version="test"} 1`)
 }
 
+// TestMetricsScrapeToken: the scrape token opens the exposition and nothing
+// else, a rotated file takes effect at once, and a server does not start on
+// a token file it cannot use.
+func TestMetricsScrapeToken(t *testing.T) {
+	svc := bareHost(t)
+	reg := metrics.New(metrics.Options{Version: "test", ProcRoot: t.TempDir()})
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	scrape := strings.Repeat("s", MinScrapeTokenBytes)
+	require.NoError(t, os.WriteFile(tokenFile, []byte(scrape+"\n"), 0o600))
+	srv, err := newServer(Config{Addr: "127.0.0.1:0", Metrics: reg.Handler(), MetricsTokenFile: tokenFile}, svc,
+		api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), staticAuth{}, quiet())
+	require.NoError(t, err)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	get := func(path, authorization string) int {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		require.NoError(t, err)
+		if authorization != "" {
+			req.Header.Set("Authorization", authorization)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	assert.Equal(t, http.StatusOK, get("/metrics", "Bearer "+scrape), "the scrape token, trailing newline of the Secret trimmed")
+	assert.Equal(t, http.StatusOK, get("/metrics", "bearer "+scrape), "the scheme is case-insensitive")
+	assert.Equal(t, http.StatusOK, get("/metrics", "Bearer "+testBearer), "an OAuth token reads the metrics too")
+	assert.Equal(t, http.StatusUnauthorized, get("/metrics", ""))
+	assert.Equal(t, http.StatusUnauthorized, get("/metrics", "Bearer "+scrape[1:]), "a prefix of the token")
+	assert.Equal(t, http.StatusUnauthorized, get("/metrics", "Basic "+scrape))
+	assert.Equal(t, http.StatusUnauthorized, get("/api/v1/host", "Bearer "+scrape), "the scrape token opens nothing but /metrics")
+
+	rotated := strings.Repeat("r", MinScrapeTokenBytes+8)
+	require.NoError(t, os.WriteFile(tokenFile, []byte(rotated), 0o600))
+	assert.Equal(t, http.StatusUnauthorized, get("/metrics", "Bearer "+scrape), "the old token is gone with the rotation")
+	assert.Equal(t, http.StatusOK, get("/metrics", "Bearer "+rotated))
+
+	require.NoError(t, os.WriteFile(tokenFile, []byte("short"), 0o600))
+	assert.Equal(t, http.StatusUnauthorized, get("/metrics", "Bearer short"), "a short token admits nobody")
+	require.NoError(t, os.Remove(tokenFile))
+	assert.Equal(t, http.StatusUnauthorized, get("/metrics", "Bearer "+rotated), "a missing file admits nobody")
+	assert.Equal(t, http.StatusOK, get("/metrics", "Bearer "+testBearer), "OAuth still does")
+
+	_, err = newServer(Config{Metrics: reg.Handler(), MetricsTokenFile: tokenFile}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), staticAuth{}, quiet())
+	require.ErrorContains(t, err, "metrics scrape token", "a missing file stops the start")
+	require.NoError(t, os.WriteFile(tokenFile, []byte(" short \n"), 0o600))
+	_, err = newServer(Config{Metrics: reg.Handler(), MetricsTokenFile: tokenFile}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), staticAuth{}, quiet())
+	require.ErrorContains(t, err, "a scrape token needs at least 32")
+}
+
 func TestRunStopsOnContext(t *testing.T) {
 	svc := bareHost(t)
-	srv, err := New(Config{Addr: "127.0.0.1:0", MCPPath: "/tools"}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), quiet())
+	srv, err := newServer(Config{Addr: "127.0.0.1:0", MCPPath: "/tools"}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), staticAuth{}, quiet())
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -96,22 +191,14 @@ func TestRunStopsOnContext(t *testing.T) {
 // A body beyond the bound is refused, and the endpoint keeps answering.
 func TestMCPBodyIsBounded(t *testing.T) {
 	svc := bareHost(t)
-	srv, err := New(Config{Addr: "127.0.0.1:0"}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), nil)
+	srv, err := newServer(Config{Addr: "127.0.0.1:0"}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), staticAuth{}, quiet())
 	require.NoError(t, err)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	post := func(body string) int {
-		req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
-		require.NoError(t, err)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		resp, err := http.DefaultClient.Do(req)
-		require.NoError(t, err)
-		_ = resp.Body.Close()
-		return resp.StatusCode
-	}
 
 	big := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"` + strings.Repeat("x", api.MaxBodyBytes) + `"}}`
-	assert.GreaterOrEqual(t, post(big), 400)
-	assert.Equal(t, http.StatusOK, post(`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`))
+	status, _ := do(t, http.MethodPost, ts.URL+"/mcp", big, true)
+	assert.GreaterOrEqual(t, status, 400)
+	status, _ = do(t, http.MethodPost, ts.URL+"/mcp", `{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`, true)
+	assert.Equal(t, http.StatusOK, status)
 }

@@ -28,8 +28,8 @@ const (
 )
 
 // OAuthConfig makes vm-manager an OAuth 2.1 resource server (mcp-oauth) in
-// front of the MCP endpoint and the REST API. The platform's identity
-// provider is the authority: on the Agent Platform, muster forwards the
+// front of the MCP endpoint, the REST API and the exposition; there is no
+// anonymous mode. The platform's identity provider is the authority: on the Agent Platform, muster forwards the
 // session's IdP id_token byte-identical (MCPServer auth.forwardToken) and the
 // portal sends the signed-in user's id_token through the gateway; both are
 // validated here against the IdP's JWKS when their audience is one of
@@ -64,9 +64,6 @@ type OAuthConfig struct {
 	// the IdP's discovery document puts on another host. The issuer host needs
 	// no entry. Loopback, link-local and metadata addresses stay refused.
 	AllowPrivateIPJWKSHosts []string
-	// AllowPublicClientRegistration lets MCP clients register over DCR
-	// without a token (labs only).
-	AllowPublicClientRegistration bool
 }
 
 // Validate checks required fields.
@@ -140,11 +137,14 @@ func oauthServerConfig(cfg OAuthConfig, rootCAs *x509.CertPool) *oauth.ServerCon
 		EnableClientIDMetadataDocuments: true,
 		Issuer:                          cfg.BaseURL,
 		AllowRefreshTokenRotation:       true,
-		AllowPublicClientRegistration:   cfg.AllowPublicClientRegistration,
-		MaxClientsPerIP:                 10,
-		TrustedAudiences:                cfg.TrustedAudiences,
-		AllowPrivateIPJWKSHosts:         cfg.AllowPrivateIPJWKSHosts,
-		JWKSRootCAs:                     rootCAs,
+		// Dynamic client registration needs an initial access token, and
+		// none is configured: MCP clients identify themselves by a client ID
+		// metadata document instead.
+		AllowPublicClientRegistration: false,
+		MaxClientsPerIP:               10,
+		TrustedAudiences:              cfg.TrustedAudiences,
+		AllowPrivateIPJWKSHosts:       cfg.AllowPrivateIPJWKSHosts,
+		JWKSRootCAs:                   rootCAs,
 	}
 }
 

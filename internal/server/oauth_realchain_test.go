@@ -22,10 +22,15 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/dns/dnsmessage"
 
+	"github.com/giantswarm/vm-manager/internal/api"
+	"github.com/giantswarm/vm-manager/internal/buildinfo"
 	"github.com/giantswarm/vm-manager/internal/identity"
+	"github.com/giantswarm/vm-manager/internal/metrics"
+	"github.com/giantswarm/vm-manager/internal/testidp"
 )
 
 // privateIdP is an OIDC issuer the production chain reaches as it reaches
@@ -292,4 +297,73 @@ func TestJWKSOnAnotherPrivateHost(t *testing.T) {
 	code, caller := callThroughChain(t, idp.config(privateKeysHost), token)
 	require.Equal(t, http.StatusNoContent, code)
 	require.Equal(t, "admin@lab.local", caller)
+}
+
+// TestAssembledServerAdmitsOnlyValidatedCallers runs the production server
+// against an IdP on a private address: a forwarded id_token for the trusted
+// client opens the API, the MCP endpoint and the exposition; the scrape token
+// opens the exposition alone; nothing else opens anything.
+func TestAssembledServerAdmitsOnlyValidatedCallers(t *testing.T) {
+	idp := testidp.ForTest(t)
+	svc := bareHost(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	scrape := strings.Repeat("k", MinScrapeTokenBytes)
+	require.NoError(t, os.WriteFile(tokenFile, []byte(scrape), 0o600))
+	cfg := Config{
+		Addr: "127.0.0.1:0",
+		OAuth: OAuthConfig{
+			BaseURL:          "http://127.0.0.1:8080",
+			DexIssuerURL:     idp.Issuer,
+			DexClientID:      testidp.ClientID,
+			DexClientSecret:  "unused",
+			DexCAFile:        idp.CAFile,
+			TrustedAudiences: []string{testidp.ClientID},
+		},
+		Metrics:          metrics.New(metrics.Options{ProcRoot: t.TempDir()}).Handler(),
+		MetricsTokenFile: tokenFile,
+	}
+	srv, err := New(cfg, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), quiet())
+	require.NoError(t, err)
+	t.Cleanup(func() { srv.auth.shutdown(context.Background()) })
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	person, err := idp.Token("admin@vm-manager.test", time.Hour)
+	require.NoError(t, err)
+	expired, err := idp.Token("admin@vm-manager.test", -time.Minute)
+	require.NoError(t, err)
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`
+	status := func(method, path, bearer string) int {
+		body := ""
+		if method == http.MethodPost {
+			body = initialize
+		}
+		req, err := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		require.NoError(t, err)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, c := range []struct {
+		method, path string
+		person       int
+	}{
+		{http.MethodGet, "/api/v1/host", http.StatusOK},
+		{http.MethodPost, "/mcp", http.StatusOK},
+		{http.MethodGet, "/metrics", http.StatusOK},
+	} {
+		assert.Equal(t, c.person, status(c.method, c.path, person), "%s %s with the person's id_token", c.method, c.path)
+		assert.Equal(t, http.StatusUnauthorized, status(c.method, c.path, ""), "%s %s without a token", c.method, c.path)
+		assert.Equal(t, http.StatusUnauthorized, status(c.method, c.path, expired), "%s %s with an expired id_token", c.method, c.path)
+	}
+	assert.Equal(t, http.StatusOK, status(http.MethodGet, "/metrics", scrape), "the scrape token reads the metrics")
+	assert.Equal(t, http.StatusUnauthorized, status(http.MethodGet, "/api/v1/host", scrape), "and nothing else")
+	assert.Equal(t, http.StatusUnauthorized, status(http.MethodPost, "/mcp", scrape))
+	assert.Equal(t, http.StatusOK, status(http.MethodGet, "/healthz", ""), "the probes answer ok and nothing more")
 }

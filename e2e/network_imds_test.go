@@ -340,7 +340,8 @@ func startServer(ctx context.Context, t *testing.T, dir, imageDir string, flags 
 		"--stop-timeout", stopTimeout.String(),
 		"--ovmf-code", ovmfCode,
 		"--ovmf-vars", ovmfVars,
-	}, flags...)
+	}, authFlags(t, "http://"+addr, idp(t).CAFile)...)
+	args = append(args, flags...)
 	cmd := exec.Command(bin, args...) // #nosec G204 -- the binary built above
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	started := time.Now()
@@ -354,7 +355,27 @@ func startServer(ctx context.Context, t *testing.T, dir, imageDir string, flags 
 	t.Logf("vm-manager serve pid %d on %s, log %s", cmd.Process.Pid, s.URL, logPath)
 	s.waitReady()
 	s.startup = time.Since(started)
+	requireRefusesAnonymous(t, s.URL)
 	return s
+}
+
+// requireRefusesAnonymous: the server at url answers nothing but its probes
+// without a token.
+func requireRefusesAnonymous(t *testing.T, url string) {
+	t.Helper()
+	for _, c := range []struct{ method, path string }{
+		{http.MethodGet, api.Prefix + "/host"},
+		{http.MethodGet, "/metrics"},
+		{http.MethodPost, "/mcp"},
+	} {
+		req, err := http.NewRequest(c.method, url+c.path, strings.NewReader(`{}`))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusUnauthorized, resp.StatusCode, "%s %s without a token", c.method, c.path)
+	}
 }
 
 func (s *server) pid() int { return s.cmd.Process.Pid }
@@ -513,7 +534,8 @@ type mcpClient struct {
 
 func newMCPClient(ctx context.Context, t *testing.T, url string) *mcpClient {
 	t.Helper()
-	c, err := mcpclient.NewStreamableHttpClient(url+"/mcp", transport.WithHTTPTimeout(createVMWithin+time.Minute))
+	c, err := mcpclient.NewStreamableHttpClient(url+"/mcp", transport.WithHTTPTimeout(createVMWithin+time.Minute),
+		transport.WithHTTPHeaders(map[string]string{"Authorization": "Bearer " + bearer(t)}))
 	require.NoError(t, err)
 	require.NoError(t, c.Start(ctx))
 	t.Cleanup(func() { _ = c.Close() })

@@ -8,16 +8,33 @@ CHART=helm/vm-manager
 
 fail() { echo "verify-chart: FAIL: $*" >&2; exit 1; }
 
-render() { helm template vmm "$CHART" "$@"; }
-deployment() { render --show-only templates/deployment.yaml "$@"; }
-args() { deployment "$@" | { grep -o -- '--[a-z-]*=[^ ]*' || true; }; }
-
-# A Dex install that sets only the platform identity contract.
-DEX=(--set oauth.enabled=true --set global.domain=example.test
+# A Dex install that sets only the platform identity contract: every render
+# below has one, since the chart has no anonymous mode.
+DEX=(--set global.domain=example.test
      --set global.identity.issuerUrl=https://dex.example.test
      --set global.identity.clientId=platform-client
      --set global.identity.existingSecret=idp
      --set global.identity.ca.secretName=dex-ca)
+
+render() { helm template vmm "$CHART" "${DEX[@]}" "$@"; }
+deployment() { render --show-only templates/deployment.yaml "$@"; }
+args() { deployment "$@" | { grep -o -- '--[a-z-]*=[^ ]*' || true; }; }
+
+# No identity provider, no install; no value turns authentication off or
+# loosens it: a configuration that names one of the removed switches is
+# refused by the schema instead of installing something else than it asked
+# for.
+if helm template vmm "$CHART" >/dev/null 2>&1; then
+  fail "the chart renders without an identity provider"
+fi
+msg=$(helm template vmm "$CHART" 2>&1 || true)
+grep -q 'oauth\..* is required' <<<"$msg" || fail "a render without an identity provider does not say what is missing: $msg"
+for removed in oauth.enabled=false oauth.enabled=true oauth.allowPublicClientRegistration=true \
+  oauth.dex.allowPrivateURLs=true oauth.sso.allowPrivateIPs=true; do
+  if render --set "$removed" >/dev/null 2>&1; then
+    fail "the schema accepts the removed value $removed"
+  fi
+done
 
 # The pod shape: unprivileged, the devices from the device plugin, nothing
 # mounted from the node, its own seccomp filter, the process launcher, the
@@ -127,7 +144,7 @@ released=$(mktemp -d)
 cp -r "$CHART" "$released/"
 release_digest="sha256:$(printf '%064d' 7)"
 echo "$release_digest" > "$released/$(basename "$CHART")/guest-image.digest"
-released_initc() { helm template vmm "$released/$(basename "$CHART")" --show-only templates/deployment.yaml "$@" | sed -n '/^ *- name: guest-image$/,/^ *volumeMounts:$/p'; }
+released_initc() { helm template vmm "$released/$(basename "$CHART")" "${DEX[@]}" --show-only templates/deployment.yaml "$@" | sed -n '/^ *- name: guest-image$/,/^ *volumeMounts:$/p'; }
 released_initc | grep -qx " *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image@$release_digest" || fail "a released chart does not pull its release's digest"
 released_initc --set guestImage.tag=1.2.3 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image:1.2.3' || fail "a set tag does not win over the release's digest"
 released_initc --set guestImage.digest=sha256:0123 | grep -qx ' *- gsoci.azurecr.io/giantswarm/vm-manager-guest-image@sha256:0123' || fail "a set digest does not win over the release's digest"
@@ -170,9 +187,11 @@ if render "${DEX[@]}" --show-only templates/oauth-secret.yaml 2>/dev/null | grep
   fail "an existing identity Secret still renders the chart's own"
 fi
 
-# OAuth off renders no OAuth flag and no CA mount.
-got=$(args)
-if echo "$got" | grep -q -- '--enable-oauth\|--dex-\|--oauth-'; then fail "oauth disabled renders OAuth flags: '$got'"; fi
+# No switch that turns authentication off or loosens it is ever rendered.
+got=$(args --set-json 'oauth.sso.allowPrivateIPJWKSHosts=["keys.example.test"]' --set muster.mcpServer.enabled=true)
+if echo "$got" | grep -q -- '--enable-oauth\|--allow-public-client-registration\|--allow-private-oauth-urls\|--sso-allow-private-ips='; then
+  fail "a removed authentication switch is rendered: '$got'"
+fi
 
 # The MCPServer: the tool-group label the platform tiers by, the in-cluster
 # URL, the auth block with the audiences muster requests at login, the display
@@ -190,9 +209,7 @@ got=$(render --set muster.mcpServer.enabled=true --set muster.mcpServer.displayN
 if echo "$got" | grep -qF 'ui.giantswarm.io/display-name'; then
   fail "an empty muster.mcpServer.displayName renders the display name"
 fi
-if render --set muster.mcpServer.enabled=true --show-only templates/mcpserver.yaml | grep -q 'auth:'; then
-  fail "the MCPServer carries an auth block without oauth.enabled"
-fi
+render --set muster.mcpServer.enabled=true --show-only templates/mcpserver.yaml | grep -q '^ *type: oauth$' || fail "the MCPServer lacks its auth block"
 if render --show-only templates/mcpserver.yaml 2>/dev/null | grep -q 'kind: MCPServer'; then
   fail "the MCPServer renders while muster.mcpServer.enabled is false"
 fi
@@ -260,6 +277,17 @@ grep -A8 'kubernetes.io/metadata.name: monitoring$' <<<"$own" | grep -q '^ *app.
 if policy --set serviceMonitor.enabled=true --set-json 'serviceMonitor.scrapers=[{"namespace":"monitoring"}]' >/dev/null 2>&1; then
   fail "a scraper without matchLabels, a whole namespace, renders"
 fi
+# The exposition answers nothing without a token: the scrape presents the
+# chart's scrape token, which vm-manager reads from the same Secret.
+echo "$sm" | grep -q '^ *type: Bearer$' || fail "the ServiceMonitor scrapes without a token"
+echo "$sm" | grep -A2 '^ *credentials:$' | grep -q 'name: vmm-vm-manager-metrics$' || fail "the ServiceMonitor does not present the scrape token's Secret"
+args | grep -qx -- '--metrics-token-file=/etc/vm-manager/metrics/token' || fail "vm-manager does not read the scrape token"
+deployment | grep -A2 'name: metrics-token$' | grep -q 'secretName: vmm-vm-manager-metrics$' || fail "the scrape token's Secret is not mounted"
+token=$(render --show-only templates/metrics-secret.yaml | sed -n 's/^ *token: "\(.*\)"$/\1/p' | base64 -d)
+[[ $token =~ ^[A-Za-z0-9]{64}$ ]] || fail "the generated scrape token is not 64 alphanumerics: '$token'"
+if render --set metrics.enabled=false | grep -q 'metrics-token'; then
+  fail "metrics.enabled=false still renders the scrape token"
+fi
 
 # The helm.sh/chart label is a valid label value (at most 63 characters,
 # alphanumeric at both ends) for any chart version: the cut of a long dev
@@ -274,7 +302,7 @@ for v in 0.1.0 \
   0.22.1-dev.renovate-ubuntu-26-x.2026-09-22.14-54-24+h1a2b3c4 \
   0.22.1-dev.renovate-ubuntu-26-x.2026-09-22.14-54---.h1a2b3c4; do
   helm package "$CHART" --version "$v" -d "$pkg" >/dev/null
-  labels=$(helm template vmm "$pkg/vm-manager-$v.tgz" | sed -n 's/^ *helm\.sh\/chart: *//p' | sort -u)
+  labels=$(helm template vmm "$pkg/vm-manager-$v.tgz" "${DEX[@]}" | sed -n 's/^ *helm\.sh\/chart: *//p' | sort -u)
   [ -n "$labels" ] || fail "version $v renders no helm.sh/chart label"
   while IFS= read -r l; do
     [[ ${#l} -le 63 && $l =~ $label_re ]] || fail "version $v renders helm.sh/chart '$l', not a valid label value"
@@ -307,7 +335,8 @@ grep -q 'OTLP collector' <<<"$otlp_policy" && fail "an external collector gets a
 [ "$(grep -c 'cidr: 0.0.0.0/0' <<<"$otlp_policy")" = 1 ] || fail "an external collector opens a second 0.0.0.0/0"
 
 # The schema refuses a key the chart does not know.
-if helm template vmm "$CHART" --set bogus=1 >/dev/null 2>&1; then
+render >/dev/null || fail "the identity contract alone does not render"
+if render --set bogus=1 >/dev/null 2>&1; then
   fail "values.schema.json accepted an unknown key"
 fi
 

@@ -51,6 +51,7 @@ func postMCP(t *testing.T, url, sessionID, traceparent, body string) *http.Respo
 	if traceparent != "" {
 		req.Header.Set("traceparent", traceparent)
 	}
+	req.Header.Set("Authorization", "Bearer "+testBearer)
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = resp.Body.Close() })
@@ -78,7 +79,7 @@ func TestToolCallIsTracedAndJoinsTheCallersTrace(t *testing.T) {
 	mcpSrv.AddTool(mcp.NewTool("echo"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return mcp.NewToolResultText("ok"), nil
 	})
-	srv, err := New(Config{Addr: "127.0.0.1:0"}, svc, mcpSrv, nil)
+	srv, err := newServer(Config{Addr: "127.0.0.1:0"}, svc, mcpSrv, staticAuth{}, quiet())
 	require.NoError(t, err)
 	served := make(chan struct{}, 1)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

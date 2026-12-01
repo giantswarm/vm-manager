@@ -1,0 +1,77 @@
+suite: the exposition needs a token
+templates:
+  - templates/deployment.yaml
+  - templates/metrics-secret.yaml
+  - templates/servicemonitor.yaml
+set:
+  oauth.baseURL: https://manager.example.test
+  oauth.dex.issuerURL: https://dex.example.test
+  oauth.dex.clientID: manager
+  oauth.existingSecret: manager-oauth
+tests:
+  - it: hands vm-manager the scrape token
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --metrics-token-file=/etc/vm-manager/metrics/token
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: metrics-token
+            secret:
+              secretName: RELEASE-NAME-vm-manager-metrics
+              items:
+                - key: token
+                  path: token
+  - it: generates a scrape token of 64 characters
+    template: templates/metrics-secret.yaml
+    asserts:
+      - isKind:
+          of: Secret
+      - matchRegex:
+          path: data.token
+          pattern: ^[A-Za-z0-9+/]{86}==$
+  - it: scrapes with the scrape token
+    template: templates/servicemonitor.yaml
+    set:
+      serviceMonitor.enabled: true
+    asserts:
+      - equal:
+          path: spec.endpoints[0].authorization
+          value:
+            type: Bearer
+            credentials:
+              name: RELEASE-NAME-vm-manager-metrics
+              key: token
+  - it: takes an existing Secret instead
+    set:
+      serviceMonitor.enabled: true
+      metrics.existingSecret: scrape
+      metrics.existingSecretKey: bearer
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/metrics-secret.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --metrics-token-file=/etc/vm-manager/metrics/bearer
+        template: templates/deployment.yaml
+      - equal:
+          path: spec.endpoints[0].authorization.credentials
+          value:
+            name: scrape
+            key: bearer
+        template: templates/servicemonitor.yaml
+  - it: renders neither token nor flag without the exposition
+    set:
+      metrics.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/metrics-secret.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          any: true
+          content: --metrics-token-file
+        template: templates/deployment.yaml

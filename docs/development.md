@@ -91,7 +91,7 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
 
 - `cmd/` — cobra CLI: `serve` (every flag has an environment fallback named in
   its help text, `VM_MANAGER_*` plus the sibling-compatible `DEX_*`, `GOOGLE_*`,
-  `OAUTH_TRUSTED_AUDIENCES`, `SSO_ALLOW_PRIVATE_IPS`, `SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS`), `image golden` (records
+  `OAUTH_TRUSTED_AUDIENCES`, `SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS`; the identity provider is required), `image golden` (records
   golden PCRs from a VM's verified quote and the server's firmware build into the
   image's `policy.json`),
   `version`; `cmd/vm-agent` is the guest binary (`attest --stage=initrd|ready`,
@@ -198,9 +198,12 @@ level there (`systemd.unit-dropin.*` credentials, systemd-debug-generator(8)).
   user, and the QMP socket must be served by that user. `integration_test.go`
   boots real OVMF with swtpm and user networking, no image needed.
 - `internal/server` — the single HTTP listener (`/healthz`, `/readyz`,
-  `/metrics`, `/api/v1`, `/mcp`); with `--enable-oauth` the mcp-oauth resource
-  server (Dex or Google) in front of REST and MCP; probes and `/metrics` stay
-  open.
+  `/metrics`, `/api/v1`, `/mcp`) with the mcp-oauth resource server (Dex or
+  Google) in front of REST, MCP and `/metrics`, always; `/metrics` also takes
+  the scrape token (`--metrics-token-file`); only the probes are open.
+- `internal/testidp` — a test OpenID provider (discovery and JWKS over TLS on
+  a private address, id_tokens for `vm-manager-test`) for the tests, the e2e
+  suite and `hack/testidp`; never part of an installation.
 - `internal/storage` — volumes for VM disks: the systemd storage provider over
   varlink when a socket under `/run/systemd/io.systemd.StorageProvider/`
   answers `GetInfo`, plain files below `<state-dir>/volumes` otherwise
@@ -270,13 +273,23 @@ teardown errors to debug.
 
 ## Local loop
 
+vm-manager has no anonymous mode: a local server trusts an identity provider like
+any other. `hack/testidp` is a test OpenID provider for that: it serves discovery and
+its JWKS on a private address of this host (mcp-oauth never fetches a JWKS from
+loopback) and writes its CA, the serve flags and an id_token for its client into a
+directory:
+
 ```sh
 make build
-./vm-manager serve -v --listen 127.0.0.1:18080
+idp=$(mktemp -d)
+go run ./hack/testidp -dir "$idp" &                       # until killed
+./vm-manager serve -v --listen 127.0.0.1:18080 --oauth-base-url http://127.0.0.1:18080 $(cat "$idp/flags")
 
+T="Authorization: Bearer $(cat "$idp/token")"
 curl -s localhost:18080/healthz
-curl -s localhost:18080/api/v1/host | jq          # ready, missing, versions
-curl -s localhost:18080/api/v1/openapi.yaml
+curl -s -H "$T" localhost:18080/api/v1/host | jq          # ready, missing, versions
+curl -s -H "$T" localhost:18080/api/v1/openapi.yaml
+curl -s -o /dev/null -w '%{http_code}\n' localhost:18080/api/v1/host   # 401: no token
 ```
 
 The full loop with a guest, on a host where `GET /api/v1/host` says `ready`. A fresh
@@ -288,18 +301,19 @@ verifies a fresh VM against the values (the e2e suite's `TestMain` does the same
 ```sh
 make -C images                                            # images/build/giantswarm-vm-base_<v>.{efi,raw}, sysupdate/, policy.json
 ./vm-manager image golden giantswarm-vm-base --image-dir images/build
-./vm-manager serve -v --listen 127.0.0.1:18080 --state-dir /tmp/vmm --image-dir images/build
+./vm-manager serve -v --listen 127.0.0.1:18080 --state-dir /tmp/vmm --image-dir images/build \
+    --oauth-base-url http://127.0.0.1:18080 $(cat "$idp/flags")
 
 API=localhost:18080/api/v1
-curl -s $API/images | jq '.[] | {id, version, kubernetesVersions}'
-curl -s -X POST $API/networks -d '{"name":"lab","cidr":"192.168.130.0/24"}' | jq .gateway
-ID=$(curl -s -X POST $API/vms -d '{"name":"node-1","network":"lab","wait_for":"installed"}' | jq -r .id)
-curl -s $API/vms/$ID | jq '{state, ip, lastError}'       # booting -> attesting -> ready
-curl -s $API/vms/$ID/attestation | jq                     # initrd and ready quote, both verified
-curl -s "$API/vms/$ID/console?lines=40" | jq -r .console
-curl -s -X POST $API/vms/$ID/exec -d '{"command":["systemctl","is-system-running"]}' | jq .
-curl -s -X DELETE $API/vms/$ID -o /dev/null -w '%{http_code}\n'
-curl -s -X DELETE $API/networks/lab -o /dev/null -w '%{http_code}\n'
+curl -s -H "$T" $API/images | jq '.[] | {id, version, kubernetesVersions}'
+curl -s -H "$T" -X POST $API/networks -d '{"name":"lab","cidr":"192.168.130.0/24"}' | jq .gateway
+ID=$(curl -s -H "$T" -X POST $API/vms -d '{"name":"node-1","network":"lab","wait_for":"installed"}' | jq -r .id)
+curl -s -H "$T" $API/vms/$ID | jq '{state, ip, lastError}'       # booting -> attesting -> ready
+curl -s -H "$T" $API/vms/$ID/attestation | jq                     # initrd and ready quote, both verified
+curl -s -H "$T" "$API/vms/$ID/console?lines=40" | jq -r .console
+curl -s -H "$T" -X POST $API/vms/$ID/exec -d '{"command":["systemctl","is-system-running"]}' | jq .
+curl -s -H "$T" -X DELETE $API/vms/$ID -o /dev/null -w '%{http_code}\n'
+curl -s -H "$T" -X DELETE $API/networks/lab -o /dev/null -w '%{http_code}\n'
 ```
 
 `wait_for: ready` (the default) blocks until the guest sent `READY=1`;
@@ -312,14 +326,15 @@ The same operation as an MCP tool call over streamable HTTP (initialize, then
 
 ```sh
 MCP=localhost:18080/mcp
-H='-H content-type:application/json -H accept:application/json,text/event-stream'
-SID=$(curl -si $H -X POST $MCP -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}' | awk 'tolower($1)=="mcp-session-id:"{print $2}' | tr -d '\r')
-curl -s $H -H "mcp-session-id: $SID" -X POST $MCP -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-curl -s $H -H "mcp-session-id: $SID" -X POST $MCP -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-curl -s $H -H "mcp-session-id: $SID" -X POST $MCP -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_host"}}'
+H=(-H content-type:application/json -H accept:application/json,text/event-stream -H "$T")
+SID=$(curl -si "${H[@]}" -X POST $MCP -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}' | awk 'tolower($1)=="mcp-session-id:"{print $2}' | tr -d '\r')
+curl -s "${H[@]}" -H "mcp-session-id: $SID" -X POST $MCP -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+curl -s "${H[@]}" -H "mcp-session-id: $SID" -X POST $MCP -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+curl -s "${H[@]}" -H "mcp-session-id: $SID" -X POST $MCP -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_host"}}'
 ```
 
-With `mcp-debug` or any MCP client, point it at `http://127.0.0.1:18080/mcp`.
+With `mcp-debug` or any MCP client, point it at `http://127.0.0.1:18080/mcp` with the
+token as its bearer.
 
 ## Debugging a guest
 
@@ -363,16 +378,16 @@ With `mcp-debug` or any MCP client, point it at `http://127.0.0.1:18080/mcp`.
 ## OAuth against a lab Dex
 
 ```sh
-./vm-manager serve -v --listen 127.0.0.1:18080 --enable-oauth \
+./vm-manager serve -v --listen 127.0.0.1:18080 \
   --oauth-base-url http://localhost:18080 \
   --dex-issuer-url https://dex.lab.example/dex --dex-client-id agent-platform --dex-client-secret ... \
   --oauth-trusted-audiences agent-platform
 ```
 
-`/healthz`, `/readyz`, `/metrics` and the OAuth metadata stay public; `/api/v1` and `/mcp`
-require a bearer token: an id_token for a trusted audience (what muster forwards) or a
-token from this server's own OAuth flow. `vm-manager image golden --token` (or
-`VM_MANAGER_TOKEN`) talks to such a server.
+`/healthz`, `/readyz` and the OAuth endpoints stay public; `/api/v1`, `/mcp` and
+`/metrics` require a bearer token: an id_token for a trusted audience (what muster
+forwards) or a token from this server's own OAuth flow; `/metrics` also takes the scrape
+token of `--metrics-token-file`.
 
 ## CI
 

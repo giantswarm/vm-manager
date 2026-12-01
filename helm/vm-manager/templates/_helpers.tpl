@@ -144,7 +144,7 @@ Whether the chart renders its own OAuth Secret (no existing one named).
 */}}
 {{- define "vm-manager.oauthRendersSecret" -}}
 {{- $g := include "vm-manager.globalIdentity" . | fromJson -}}
-{{- if and .Values.oauth.enabled (not .Values.oauth.existingSecret) (not (dig "existingSecret" "" $g)) }}true{{ end }}
+{{- if and (not .Values.oauth.existingSecret) (not (dig "existingSecret" "" $g)) }}true{{ end }}
 {{- end }}
 
 {{/*
@@ -154,7 +154,19 @@ OAuth base URL: oauth.baseURL, else https://<fullname>.<global.domain>.
 {{- $domain := dig "domain" "" (.Values.global | default dict) -}}
 {{- $derived := "" -}}
 {{- if $domain }}{{ $derived = printf "https://%s.%s" (include "vm-manager.fullname" .) $domain }}{{ end -}}
-{{- required "oauth.baseURL is required when oauth.enabled (or set global.domain)" (.Values.oauth.baseURL | default $derived) }}
+{{- required "oauth.baseURL is required (or set global.domain): vm-manager is an OAuth resource server, there is no anonymous mode" (.Values.oauth.baseURL | default $derived) }}
+{{- end }}
+
+{{/*
+The scrape token's Secret: metrics.existingSecret, else the chart's own,
+whose token is generated once and kept across upgrades.
+*/}}
+{{- define "vm-manager.metricsTokenSecretName" -}}
+{{- .Values.metrics.existingSecret | default (printf "%s-metrics" (include "vm-manager.fullname" .)) }}
+{{- end }}
+
+{{- define "vm-manager.metricsTokenKey" -}}
+{{- if .Values.metrics.existingSecret }}{{ .Values.metrics.existingSecretKey | default "token" }}{{ else }}token{{ end }}
 {{- end }}
 
 {{/*
