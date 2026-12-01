@@ -194,7 +194,8 @@ func TestExpectedSysexts(t *testing.T) {
 func TestPolicyHelpers(t *testing.T) {
 	assert.Equal(t, PhaseInitrd, PhaseFor(imds.StageInitrd))
 	assert.Equal(t, PhaseReady, PhaseFor(imds.StageReady))
-	assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 11, 12}, RequiredPCRs(imds.StageInitrd))
+	assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13}, RequiredPCRs(imds.StageInitrd))
+	assert.Equal(t, []string{strings.Repeat("0", 64), SysextPCR()}, InitrdSysextPCRs(), "pcr 13 in the initrd: nothing, or the os-separator alone")
 	assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13}, RequiredPCRs(imds.StageReady))
 	assert.Equal(t, RequiredPCRs(imds.StageReady), Policy{LayerCertificates: []string{hexA}}.RequiredPCRs(imds.StageReady), "an image without pcr15 need not quote it")
 	measuring := Policy{PCR15: PCR15LayerCertificates}

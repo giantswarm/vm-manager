@@ -113,14 +113,19 @@ func TestImageEnroll(t *testing.T) {
 	cmd.SetOut(&out)
 	cmd.SetArgs([]string{vars, "--cert", certFile})
 	require.NoError(t, cmd.Execute())
-	assert.Contains(t, out.String(), `enrolled "CN=image" into db of `+vars)
+	assert.Contains(t, out.String(), `enrolled "CN=image" as the Secure Boot keys of `+vars)
 
 	data, err := os.ReadFile(vars) // #nosec G304 -- the test's temp file
 	require.NoError(t, err)
 	store, err := uefivars.Parse(data)
 	require.NoError(t, err)
-	_, ok := store.Get("db", uefivars.ImageSecurityDatabase)
-	assert.True(t, ok)
+	for _, k := range []struct {
+		name string
+		guid uefivars.GUID
+	}{{"PK", uefivars.GlobalVariable}, {"KEK", uefivars.GlobalVariable}, {"db", uefivars.ImageSecurityDatabase}} {
+		_, ok := store.Get(k.name, k.guid)
+		assert.True(t, ok, k.name)
+	}
 
 	cmd = newImageEnrollCmd()
 	cmd.SetOut(io.Discard)

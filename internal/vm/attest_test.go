@@ -66,9 +66,9 @@ func TestPolicyFor(t *testing.T) {
 	v := h.create("plain")
 	hexA, hexB := strings.Repeat("a", 64), strings.Repeat("b", 64)
 
-	_, err := h.svc.PolicyFor(h.ctx, v.ID)
-	assert.ErrorIs(t, err, attest.ErrNoPolicy, "the harness image has no policy")
-	assert.ErrorContains(t, err, "has no policy.json")
+	p, err := h.svc.PolicyFor(h.ctx, v.ID)
+	require.NoError(t, err)
+	assert.True(t, p.SecureBoot, "the harness image's policy")
 	_, err = h.svc.PolicyFor(h.ctx, "nope")
 	assert.ErrorIs(t, err, apierr.ErrNotFound)
 
@@ -76,7 +76,7 @@ func TestPolicyFor(t *testing.T) {
 		"pcr11":{"enter-initrd":"` + hexA + `","enter-initrd:leave-initrd:sysinit:ready":"` + hexB + `"},
 		"pcr13":{"1.32.0":"` + hexB + `"},
 		"golden":{"sha256":{"4":"` + hexA + `"}}}`)
-	p, err := h.svc.PolicyFor(h.ctx, v.ID)
+	p, err = h.svc.PolicyFor(h.ctx, v.ID)
 	require.NoError(t, err)
 	assert.Equal(t, hexA, p.PCR11[attest.PhaseInitrd])
 	assert.Equal(t, hexB, p.PCR11[attest.PhaseReady])
@@ -94,7 +94,7 @@ func TestPolicyFor(t *testing.T) {
 func TestPolicyForKernelCmdlineExtra(t *testing.T) {
 	h := newHarness(t)
 	hexA := strings.Repeat("a", 64)
-	h.restartWithPolicy(`{"pcr11":{"enter-initrd":"` + hexA + `","enter-initrd:leave-initrd:sysinit:ready":"` + hexA + `"}}`)
+	h.restartWithPolicy(`{"pcr11":{"enter-initrd":"` + hexA + `","enter-initrd:leave-initrd:sysinit:ready":"` + hexA + `"},"secure_boot":true}`)
 	v := h.create("cmdline")
 	extra := func() string {
 		t.Helper()
@@ -197,7 +197,7 @@ func TestLayerCertificatesServedAndRequired(t *testing.T) {
 	}
 	check()
 
-	h.restartWithPolicy(`{"pcr11":{"enter-initrd":"` + strings.Repeat("a", 64) + `","enter-initrd:leave-initrd:sysinit:ready":"` + strings.Repeat("b", 64) + `"},"pcr15":"layer-certificates"}`)
+	h.restartWithPolicy(`{"pcr11":{"enter-initrd":"` + strings.Repeat("a", 64) + `","enter-initrd:leave-initrd:sysinit:ready":"` + strings.Repeat("b", 64) + `"},"pcr15":"layer-certificates","secure_boot":true}`)
 	check()
 	p, err := h.svc.PolicyFor(h.ctx, v.ID)
 	require.NoError(t, err)

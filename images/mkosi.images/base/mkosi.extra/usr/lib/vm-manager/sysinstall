@@ -2,9 +2,14 @@
 # Wrapper around systemd-sysinstall run by vm-sysinstall.service.
 #
 # Reads the target block device from the vm.install-target credential and
-# forwards every firstboot.*, ssh.authorized_keys.root and system.machine_id
-# credential to the installed system (systemd-sysinstall encrypts them with
-# the TPM and places them next to the UKI on the target ESP).
+# installs onto it without credentials: systemd-sysinstall would seal them
+# with the TPM into the target ESP, where systemd-boot loads them into every
+# boot's initrd and measures the archive into PCR 12, and root on a node could
+# seal and add credentials of its own the same way. vm-manager passes the
+# installed system's credentials (system.machine_id, firstboot.hostname,
+# ssh.authorized_keys.root, vmm.notify_socket) over SMBIOS on every boot
+# instead, and the image carries its locale, keymap and timezone, so nothing
+# of the installer's is copied (--copy-*=no).
 set -euo pipefail
 shopt -s nullglob
 
@@ -101,10 +106,10 @@ args=(
         --variables=yes
         --reboot=no
         --kernel="$uki"
+        --copy-locale=no
+        --copy-keymap=no
+        --copy-timezone=no
 )
-for cred in "$creds"/firstboot.* "$creds"/ssh.authorized_keys.root "$creds"/system.machine_id; do
-        [[ -f "$cred" ]] && args+=(--load-credential="$(basename "$cred"):$cred")
-done
 
 echo "vm-sysinstall: installing $uki onto $target (${#args[@]} arguments)"
 systemd-sysinstall "$target" "${args[@]}"

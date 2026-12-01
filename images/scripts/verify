@@ -128,6 +128,29 @@ ok "vm-sysinstall.service enabled, systemd-sysinstall.service masked, sysupdate 
 cmp -s "$tmp/root/etc/systemd/import-pubring.pgp" "$keys/import-pubring.pgp" || fail "import-pubring.pgp differs from $keys"
 ok "/etc/systemd/import-pubring.pgp matches the dev key"
 
+# 5b. Secure Boot: the UKI and the boot loader bootctl installs onto the
+#     target ESP are signed with the image key, whose certificate vm-manager
+#     enrolls as PK, KEK and db; policy.json says so ("secure_boot"). The
+#     installed ESP carries no credentials and no pcrlock policy: the
+#     installer forwards none and the pcrlock notification is off, so PCR 12
+#     holds nothing vm-manager cannot predict.
+cert="$build/$name.crt"
+command -v sbverify >/dev/null || fail "sbverify (sbsigntools) is not installed: scripts/install-build-deps"
+sbverify --cert "$cert" "$uki" >/dev/null 2>&1 || fail "the UKI is not signed with $cert"
+extract /usr/lib/systemd/boot/efi
+loader="$tmp/root/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed"
+[[ -s "$loader" ]] || fail "no signed systemd-boot in the root (usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed) for bootctl to install"
+sbverify --cert "$cert" "$loader" >/dev/null 2>&1 || fail "systemd-bootx64.efi.signed is not signed with $cert"
+[[ "$(is_enabled systemd-sysupdate-notify-pcrlock.socket)" != enabled ]] || fail "systemd-sysupdate-notify-pcrlock.socket is enabled: pcrlock would write a credential into the ESP"
+sysinstall_script="$tmp/sysinstall"
+fsck.erofs --extract="$sysinstall_script" --no-preserve-owner --no-preserve-perms --path=/usr/lib/vm-manager/sysinstall "$rootfs" >/dev/null 2>&1 \
+        || fail "cannot extract /usr/lib/vm-manager/sysinstall from $rootfs"
+! /usr/bin/grep -q -- '--load-credential\|--set-credential' "$sysinstall_script" || fail "the installer forwards credentials to the target ESP"
+for flag in --copy-locale=no --copy-keymap=no --copy-timezone=no; do
+        /usr/bin/grep -q -- "$flag" "$sysinstall_script" || fail "the installer copies settings as credentials ($flag missing)"
+done
+ok "secure boot: the UKI and systemd-boot signed with $(openssl x509 -in "$cert" -noout -subject -nameopt sep_multiline | sed -n 's/^ *CN=//p'), no credentials or pcrlock policy on the installed ESP"
+
 # 5a. Every systemd tool the scripts in /usr/lib/vm-manager run is an
 #     executable in the image: /usr/lib/systemd/<tool> at that path, a bare
 #     systemd-<tool> in /usr/bin. systemd moves its helpers between the two
@@ -351,7 +374,9 @@ ok "sysupdate/base: SHA256SUMS.gpg verifies, $(/usr/bin/grep -c . "$sysupdate/SH
 
 # 8. policy.json. "pcr15": "layer-certificates" declares that the initrd
 #    measures the installation layer certificates into PCR 15, so vm-manager
-#    requires PCR 15 in the ready quote of this image. The golden PCR values
+#    requires PCR 15 in the ready quote of this image; "secure_boot" that the
+#    UKI and boot loader are signed with the image certificate (5b), so
+#    vm-manager boots the image's VMs with Secure Boot on. The golden PCR values
 #    `vm-manager image golden` recorded into an existing policy.json for this
 #    image version survive a re-run with the firmware build they belong to, as
 #    do the sysexts entries scripts/verify-sysext adds per sysext version.
@@ -367,6 +392,7 @@ out = {
     "partitions": parts,
     "pcr11": {e["phase"]: e["hash"] for e in json.load(open(pcr11))["sha256"]},
     "pcr15": "layer-certificates",
+    "secure_boot": True,
 }
 try:
     prev = json.load(open(policy))

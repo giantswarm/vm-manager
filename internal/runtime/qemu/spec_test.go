@@ -34,8 +34,9 @@ func installSpec() Spec {
 		},
 		VsockCID:  4001,
 		TPMSocket: "/run/vm-manager/vm-1/swtpm.sock",
-		OVMFCode:  "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+		OVMFCode:  DefaultOVMFCode,
 		OVMFVars:  "/var/lib/vm-manager/vms/vm-1/OVMF_VARS.fd",
+		UEFIDB:    "/var/lib/vm-manager/vms/vm-1/uefi-db.crt",
 		SerialLog: "/var/lib/vm-manager/vms/vm-1/serial.log",
 		QMPSocket: "/run/vm-manager/vm-1/qmp.sock",
 		NoReboot:  true,
@@ -68,7 +69,7 @@ func TestCommand(t *testing.T) {
 			spec: installSpec(),
 			want: []string{
 				"-name", "guest=vm-1",
-				"-machine", "q35",
+				"-machine", "q35,smm=on",
 				"-accel", "kvm",
 				"-cpu", "host",
 				"-smp", "2",
@@ -78,8 +79,9 @@ func TestCommand(t *testing.T) {
 				"-display", "none",
 				"-serial", "file:/var/lib/vm-manager/vms/vm-1/serial.log",
 				"-qmp", "unix:/run/vm-manager/vm-1/qmp.sock,server=on,wait=off",
-				"-drive", "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+				"-drive", "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/vm-manager/firmware/OVMF_CODE.fd",
 				"-drive", "if=pflash,format=raw,unit=1,file=/var/lib/vm-manager/vms/vm-1/OVMF_VARS.fd",
+				"-global", "driver=cfi.pflash01,property=secure,value=on",
 				"-kernel", "/var/lib/vm-manager/images/base_1.efi",
 				"-drive", "if=none,id=installer,format=raw,file=/var/lib/vm-manager/images/base_1.raw,readonly=on",
 				"-device", "virtio-blk-pci,drive=installer,serial=installer",
@@ -105,7 +107,7 @@ func TestCommand(t *testing.T) {
 			spec: bootSpec(),
 			want: []string{
 				"-name", "guest=vm-1",
-				"-machine", "q35",
+				"-machine", "q35,smm=on",
 				"-accel", "kvm",
 				"-cpu", "host",
 				"-smp", "2",
@@ -115,8 +117,9 @@ func TestCommand(t *testing.T) {
 				"-display", "none",
 				"-serial", "file:/var/lib/vm-manager/vms/vm-1/serial.log",
 				"-qmp", "unix:/run/vm-manager/vm-1/qmp.sock,server=on,wait=off",
-				"-drive", "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+				"-drive", "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/vm-manager/firmware/OVMF_CODE.fd",
 				"-drive", "if=pflash,format=raw,unit=1,file=/var/lib/vm-manager/vms/vm-1/OVMF_VARS.fd",
+				"-global", "driver=cfi.pflash01,property=secure,value=on",
 				"-drive", "if=none,id=target,format=raw,file=/var/lib/vm-manager/volumes/vm-1.raw,discard=unmap",
 				"-device", "virtio-blk-pci,drive=target,serial=target,bootindex=0",
 				"-drive", "if=none,id=data0,format=qcow2,file=/var/lib/vm-manager/volumes/vm-1-data.qcow2,discard=unmap",
@@ -225,6 +228,7 @@ func TestCommandErrors(t *testing.T) {
 		{name: "credential colon", mutate: func(s *Spec) { s.Credentials["a:b"] = "x" }, want: "without / : ="},
 		{name: "credential non-ascii", mutate: func(s *Spec) { s.Credentials["nämé"] = "x" }, want: "printable ASCII"},
 		{name: "cmdline extra multiline", mutate: func(s *Spec) { s.KernelCmdlineExtra = "a\nb" }, want: "single line"},
+		{name: "no image certificate", mutate: func(s *Spec) { s.UEFIDB = "" }, want: "every VM boots with Secure Boot"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

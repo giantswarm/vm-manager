@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/giantswarm/vm-manager/internal/apierr"
+	"github.com/giantswarm/vm-manager/internal/attest"
 	"github.com/giantswarm/vm-manager/internal/images"
 	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
@@ -128,6 +129,9 @@ func (s *Service) resolveImage(spec *Spec) (images.Image, error) {
 		return img, fmt.Errorf("%w: image %q: %v", apierr.ErrInvalid, spec.Image, err)
 	}
 	spec.Image = img.Ref()
+	if err := secureBootSigned(img); err != nil {
+		return img, fmt.Errorf("%w: image %s: %v", apierr.ErrInvalid, img.Ref(), err)
+	}
 	switch {
 	case spec.KubernetesVersion == "" && len(img.KubernetesVersions) > 0:
 		spec.KubernetesVersion = img.KubernetesVersions[0]
@@ -146,6 +150,27 @@ func (s *Service) resolveImage(spec *Spec) (images.Image, error) {
 			apierr.ErrInvalid, spec.CNIVersion, img.Ref(), strings.Join(img.CNIVersions, ", "))
 	}
 	return img, nil
+}
+
+// secureBootSigned says why no VM boots from img, nil when one can: every
+// VM boots with Secure Boot, the image's certificate enrolled as PK, KEK and
+// db, so the image needs a certificate and a policy saying its boot loader
+// and UKI are signed with it (images/README.md, Secure Boot).
+func secureBootSigned(img images.Image) error {
+	if img.Certificate == "" {
+		return errors.New("it has no certificate to enroll for Secure Boot, which every VM boots with")
+	}
+	if len(img.Policy) == 0 {
+		return errors.New("it has no policy saying it is signed for Secure Boot, which every VM boots with")
+	}
+	p, err := attest.ParsePolicy(img.Policy)
+	if err != nil {
+		return fmt.Errorf("its policy, which must say it is signed for Secure Boot: %w", err)
+	}
+	if !p.SecureBoot {
+		return errors.New("it does not sign its boot loader and UKI for Secure Boot (no secure_boot in its policy), which every VM boots with: use a current guest image")
+	}
+	return nil
 }
 
 // allocate reserves the id, CID and directory and writes the first record.
@@ -314,16 +339,13 @@ func (s *Service) provision(ctx context.Context, e *entry, img images.Image, nw 
 
 // keepCertificate copies the image's signing certificate into the VM's
 // directory: every start of the VM's QEMU writes it into the UEFI variable
-// store as db (qemu.Spec.UEFIDB), where the guest kernel takes it onto its
+// store as PK, KEK and db (qemu.Spec.UEFIDB). The firmware runs only the
+// boot loader and UKI it signed, and the guest kernel takes db onto its
 // platform keyring and checks the image's dm-verity root hash signatures and
-// its IPE policy against it; an image with an IPE policy does not boot
-// without it (images/README.md, IPE). The copy keeps the VM on the image it
-// was installed from, whatever image the catalog offers later. An image
-// without a certificate leaves db alone.
+// its IPE policy against it (images/README.md, IPE). The copy keeps the VM
+// on the image it was installed from, whatever image the catalog offers
+// later. Create refused an image without one (secureBootSigned).
 func (s *Service) keepCertificate(e *entry, img images.Image) error {
-	if img.Certificate == "" {
-		return nil
-	}
 	data, err := os.ReadFile(img.Certificate) // #nosec G304 -- a certificate of the image directory
 	if err != nil {
 		return fmt.Errorf("image %s certificate: %w", img.Ref(), err)
@@ -338,10 +360,11 @@ func (s *Service) keepCertificate(e *entry, img images.Image) error {
 	}
 	s.mu.Lock()
 	e.rec.Paths.UEFIDB = path
+	e.rec.SecureBoot = true
 	s.save(e)
 	s.mu.Unlock()
 	for _, c := range certs {
-		s.log.Info("image certificate kept for the VM's UEFI db", "id", e.rec.ID, "image", img.Ref(), "subject", c.Subject.String(), "sha256", certFingerprint(c))
+		s.log.Info("image certificate kept for the VM's Secure Boot keys", "id", e.rec.ID, "image", img.Ref(), "subject", c.Subject.String(), "sha256", certFingerprint(c))
 	}
 	return nil
 }
@@ -395,6 +418,9 @@ func (s *Service) teardown(ctx context.Context, e *entry) {
 // again when QEMU does not start; the caller owns the returned process.
 func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, img images.Image) (*process, error) {
 	rec := s.snapshot(e)
+	if !rec.SecureBoot {
+		return nil, fmt.Errorf("%w: vm %s was installed from image %s, which is not signed for Secure Boot; every VM boots with Secure Boot now: delete it and create it again from a current guest image", apierr.ErrInvalid, rec.ID, rec.Image)
+	}
 	nw, err := s.opts.Networks.Get(rec.Network)
 	if err != nil {
 		return nil, fmt.Errorf("network %q: %w", rec.Network, err)
@@ -527,9 +553,8 @@ func (s *Service) qemuSpec(rec *VM, phase qemu.Phase, img images.Image, netSocke
 			spec.KernelCmdlineExtra = firstBootCmdline
 		}
 		// A guest's reboot ends QEMU, and onExit starts it again: a reset of
-		// the same process would boot from the variable store as the guest
-		// left it, which setup mode lets it write (db included), instead of
-		// the one Spec.UEFIDB restores before every start.
+		// the same process would boot from the variable store as the last
+		// boot left it, not the one Spec.UEFIDB restores before every start.
 		spec.NoReboot = true
 	}
 	return spec

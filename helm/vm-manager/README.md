@@ -49,8 +49,6 @@ chart installs it as `components.vm-manager`.
 | vm.installTimeout | string | `"5m"` | Installer boot ceiling, then `failed`. |
 | vm.bootTimeout | string | `"4m"` | Ceiling of an installed boot: without a verified ready-stage attestation quote by then the VM is killed and `failed`; attested without `READY=1` it is `running`. Raise it when user-data runs `kubeadm init` with image pulls. |
 | vm.stopTimeout | string | `"30s"` | Graceful power-down before SIGKILL, also on shutdown. |
-| vm.ovmf.code | string | `""` | OVMF firmware code image and variable store template; empty probes the known locations (the image ships Ubuntu's under /usr/share/OVMF). |
-| vm.ovmf.vars | string | `""` |  |
 | metrics.enabled | bool | `true` | Serve the Prometheus exposition at GET /metrics, outside the OAuth guard like /healthz. |
 | metrics.guestSeriesLimit | int | `1000` | Series kept per VM from one systemd-report upload, 1 to 1000: the guests' series are tenant data, so the limit can be lowered, never raised. |
 | mcp.path | string | `"/mcp"` | MCP endpoint path (the REST API is always served). |

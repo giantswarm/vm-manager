@@ -125,12 +125,15 @@ the progress; `installed`, `attested` or `ready` block for that milestone, bound
 `--install-timeout` (5 m) and `--boot-timeout` (4 m). Inside the guest, an installed boot
 does the following in order:
 
-1. **Firmware and boot loader.** OVMF measures itself, the option ROMs and the SMBIOS
-   tables; systemd-boot and the UKI are measured into PCR 4, the UKI's sections and phase
-   transitions into PCR 11, the command-line addition and credentials into PCR 12.
-2. **Credentials.** The vTPM-sealed credentials `systemd-sysinstall` placed next to the UKI
-   (`firstboot.hostname`, `ssh.authorized_keys.root`, `system.machine_id`,
-   `vmm.notify_socket`) come back on every boot; SMBIOS type 1 carries
+1. **Firmware and boot loader.** vm-manager's own OVMF (`firmware/README.md`), with SMM
+   and the image's certificate enrolled as PK, KEK and db, runs only the signed
+   systemd-boot and UKI; it measures
+   itself, the option ROMs and the SMBIOS tables; systemd-boot and the UKI are measured
+   into PCR 4, the UKI's sections and phase transitions into PCR 11, the command-line
+   addition into PCR 12.
+2. **Credentials.** vm-manager passes `firstboot.hostname`, `ssh.authorized_keys.root`,
+   `system.machine_id` and `vmm.notify_socket` as SMBIOS type 11 credentials on every
+   boot; the installer seals none onto the ESP. SMBIOS type 1 carries
    `manufacturer=GiantSwarm`, which the image's hwdb record keys the IMDS on.
 3. **IMDS in the initrd.** `systemd-imds-early-network.service` brings up DHCP on the
    virtual network, `systemd-imds-import.service` turns `/hostname` and `/public-keys/0`
@@ -140,7 +143,7 @@ does the following in order:
    `/root` and `/opt` as bind mounts from var, before `initrd-root-fs.target`. The root
    stays the read-only erofs.
 5. **Attestation, initrd stage.** `vm-agent attest --stage=initrd` posts a quote of PCRs
-   0-7, 11 (phase path `enter-initrd`) and 12 with both event logs. A verified quote releases
+   0-7, 11 (phase path `enter-initrd`), 12 and 13 with both event logs. A verified quote releases
    `/user-data`; until then it answers 503.
 6. **Ignition** (first installed boot only: vm-manager adds `ignition.firstboot` through the
    stub's `kernel-cmdline-extra` SMBIOS string) fetches `/user-data` and applies CAPI's
@@ -241,7 +244,8 @@ PCR digest matches the PCR values sent, and then the values:
 |---|---|---|
 | 11 | `policy.json` `pcr11[<phase path>]` | the exact UKI (kernel, initrd, command line) and its boot phase |
 | 0, 2, 3, 4, 6, 7 | `policy.json` `golden.sha256` | firmware code, option ROMs, boot loader and UKI, Secure Boot policy |
-| 12 | replay of `event_log` (systemd-boot's and systemd-stub's events) and then `userspace_log` (the initrd's `os-separator`), every event bound to what it claims: a command line's digest is that of its UTF-16 text, a credential archive is accepted by its description at most once per kind (systemd-boot's entry credentials, systemd-stub's per-UKI and global credentials), add-ons, UKI profiles and configuration extensions are rejected; the command lines must be exactly the one vm-manager passed through `io.systemd.stub.kernel-cmdline-extra` (`ignition.firstboot` on the first installed boot) or none | the kernel command line: a loader entry's `options` or any other command line that replaced or extended the UKI's own fails the boot's attestation |
+| 12 | replay of `event_log` (systemd-boot's and systemd-stub's events) and then `userspace_log` (the initrd's `os-separator`), every event bound to what it claims: a command line's digest is that of its UTF-16 text; archives of credentials or configuration extensions from the ESP, add-ons and UKI profiles are rejected; the command lines must be exactly the one vm-manager passed through `io.systemd.stub.kernel-cmdline-extra` (`ignition.firstboot` on a boot that runs Ignition) or none | the kernel command line and the ESP: a loader entry's `options` (measured by systemd-boot even where Secure Boot makes the stub ignore them) or a credential added on the ESP fails the boot's attestation |
+| 13 (initrd stage) | zero or the os-separator alone | nothing extended the initrd: an extension image added on the ESP fails the quote that releases user-data |
 | 13 (ready stage) | computed from `policy.json` `sysexts` for the VM's Kubernetes and CNI versions, the os-separator alone for a VM without Kubernetes; never golden | the exact Kubernetes and CNI sysexts, or none |
 | 15 (ready stage; required when `policy.json` has `"pcr15": "layer-certificates"`, which every image of this repository sets) | replay of `userspace_log`, every record bound to its word (sha256 of a `machine-id:`, `file-system:` or `layer-certificate:` word, anything else rejected); its `layer-certificate:<sha256>` words against the VM's `layer_certificates`, in order | the installation layer certificates the initrd enrolled, exactly those served |
 | 1, 5 | recorded, not compared | SMBIOS tables with per-VM credentials, the boot entry, the GPT with per-install UUIDs |
@@ -264,15 +268,11 @@ before user-data is released. `start_vm` boots the VM again and judges that boot
 Caveats. PCR 1 and 5 cannot be pinned across VMs, because EDK2 measures the SMBIOS tables
 (which carry vm-manager's per-VM credential strings) and the boot entry with the ESP's
 partition GUID into PCR 1, and PCR 5 holds the installed disk's GPT; both stay in every
-quote for forensics. In PCR 12, the credential archives the installed system loads from
-the ESP (the credentials `systemd-sysinstall` sealed next to the entry, the policy
-`systemd-pcrlock` keeps in `/loader/credentials/`) are TPM-sealed per install, so
-vm-manager cannot predict them; the verifier accepts them by their event description,
-which is not bound to their digest. A boot whose initrd an attacker controls could
-therefore relabel its command-line events as credential archives in the log it posts;
-the event log of an honest initrd cannot hide a command line. The integrity story rests on
-PCRs 0, 4, 7, 11, 12 and 13, and on the verity signature and `SHA256SUMS.gpg` for the
-content itself.
+quote for forensics. The ESP is writable for root on a node, so the verifier judges what
+the boot took from it: the command line and the archives in PCR 12, an extension image in
+PCR 13 at the initrd stage; with Secure Boot on, a loader entry's command line does not take
+effect either. The integrity story rests on PCRs 0, 4, 7 (Secure Boot with the image's keys),
+11, 12 and 13, and on the verity signature and `SHA256SUMS.gpg` for the content itself.
 
 Released golden values. The release pipeline records the golden values of every
 release before it pushes and signs the guest image artifact (which `vm-manager image
@@ -292,19 +292,22 @@ the verifier rejects every quote of it: record them the same way, `vm-manager im
 for a container image. The reference boot is checked as every boot is but for the golden
 comparison, gets no user-data, and runs in the command's own process: `serve` has no mode
 that accepts a PCR without a golden value. A boot on other firmware is then refused;
-`e2e/attestation_test.go` proves it with a second OVMF build (`golden mismatch` on PCR 0
-and 7, the VM killed before user-data is released).
+`e2e/attestation_test.go` proves it with a distribution's OVMF build (`golden mismatch` on
+PCR 0, the VM killed before user-data is released).
 
 What invalidates golden values. They belong to one image and one firmware build. A new
 image changes PCR 4 (boot loader and UKI), and PCR 13 with its Kubernetes sysext; a new
-OVMF build changes PCR 0, which measures the firmware, and PCR 7 when its variable store
-template changes. In the container image the firmware is Ubuntu's `ovmf-generic`, pinned
-in the `Dockerfile`: a new build arrives as a pull request and release note of its own
-(`update OVMF to <version>, re-record golden PCRs`), whose release records the values for
-it, and no other release changes it. On a host install it is the host's package, which a
-system update replaces. `get_host` reports the build VMs boot with (`firmware`: the
-SHA-256 of `ovmfCode`, the dpkg package and version) and `serve` logs it at start, with a
-warning per image whose `golden_firmware` names another build. Values recorded under
+firmware build changes PCR 0, which measures the firmware, and PCR 7 when its variable
+store template changes. Every VM boots the OVMF of the Giant Swarm EDK2 line, a
+reproducible build with SMM, Secure Boot and TPM 2.0 that the `Dockerfile` pins by tag and
+digest (`firmware/README.md`); the container image ships it under
+`/usr/share/vm-manager/firmware`, and `make firmware` fetches the same files on a host. Its
+PCR 0 is the same for every VM size and every boot of a VM. A new release of the line
+arrives as a pull request and release note of its own (`update OVMF firmware to <version>,
+re-record golden PCRs`), whose release records the values for it, and no other release
+changes it. `get_host` reports the build VMs boot with (`firmware`: the SHA-256 of
+`ovmfCode` and the line's release its `firmware.json` names) and `serve` logs it at start,
+with a warning per image whose `golden_firmware` names another build. Values recorded under
 another build fail every quote with `golden mismatch: pcr 0`, and the verdict says which
 build they were recorded for and which one boots; when the build is the recorded one, it
 says so, and the boot itself differs.
@@ -429,7 +432,7 @@ Every flag has an environment fallback named in `vm-manager serve --help`; flags
 | `--install-timeout` | `VM_MANAGER_INSTALL_TIMEOUT` | `5m` | installer boot ceiling, then `failed` |
 | `--boot-timeout` | `VM_MANAGER_BOOT_TIMEOUT` | `4m` | ceiling of an installed boot: without a verified ready-stage quote by then it is killed and the VM `failed`, attested without `READY=1` it is `running`; raise it when user-data runs `kubeadm init` with image pulls |
 | `--stop-timeout` | `VM_MANAGER_STOP_TIMEOUT` | `30s` | graceful power-down before SIGKILL, also on shutdown |
-| `--ovmf-code`, `--ovmf-vars` | `VM_MANAGER_OVMF_CODE`, `VM_MANAGER_OVMF_VARS` | first pair found: `/usr/share/edk2/x64/OVMF_CODE.4m.fd`, `/usr/share/OVMF/OVMF_CODE_4M.fd`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd` | firmware code image and variable store template (copied per VM) |
+| `--ovmf-code`, `--ovmf-vars` | `VM_MANAGER_OVMF_CODE`, `VM_MANAGER_OVMF_VARS` | `/usr/share/vm-manager/firmware/OVMF_CODE.fd`, `OVMF_VARS.fd` | code image and variable store template (copied per VM) of vm-manager's own firmware (`firmware/README.md`; `make firmware` fetches it into `firmware/build`). Every VM boots it with SMM and Secure Boot, the image certificate enrolled as PK, KEK and db |
 | `--notify-port` | `VM_MANAGER_NOTIFY_PORT` | `0` (kernel picks) | vsock port for the guests' `READY=1` |
 | `--metrics-enabled`, `--metrics-guest-series-limit` | `VM_MANAGER_METRICS_ENABLED`, `VM_MANAGER_METRICS_GUEST_SERIES_LIMIT` | `true`, `1000` (also the maximum) | see [Metrics](#metrics) |
 | `--enable-oauth`, `--oauth-base-url`, `--oauth-provider`, `--oauth-trusted-audiences`, `--sso-allow-private-ip-jwks-hosts`, `--allow-public-client-registration` | `VM_MANAGER_OAUTH_ENABLED`, `VM_MANAGER_OAUTH_BASE_URL`, `VM_MANAGER_OAUTH_PROVIDER`, `OAUTH_TRUSTED_AUDIENCES`, `SSO_ALLOW_PRIVATE_IP_JWKS_HOSTS`, `VM_MANAGER_OAUTH_ALLOW_PUBLIC_REGISTRATION` | off, —, `dex`, —, —, `false` | see [Identity](#identity) |
@@ -519,6 +522,6 @@ multi-version publishing of the Kubernetes sysext directory.
 Follow-ups outside the prototype, in the order they are likely to matter: the CAPI
 infrastructure provider or cluster-manager glue that maps Machines to `create_vm`; a PCR 12
 prediction so the command-line addition is covered by the policy; EK-certified attestation
-keys and Secure Boot; a tap/bridge network backend; the host-side pre-install fast path
+keys; a tap/bridge network backend; the host-side pre-install fast path
 (`systemd-repart` from the same definitions, skipping the installer boot); a multi
 control plane endpoint (kube-vip on a reserved network address).

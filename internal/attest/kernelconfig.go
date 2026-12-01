@@ -18,25 +18,28 @@ import (
 
 // PCRKernelConfig is PCR 12, systemd's kernel-config PCR: systemd-boot and
 // systemd-stub measure every kernel command line they pass and the
-// credential archives they load from the ESP into it, the initrd's
-// systemd-pcrosseparator.service OSSeparator. Quoted at both stages; its
-// value is not golden, the verifier replays the firmware and userspace logs
-// against it (systemd's docs/TPM2_PCR_MEASUREMENTS.md).
+// credential and configuration extension archives they load from the ESP
+// into it, the initrd's systemd-pcrosseparator.service OSSeparator. Quoted
+// at both stages; its value is not golden, the verifier replays the firmware
+// and userspace logs against it (systemd's docs/TPM2_PCR_MEASUREMENTS.md).
 const PCRKernelConfig = 12
 
-// credentialArchives are the descriptions of the EV_IPL events of PCR 12
-// whose digest covers a cpio archive of credential files from the ESP:
-// systemd-boot's archive of a Type #1 entry's `extra` credentials, and
-// systemd-stub's of `<uki>.efi.extra.d/` and `/loader/credentials/`. The
-// files are TPM-sealed in the guest, so neither their content nor the
-// archive is something vm-manager can predict, and the description is not
-// bound to the digest; at most one archive of each kind is accepted.
-var credentialArchives = []string{"Entry credentials initrd", "Credentials initrd", "Global credentials initrd"}
-
-// confextArchives are the descriptions of the configuration extension
-// archives systemd-boot and systemd-stub load from the ESP and measure into
-// PCR 12; no boot vm-manager starts has one.
-var confextArchives = []string{"Entry configuration extension initrd", "Configuration extension initrd", "Global configuration extension initrd"}
+// espArchives are the descriptions of the EV_IPL events of PCR 12 whose
+// digest covers a cpio archive of files from the ESP, by kind: systemd-boot's
+// archives of a Type #1 entry's `extra` files, systemd-stub's of
+// `<uki>.efi.extra.d/` and `/loader/credentials/` or `/loader/extensions/`.
+// An installed system of this repository's images keeps none there
+// (vm-manager passes its credentials over SMBIOS on every boot), so every
+// one is rejected: what an archive holds is not something the host can
+// predict, and its description is not bound to its digest.
+var espArchives = map[string]string{
+	"Entry credentials initrd":              "credential",
+	"Credentials initrd":                    "credential",
+	"Global credentials initrd":             "credential",
+	"Entry configuration extension initrd":  "configuration extension",
+	"Configuration extension initrd":        "configuration extension",
+	"Global configuration extension initrd": "configuration extension",
+}
 
 // eventTags names the EV_EVENT_TAG tags systemd-boot and systemd-stub log
 // into PCR 12 (src/fundamental/tpm2-pcr.h); none of them is part of a boot
@@ -57,8 +60,6 @@ type kernelConfig struct {
 	// commandLines are the kernel command lines systemd-boot and
 	// systemd-stub measured, in order; each one bound to its digest.
 	commandLines []string
-	// archives are the descriptions of the credential archives measured.
-	archives []string
 }
 
 // replayKernelConfig replays the PCR 12 events of the firmware event log
@@ -70,10 +71,9 @@ type kernelConfig struct {
 //
 // Every event is bound to what it claims before its digest is replayed: an
 // EV_IPL event is a command line whose sha256 digest is that of its UTF-16
-// description, unless it names a credential archive (credentialArchives);
-// a userspace record is a systemd string record of OSSeparator. A tagged
-// event, any other event type or record, and a second archive of one kind
-// reject the logs.
+// description; a userspace record is a systemd string record of
+// OSSeparator. An archive of files from the ESP (espArchives), a tagged
+// event and any other event type or record reject the logs.
 func replayKernelConfig(firmwareLog, userspaceLog, quoted []byte) (kernelConfig, error) {
 	var kc kernelConfig
 	pcr := make([]byte, sha256.Size)
@@ -140,15 +140,8 @@ func (kc *kernelConfig) add(ev tpmquote.Event) ([]byte, error) {
 		if !ok {
 			return nil, errors.New("an EV_IPL event whose data is not a NUL-terminated UTF-16 string")
 		}
-		if slices.Contains(confextArchives, text) {
-			return nil, fmt.Errorf("a configuration extension archive (%q), which no boot vm-manager starts loads", text)
-		}
-		if slices.Contains(credentialArchives, text) {
-			if slices.Contains(kc.archives, text) {
-				return nil, fmt.Errorf("a second %q", text)
-			}
-			kc.archives = append(kc.archives, text)
-			return digest, nil
+		if kind, ok := espArchives[text]; ok {
+			return nil, fmt.Errorf("a %s archive loaded from the ESP (%q), which no boot vm-manager starts has", kind, text)
 		}
 		if sum := sha256.Sum256(ev.Data); !bytes.Equal(sum[:], digest) {
 			return nil, fmt.Errorf("its sha256 digest is not the digest of the command line %s", quoteCommandLine(text))
@@ -207,21 +200,10 @@ func (kc kernelConfig) check(extra string) error {
 
 // summary describes a verified PCR 12 for the verdict.
 func (kc kernelConfig) summary() string {
-	var parts []string
-	if len(kc.commandLines) > 0 {
-		parts = append(parts, "command line "+quoteCommandLine(kc.commandLines[0]))
-	}
-	switch n := len(kc.archives); n {
-	case 0:
-	case 1:
-		parts = append(parts, "1 credential archive")
-	default:
-		parts = append(parts, fmt.Sprintf("%d credential archives", n))
-	}
-	if len(parts) == 0 {
+	if len(kc.commandLines) == 0 {
 		return "pcr 12 no command line"
 	}
-	return "pcr 12 " + strings.Join(parts, " and ")
+	return "pcr 12 command line " + quoteCommandLine(kc.commandLines[0])
 }
 
 // stubCommandLine is s as systemd-stub measures an SMBIOS command line
@@ -262,4 +244,28 @@ func quoteCommandLine(s string) string {
 	}
 	head, tail := maxCommandLineInMessage/4, maxCommandLineInMessage*3/4
 	return strconv.Quote(s[:head]) + "..." + strconv.Quote(s[len(s)-tail:])
+}
+
+// loggedSysexts names the PCR 13 events of a firmware event log for a
+// rejection: the extension image archives systemd-boot and systemd-stub
+// claim to have loaded. The log is the guest's word, so the names explain a
+// rejection and never decide one.
+func loggedSysexts(firmwareLog []byte) string {
+	events, err := tpmquote.ParseEventLog(firmwareLog)
+	if err != nil {
+		return ""
+	}
+	var names []string
+	for _, ev := range events {
+		if ev.PCR != PCRSysext || ev.Type != tpmquote.EventIPL {
+			continue
+		}
+		if text, ok := utf16String(ev.Data); ok {
+			names = append(names, strconv.Quote(text))
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return " (the firmware event log names " + strings.Join(names, ", ") + ")"
 }

@@ -33,37 +33,20 @@ func (f fakeRunner) Output(_ context.Context, name string, args ...string) (stri
 	return out, nil
 }
 
-// with is f plus the entries of more.
-func (f fakeRunner) with(more fakeRunner) fakeRunner {
-	out := fakeRunner{}
-	for k, v := range f {
-		out[k] = v
-	}
-	for k, v := range more {
-		out[k] = v
-	}
-	return out
-}
-
 var allTools = fakeRunner{
 	QEMUBinary:  "QEMU emulator version 11.1.1\nCopyright (c) 2003-2025 Fabrice Bellard and the QEMU Project developers\n",
 	SwtpmBinary: "TPM emulator version 0.10.2, Copyright (c) 2014-2022 IBM Corp. and others\n",
 	"systemctl": "systemd 261 (261.3-1-arch)\n+PAM +AUDIT -SELINUX\n",
 }
 
-// Firmware locations of the fixtures: Arch's, and Ubuntu's with the Secure
-// Boot build next to it, as ovmf-generic ships them.
+// Firmware of the fixtures: vm-manager's own build where the container
+// image ships it, its manifest next to it, and a local build without one.
 const (
-	archOVMF          = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
-	ubuntuOVMF        = "/usr/share/OVMF/OVMF_CODE_4M.fd"
-	ubuntuSecbootOVMF = "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
+	ovmfCode   = "/usr/share/vm-manager/firmware/OVMF_CODE.fd"
+	ovmfLocal  = "/home/dev/vm-manager/firmware/build/OVMF_CODE.fd"
+	manifest   = "/usr/share/vm-manager/firmware/" + FirmwareManifest
+	manifestV1 = `{"source":"https://github.com/giantswarm/edk2","artifact":"gsoci.azurecr.io/giantswarm/edk2-ovmf:edk2-stable202611-gs.5@sha256:22ca05b34bf0622b6bffe3557eebf5d04cb4ac2200212a5c3638f94771af0db6","version":"edk2-stable202611-gs.5","revision":"68ffd48a9f54a01175fa43c6345a8437c8372a9a","upstream":"edk2-stable202611"}`
 )
-
-// dpkgOVMF answers the two dpkg-query questions for ubuntuOVMF.
-var dpkgOVMF = fakeRunner{
-	DpkgQuery + " --search": "ovmf-generic: " + ubuntuOVMF + "\n",
-	DpkgQuery + " --show":   "2025.11-3ubuntu7.2",
-}
 
 func digest(content string) string {
 	sum := sha256.Sum256([]byte(content))
@@ -87,12 +70,12 @@ func fixture(t *testing.T, files map[string]string) string {
 func fullHost(t *testing.T) string {
 	t.Helper()
 	return fixture(t, map[string]string{
-		"dev/kvm":                                      "",
-		"dev/vhost-vsock":                              "",
-		"proc/sys/kernel/osrelease":                    "7.2.4-arch1-2\n",
-		"proc/meminfo":                                 "MemTotal:       65536000 kB\nMemFree:        1000 kB\n",
-		"usr/share/edk2/x64/OVMF_CODE.4m.fd":           "fw",
-		"usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd":   "secboot fw",
+		"dev/kvm":                   "",
+		"dev/vhost-vsock":           "",
+		"proc/sys/kernel/osrelease": "7.2.4-arch1-2\n",
+		"proc/meminfo":              "MemTotal:       65536000 kB\nMemFree:        1000 kB\n",
+		ovmfCode[1:]:                "fw",
+		manifest[1:]:                manifestV1,
 		"run/systemd/io.systemd.StorageProvider/fs":    "",
 		"run/systemd/io.systemd.StorageProvider/block": "",
 	})
@@ -103,7 +86,7 @@ func TestGet(t *testing.T) {
 	tests := []struct {
 		name   string
 		root   func(t *testing.T) string
-		ovmf   string // the configured code image, archOVMF when empty
+		ovmf   string // the configured code image, ovmfCode when empty
 		runner Runner
 		check  func(t *testing.T, info *Info)
 	}{
@@ -123,11 +106,8 @@ func TestGet(t *testing.T) {
 				assert.Equal(t, Tool{Found: true, Version: "11.1.1"}, info.QEMU)
 				assert.Equal(t, Tool{Found: true, Version: "0.10.2"}, info.Swtpm, "trailing comma dropped")
 				assert.Equal(t, Tool{Found: true, Version: "261"}, info.Systemd)
-				assert.Equal(t, archOVMF, info.OVMFCode, "the configured image, not the Secure Boot build next to it")
-				require.NotNil(t, info.Firmware)
-				assert.Equal(t, digest("fw"), info.Firmware.SHA256)
-				assert.Empty(t, info.Firmware.Package, "no dpkg on this host")
-				assert.Contains(t, info.Firmware.Error, "not found")
+				assert.Equal(t, ovmfCode, info.OVMFCode)
+				assert.Equal(t, &Firmware{SHA256: digest("fw"), Package: "OVMF", Version: "edk2-stable202611-gs.5"}, info.Firmware, "the release its manifest names")
 				assert.Equal(t, []string{"block", "fs"}, info.StorageProviders)
 			},
 		},
@@ -137,7 +117,7 @@ func TestGet(t *testing.T) {
 			runner: fakeRunner{},
 			check: func(t *testing.T, info *Info) {
 				assert.False(t, info.Ready)
-				assert.Equal(t, []string{KVMDevice, VsockDevice, QEMUBinary, SwtpmBinary, "OVMF code image " + archOVMF}, info.Missing)
+				assert.Equal(t, []string{KVMDevice, VsockDevice, QEMUBinary, SwtpmBinary, "OVMF code image " + ovmfCode}, info.Missing)
 				assert.Empty(t, info.OVMFCode)
 				assert.Nil(t, info.Firmware)
 				assert.Equal(t, "", info.Kernel)
@@ -161,59 +141,52 @@ func TestGet(t *testing.T) {
 			},
 		},
 		{
-			name: "ubuntu firmware names its package build, and only the fs provider",
+			name: "a local build without its manifest is named by its digest, and only the fs provider",
 			root: func(t *testing.T) string {
 				return fixture(t, map[string]string{
 					"dev/kvm":                      "",
 					"dev/vhost-vsock":              "",
-					ubuntuOVMF[1:]:                 "fw",
-					ubuntuSecbootOVMF[1:]:          "secboot fw",
+					ovmfLocal[1:]:                  "local fw",
 					StorageProviderDir[1:] + "/fs": "",
 				})
 			},
-			ovmf:   ubuntuOVMF,
-			runner: allTools.with(dpkgOVMF),
+			ovmf:   ovmfLocal,
+			runner: allTools,
 			check: func(t *testing.T, info *Info) {
-				assert.True(t, info.Ready, "missing: %v", info.Missing)
-				assert.Equal(t, ubuntuOVMF, info.OVMFCode)
-				assert.Equal(t, &Firmware{SHA256: digest("fw"), Package: "ovmf-generic", Version: "2025.11-3ubuntu7.2"}, info.Firmware)
+				assert.True(t, info.Ready, "an unnamed build does not block create_vm: %v", info.Missing)
+				assert.Equal(t, ovmfLocal, info.OVMFCode)
+				require.NotNil(t, info.Firmware)
+				assert.Equal(t, digest("local fw"), info.Firmware.SHA256)
+				assert.Empty(t, info.Firmware.Package)
+				assert.Contains(t, info.Firmware.Error, FirmwareManifest)
 				assert.Equal(t, []string{"fs"}, info.StorageProviders)
 			},
 		},
 		{
-			name: "a package query dpkg cannot answer leaves the digest",
+			name: "a manifest without a version names nothing",
 			root: func(t *testing.T) string {
 				root := fullHost(t)
-				require.NoError(t, os.MkdirAll(filepath.Join(root, filepath.Dir(ubuntuOVMF)), 0o750))
-				require.NoError(t, os.WriteFile(filepath.Join(root, ubuntuOVMF), []byte("fw"), 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(root, manifest), []byte(`{"source":"https://github.com/giantswarm/edk2"}`), 0o600))
 				return root
 			},
-			ovmf: ubuntuOVMF,
-			runner: RunnerFunc(func(ctx context.Context, name string, args ...string) (string, error) {
-				if name == DpkgQuery {
-					return "", errors.New("dpkg-query: exit status 1: dpkg-query: no path found matching pattern " + ubuntuOVMF)
-				}
-				return allTools.Output(ctx, name, args...)
-			}),
+			runner: allTools,
 			check: func(t *testing.T, info *Info) {
-				assert.True(t, info.Ready, "an unknown package does not block create_vm: %v", info.Missing)
 				require.NotNil(t, info.Firmware)
-				assert.Equal(t, digest("fw"), info.Firmware.SHA256)
-				assert.Empty(t, info.Firmware.Package)
-				assert.Contains(t, info.Firmware.Error, "no path found")
+				assert.Empty(t, info.Firmware.Version)
+				assert.Contains(t, info.Firmware.Error, "no version")
 			},
 		},
 		{
 			name: "a firmware path that is a directory is missing",
 			root: func(t *testing.T) string {
 				root := fixture(t, nil)
-				require.NoError(t, os.MkdirAll(filepath.Join(root, ubuntuOVMF), 0o750))
+				require.NoError(t, os.MkdirAll(filepath.Join(root, ovmfLocal), 0o750))
 				return root
 			},
-			ovmf:   ubuntuOVMF,
+			ovmf:   ovmfLocal,
 			runner: allTools,
 			check: func(t *testing.T, info *Info) {
-				assert.Contains(t, info.Missing, "OVMF code image "+ubuntuOVMF)
+				assert.Contains(t, info.Missing, "OVMF code image "+ovmfLocal)
 				assert.Nil(t, info.Firmware)
 			},
 		},
@@ -235,7 +208,7 @@ func TestGet(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ovmf := tt.ovmf
 			if ovmf == "" {
-				ovmf = archOVMF
+				ovmf = ovmfCode
 			}
 			svc := New(Options{Runner: tt.runner, Root: tt.root(t), OVMFCode: ovmf, Logger: quiet})
 			info, err := svc.Get(context.Background())

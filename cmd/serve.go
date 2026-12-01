@@ -96,7 +96,6 @@ environment variable named next to it; flags win over the environment.`,
 			return runServe(cmd.Context(), o)
 		},
 	}
-	ovmfCode, ovmfVars := vm.FindOVMF()
 	f := cmd.Flags()
 	f.StringVar(&o.listen, "listen", envOr("VM_MANAGER_LISTEN", "127.0.0.1:8080"), "Listen address; loopback by default because the API is anonymous without --enable-oauth (VM_MANAGER_LISTEN)")
 	f.StringVar(&o.mcpPath, "mcp-path", envOr("VM_MANAGER_MCP_PATH", "/mcp"), "MCP endpoint path (VM_MANAGER_MCP_PATH)")
@@ -107,8 +106,8 @@ environment variable named next to it; flags win over the environment.`,
 	f.DurationVar(&o.installTimeout, "install-timeout", envDuration("VM_MANAGER_INSTALL_TIMEOUT", vm.DefaultInstallTimeout), "How long the installer boot may take before the VM is failed (VM_MANAGER_INSTALL_TIMEOUT)")
 	f.DurationVar(&o.bootTimeout, "boot-timeout", envDuration("VM_MANAGER_BOOT_TIMEOUT", vm.DefaultBootTimeout), "How long an installed boot may take to send READY=1 before the VM is reported running instead of ready (VM_MANAGER_BOOT_TIMEOUT)")
 	f.DurationVar(&o.stopTimeout, "stop-timeout", envDuration("VM_MANAGER_STOP_TIMEOUT", vm.DefaultStopTimeout), "How long a guest gets to power down before it is killed, also on shutdown (VM_MANAGER_STOP_TIMEOUT)")
-	f.StringVar(&o.ovmfCode, "ovmf-code", envOr("VM_MANAGER_OVMF_CODE", ovmfCode), "OVMF firmware code image VMs boot with (VM_MANAGER_OVMF_CODE)")
-	f.StringVar(&o.ovmfVars, "ovmf-vars", envOr("VM_MANAGER_OVMF_VARS", ovmfVars), "OVMF variable store template copied per VM (VM_MANAGER_OVMF_VARS)")
+	f.StringVar(&o.ovmfCode, "ovmf-code", envOr("VM_MANAGER_OVMF_CODE", vm.DefaultOVMFCode), "Code image of the OVMF firmware VMs boot with, vm-manager's own build with SMM and Secure Boot (firmware/README.md; make firmware fetches it on a host). The image's golden PCR values are recorded under it (VM_MANAGER_OVMF_CODE)")
+	f.StringVar(&o.ovmfVars, "ovmf-vars", envOr("VM_MANAGER_OVMF_VARS", vm.DefaultOVMFVarsTemplate), "Variable store template of that firmware, copied per VM (VM_MANAGER_OVMF_VARS)")
 	f.IntVar(&o.notifyPort, "notify-port", envInt("VM_MANAGER_NOTIFY_PORT", 0), "vsock port guests send sd_notify messages (READY=1, STATUS=) to; 0 lets the kernel pick one (VM_MANAGER_NOTIFY_PORT)")
 	f.StringVar(&o.launcher, "launcher", envOr("VM_MANAGER_LAUNCHER", string(proc.LauncherAuto)), "How QEMU and swtpm are started: systemd runs each as a transient unit (vm-manager-<id>-qemu, -swtpm) under the system manager as root or the user's own manager otherwise, so VMs survive a vm-manager restart; process runs plain children that end with vm-manager; auto picks systemd when a manager is reachable (VM_MANAGER_LAUNCHER)")
 	f.Uint32Var(&o.vmUIDBase, "vm-uid-base", envUint32("VM_MANAGER_VM_UID_BASE", vm.DefaultUIDBase), "First of the user ids the QEMU and swtpm of each VM run as when vm-manager runs as root, one per VM; the next 2^24 ids above that range are the networks' groups. Two vm-managers on one host need different bases (VM_MANAGER_VM_UID_BASE)")

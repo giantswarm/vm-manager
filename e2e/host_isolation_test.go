@@ -35,7 +35,8 @@ const (
 	isolationGoldenDir = "/golden"
 	isolationTimeout   = 25 * time.Minute
 	// isolationBuildWithin bounds the image build: the binary plus, on a
-	// cold cache, the Dockerfile's apt layer.
+	// cold cache, the Dockerfile's apt layers and its firmware stage, which
+	// fetches the pinned OVMF.
 	isolationBuildWithin = 8 * time.Minute
 )
 
@@ -205,8 +206,8 @@ func requireSearchable(t *testing.T, dir string) {
 }
 
 // buildContainerImage builds vm-manager for linux/amd64 and the repository's
-// Dockerfile around it, as `make docker-build` does, under a tag of the
-// test's own that cleanup removes.
+// Dockerfile around it with the firmware sources it copies, as `make
+// docker-build` does, under a tag of the test's own that cleanup removes.
 func buildContainerImage(ctx context.Context, t *testing.T) string {
 	t.Helper()
 	bctx, cancel := context.WithTimeout(ctx, isolationBuildWithin)
@@ -223,7 +224,11 @@ func buildContainerImage(ctx context.Context, t *testing.T) string {
 	require.NoError(t, err, "go build: %s", out)
 	df, err := os.ReadFile(filepath.Join(root, "Dockerfile")) // #nosec G304 -- the repository's Dockerfile
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "Dockerfile"), df, 0o600)) // #nosec G703 -- the build context the test created
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Dockerfile"), df, 0o600))     // #nosec G703 -- the build context the test created
+	cp := exec.CommandContext(bctx, "cp", "-r", filepath.Join(root, "firmware"), dir) // #nosec G204 -- the repository's firmware sources into the test's build context
+	out, err = cp.CombinedOutput()
+	require.NoError(t, err, "copy firmware/: %s", out)
+	require.NoError(t, os.RemoveAll(filepath.Join(dir, "firmware", "build")), "a local build is not part of the context")
 
 	ref := "vm-manager-e2e:" + randomHex(6)
 	started := time.Now()

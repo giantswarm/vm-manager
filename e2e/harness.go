@@ -30,7 +30,6 @@ import (
 	"github.com/giantswarm/vm-manager/internal/runtime/proc"
 	"github.com/giantswarm/vm-manager/internal/runtime/qemu"
 	"github.com/giantswarm/vm-manager/internal/tpm"
-	"github.com/giantswarm/vm-manager/internal/vm"
 )
 
 // sshPort is where the guest's systemd-ssh-generator binds sshd on AF_VSOCK.
@@ -41,7 +40,11 @@ const sshPort = 22
 const (
 	imageID     = "giantswarm-vm-base"
 	imageDirEnv = "VM_MANAGER_E2E_IMAGE_DIR"
-	keepEnv     = "VM_MANAGER_E2E_KEEP"
+	// firmwareDirEnv is the directory of the firmware VMs boot with,
+	// OVMF_CODE.fd and OVMF_VARS.fd as `make firmware` writes them into
+	// firmware/build (firmware/README.md), the default.
+	firmwareDirEnv = "VM_MANAGER_E2E_FIRMWARE_DIR"
+	keepEnv        = "VM_MANAGER_E2E_KEEP"
 )
 
 // harnessVendor is the SMBIOS system vendor of the machines the harness
@@ -112,10 +115,9 @@ type Harness struct {
 	PrivateKey    string
 	AuthorizedKey string
 	signer        ssh.Signer
-	// OVMFCode is the host's firmware code image (vm.FindOVMF: Arch
-	// edk2-ovmf or Debian/Ubuntu ovmf); OVMFVars the writable variable
-	// store (bootctl writes the boot entry there in phase A, phase B boots
-	// by it).
+	// OVMFCode is the code image of vm-manager's firmware (firmwareFiles);
+	// OVMFVars the writable variable store (bootctl writes the boot entry
+	// there in phase A, phase B boots by it).
 	OVMFCode string
 	OVMFVars string
 	// Target is the raw target disk.
@@ -188,13 +190,15 @@ func New(t *testing.T) *Harness {
 
 // requireHost skips unless KVM, vsock, the binaries and the firmware are
 // there, and returns the firmware pair (code image, variable store
-// template) the host has: what `vm-manager serve` picks by default too.
+// template), vm-manager's own build (firmwareFiles).
 func requireHost(t *testing.T) (ovmfCode, ovmfVars string) {
 	t.Helper()
 	if err := hostReady(); err != nil {
 		t.Skipf("e2e: %v", err)
 	}
-	return vm.FindOVMF()
+	ovmfCode, ovmfVars, err := firmwareFiles(repoRoot(t))
+	require.NoError(t, err)
+	return ovmfCode, ovmfVars
 }
 
 // hostReady says what the host lacks to run VMs, nil when nothing.
@@ -211,13 +215,29 @@ func hostReady() error {
 			return fmt.Errorf("%s not installed", bin)
 		}
 	}
-	ovmfCode, ovmfVars := vm.FindOVMF()
+	root, err := moduleRoot()
+	if err != nil {
+		return err
+	}
+	_, _, err = firmwareFiles(root)
+	return err
+}
+
+// firmwareFiles returns the code image and variable store template of the
+// firmware every VM boots with, vm-manager's own (firmware/README.md), from
+// $VM_MANAGER_E2E_FIRMWARE_DIR or <root>/firmware/build, or what is missing.
+func firmwareFiles(root string) (ovmfCode, ovmfVars string, err error) {
+	dir := os.Getenv(firmwareDirEnv)
+	if dir == "" {
+		dir = filepath.Join(root, "firmware", "build")
+	}
+	ovmfCode, ovmfVars = filepath.Join(dir, "OVMF_CODE.fd"), filepath.Join(dir, "OVMF_VARS.fd")
 	for _, p := range []string{ovmfCode, ovmfVars} {
-		if _, err := os.Stat(p); err != nil {
-			return fmt.Errorf("OVMF firmware: %w", err)
+		if _, err := os.Stat(p); err != nil { // #nosec G703 -- the firmware directory the test runner names
+			return "", "", fmt.Errorf("firmware: %w; run `make firmware` or set %s", err, firmwareDirEnv)
 		}
 	}
-	return nil
+	return ovmfCode, ovmfVars, nil
 }
 
 // locateImage finds the artifacts (findImage) or skips. Its Dir is the
@@ -406,8 +426,9 @@ func (h *Harness) Spec(phase qemu.Phase, tp *tpm.Instance, name string) qemu.Spe
 		OVMFCode:  h.OVMFCode,
 		OVMFVars:  h.OVMFVars,
 		// What vm-manager passes: the runtime writes the image's
-		// certificate into db before every start, which the image's IPE
-		// policy needs (images/README.md, IPE).
+		// certificate as PK, KEK and db before every start, so the
+		// firmware boots with Secure Boot and the image's IPE policy finds
+		// its certificate (images/README.md, IPE).
 		UEFIDB:    h.Image.Certificate,
 		SerialLog: filepath.Join(h.Dir, name+".log"),
 		QMPSocket: filepath.Join(h.Dir, name+".qmp"),

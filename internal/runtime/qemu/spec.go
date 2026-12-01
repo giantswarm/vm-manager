@@ -168,11 +168,13 @@ type Spec struct {
 	// writable copy of the variable store (Runtime creates it).
 	OVMFCode string
 	OVMFVars string
-	// UEFIDB is a certificate file (PEM or DER) whose certificates Runtime
-	// writes into OVMFVars as db before every start, removing PK, KEK, dbx,
-	// dbt and dbr (uefivars.EnrollDB): the firmware stays in setup mode,
-	// where the guest can write them itself. Empty leaves the store as it
-	// is.
+	// UEFIDB is the image's certificate file (PEM or DER), required. Runtime
+	// writes it into OVMFVars before every start: the first certificate is
+	// PK and KEK, all of them db (uefivars.EnrollSecureBoot), so the
+	// firmware starts in user mode and runs only a boot loader and UKI the
+	// image's key signed. The machine runs with System Management Mode and
+	// the variable store flash marked secure: only the firmware's SMM code
+	// writes the store, never the guest (firmware/README.md).
 	UEFIDB string
 	// SerialLog receives the guest serial console (the first serial port,
 	// ttyS0, which the image's kernel command line uses at 115200 baud).
@@ -254,7 +256,7 @@ func Command(spec Spec) ([]string, error) {
 	install := spec.Phase == PhaseInstall
 	args := []string{
 		"-name", "guest=" + escape(spec.ID),
-		"-machine", "q35",
+		"-machine", "q35,smm=on",
 		"-accel", "kvm",
 		"-cpu", "host",
 		"-smp", strconv.Itoa(spec.CPUs),
@@ -266,6 +268,9 @@ func Command(spec Spec) ([]string, error) {
 		"-qmp", "unix:" + escape(spec.QMPSocket) + ",server=on,wait=off",
 		"-drive", "if=pflash,format=raw,unit=0,readonly=on,file=" + escape(spec.OVMFCode),
 		"-drive", "if=pflash,format=raw,unit=1,file=" + escape(spec.OVMFVars),
+		// Only SMM code may write the variable store, so the guest cannot
+		// rewrite PK, KEK or db behind the firmware's back.
+		"-global", "driver=cfi.pflash01,property=secure,value=on",
 	}
 	if install {
 		args = append(args, "-kernel", spec.UKI)
@@ -387,6 +392,8 @@ func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", apierr.ErrInvalid, fmt.Sprintf(format, a...))
 }
 
+// machine is the -machine value: q35, with System Management Mode when the
+// firmware needs it.
 func (s Spec) validate() error {
 	switch {
 	case s.ID == "":
@@ -407,6 +414,8 @@ func (s Spec) validate() error {
 		return invalid("vsock cid must be in %d..%d, got %d", MinCID, MaxCID, s.VsockCID)
 	case s.OVMFCode == "" || s.OVMFVars == "":
 		return invalid("OVMF code and vars paths are required")
+	case s.UEFIDB == "":
+		return invalid("the image certificate (UEFIDB) is required: every VM boots with Secure Boot")
 	case s.SerialLog == "":
 		return invalid("serial log path is required")
 	case s.QMPSocket == "":

@@ -43,8 +43,7 @@
 // with -no-reboot: a reboot from inside the guest ends phase B's QEMU and
 // starts a new one, whose start writes the UEFI variable store from the
 // image's certificate again (qemu.Spec.UEFIDB); a reset inside the same
-// process would boot from the store as the guest left it, and the firmware's
-// setup mode lets the guest write db (images/README.md, IPE).
+// process would boot from the store as the last boot left it.
 //
 // Invariant: once Close or Delete has begun for a VM, no process is started
 // for it. Every start (Create, Start, the install-to-boot handoff) holds the

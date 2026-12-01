@@ -17,7 +17,7 @@ it works is in the [README](../README.md); local development loops are in
 | vsock | module `vhost_vsock`, `/dev/vhost-vsock` | carries `READY=1` from the guests and `exec_vm`'s ssh to them; see the udev rule below |
 | QEMU | `qemu-system-x86` (or `qemu-full`) | `qemu-system-x86_64` on `$PATH` |
 | swtpm | `swtpm` | one vTPM process per VM |
-| OVMF | `edk2-ovmf` | searched at `/usr/share/edk2/x64/OVMF_CODE.4m.fd`, `/usr/share/OVMF/OVMF_CODE_4M.fd`, `/usr/share/OVMF/OVMF_CODE.fd`, `/usr/share/edk2/ovmf/OVMF_CODE.fd`; other paths through `--ovmf-code` / `--ovmf-vars` |
+| OVMF | vm-manager's own build (`firmware/README.md`), no distribution package | `make firmware` fetches it into `firmware/build`; install `OVMF_CODE.fd`, `OVMF_VARS.fd` and `firmware.json` to `/usr/share/vm-manager/firmware/`, the default, or pass `--ovmf-code` / `--ovmf-vars`. VMs boot it with SMM and Secure Boot |
 | systemd (optional) | `systemd` (any recent version) | transient units the VMs survive restarts in (`--launcher systemd`); without it VMs are child processes of `serve` |
 | storage provider (optional) | systemd 261 with `io.systemd.StorageProvider` | when the `fs` provider's socket answers under `/run/systemd/io.systemd.StorageProvider/`, VM disks are provider volumes; otherwise plain files below `<state-dir>/volumes/` |
 | ssh client (optional) | `openssh` | only for a person's own session with a guest, `ssh -i <state-dir>/vms/<id>/ssh_key root@vsock/<cid>` (systemd's `ssh_config.d/20-systemd-ssh-proxy.conf` resolves `vsock/<cid>`); `exec_vm` and the e2e tests speak ssh themselves |

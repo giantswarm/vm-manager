@@ -36,55 +36,17 @@ func bootLogs(t *testing.T, boot string) (firmware, userspace, pcr12 []byte) {
 	return firmware, userspace, pcr12
 }
 
+// TestReplayKernelConfigReleasedBoots: every boot of a 0.29.1 node carried
+// an archive of the credentials systemd-sysinstall sealed next to its loader
+// entry, which an image of this release no longer writes: each is rejected
+// at that event, before any command line, and a boot that skips no event
+// still replays to its quoted value.
 func TestReplayKernelConfigReleasedBoots(t *testing.T) {
-	firmware, userspace, quoted := bootLogs(t, "firstboot")
-	kc, err := replayKernelConfig(firmware, userspace, quoted)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"ignition.firstboot"}, kc.commandLines)
-	assert.Equal(t, []string{"Entry credentials initrd"}, kc.archives)
-	assert.NoError(t, kc.check("ignition.firstboot"))
-	assert.EqualError(t, kc.check(""), `pcr 12: the boot ran with a kernel command line vm-manager did not pass: "ignition.firstboot" (vm-manager passed none)`)
-	assert.Equal(t, `pcr 12 command line "ignition.firstboot" and 1 credential archive`, kc.summary())
-
-	firmware, userspace, quoted = bootLogs(t, "reboot")
-	kc, err = replayKernelConfig(firmware, userspace, quoted)
-	require.NoError(t, err)
-	assert.Empty(t, kc.commandLines)
-	assert.Equal(t, []string{"Entry credentials initrd", "Global credentials initrd"}, kc.archives)
-	assert.NoError(t, kc.check(""))
-	assert.EqualError(t, kc.check("ignition.firstboot"), `pcr 12: the boot did not measure the kernel command line vm-manager passed ("ignition.firstboot")`)
-	assert.Equal(t, "pcr 12 2 credential archives", kc.summary())
-
-	firmware, userspace, quoted = bootLogs(t, "tampered")
-	kc, err = replayKernelConfig(firmware, userspace, quoted)
-	require.NoError(t, err)
-	require.Len(t, kc.commandLines, 2, "systemd-boot and systemd-stub")
-	assert.Equal(t, kc.commandLines[0], kc.commandLines[1])
-	assert.True(t, strings.HasSuffix(kc.commandLines[0], " ipe.enforce=0"))
-	err = kc.check("")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `pcr 12: the boot ran with a kernel command line vm-manager did not pass: "roothash=3c8143d8`)
-	assert.Contains(t, err.Error(), `module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 ipe.enforce=0" (vm-manager passed none)`)
-	assert.Equal(t, 1, strings.Count(err.Error(), "roothash="), "the same command line is quoted once")
-
-	// The initrd quote may be taken before systemd-pcrosseparator: the
-	// firmware events alone reproduce it.
-	firmware, _, _ = bootLogs(t, "reboot")
-	pcr := make([]byte, sha256.Size)
-	events, err := tpmquote.ParseEventLog(firmware)
-	require.NoError(t, err)
-	for _, ev := range events {
-		if ev.PCR == PCRKernelConfig {
-			pcr = extendedWith(pcr, ev.Digests[tpm2.TPMAlgSHA256])
-		}
+	for boot, event := range map[string]int{"firstboot": 36, "reboot": 36, "tampered": 36} {
+		firmware, userspace, quoted := bootLogs(t, boot)
+		_, err := replayKernelConfig(firmware, userspace, quoted)
+		assert.EqualError(t, err, fmt.Sprintf(`firmware event %d: a credential archive loaded from the ESP ("Entry credentials initrd"), which no boot vm-manager starts has`, event), boot)
 	}
-	kc, err = replayKernelConfig(firmware, nil, pcr)
-	require.NoError(t, err)
-	assert.Len(t, kc.archives, 2)
-
-	// Another boot's value does not replay.
-	_, err = replayKernelConfig(firmware, userspace, quoted)
-	assert.ErrorContains(t, err, "the 3 pcr 12 events of the firmware and userspace logs replay to ")
 }
 
 func TestReplayKernelConfigBindsEvents(t *testing.T) {
@@ -154,23 +116,39 @@ func TestReplayKernelConfigBindsEvents(t *testing.T) {
 		assert.EqualError(t, err, `firmware event 1: its sha256 digest is not the digest of the command line "ignition.firstboot"`)
 	})
 
-	t.Run("second archive of a kind", func(t *testing.T) {
-		_, err := replay([]tpmquote.Event{archive("Entry credentials initrd", "a"), archive("Entry credentials initrd", "b")})
-		assert.EqualError(t, err, `firmware event 2: a second "Entry credentials initrd"`)
-	})
-
-	t.Run("every archive kind", func(t *testing.T) {
-		kc, err := replay([]tpmquote.Event{archive("Entry credentials initrd", "a"), archive("Credentials initrd", "b"), archive("Global credentials initrd", "c")}, OSSeparator)
-		require.NoError(t, err)
-		assert.NoError(t, kc.check(""))
-		assert.Equal(t, "pcr 12 3 credential archives", kc.summary())
-	})
-
-	t.Run("configuration extension", func(t *testing.T) {
-		_, err := replay([]tpmquote.Event{archive("Entry configuration extension initrd", "confext")})
-		assert.EqualError(t, err, `firmware event 1: a configuration extension archive ("Entry configuration extension initrd"), which no boot vm-manager starts loads`)
-		_, err = replay([]tpmquote.Event{archive("System extension initrd", "sysext")})
+	t.Run("archives from the ESP", func(t *testing.T) {
+		for label, kind := range espArchives {
+			_, err := replay([]tpmquote.Event{archive(label, "cpio")}, OSSeparator)
+			assert.EqualError(t, err, fmt.Sprintf("firmware event 1: a %s archive loaded from the ESP (%q), which no boot vm-manager starts has", kind, label))
+		}
+		_, err := replay([]tpmquote.Event{archive("System extension initrd", "sysext")})
 		assert.EqualError(t, err, `firmware event 1: its sha256 digest is not the digest of the command line "System extension initrd"`, "any other description is a command line, bound to its text")
+	})
+
+	t.Run("a first installed boot", func(t *testing.T) {
+		kc, err := replay([]tpmquote.Event{ipl("ignition.firstboot")}, OSSeparator)
+		require.NoError(t, err)
+		assert.NoError(t, kc.check("ignition.firstboot"))
+		assert.Equal(t, `pcr 12 command line "ignition.firstboot"`, kc.summary())
+		assert.EqualError(t, kc.check(""), `pcr 12: the boot ran with a kernel command line vm-manager did not pass: "ignition.firstboot" (vm-manager passed none)`)
+	})
+
+	t.Run("loader entry options", func(t *testing.T) {
+		options := "roothash=0123 lsm=landlock,lockdown,yama,integrity,ipe,bpf module.sig_enforce=1 ipe.enforce=0"
+		kc, err := replay([]tpmquote.Event{ipl(options), ipl(options)}, OSSeparator)
+		require.NoError(t, err)
+		assert.EqualError(t, kc.check(""), `pcr 12: the boot ran with a kernel command line vm-manager did not pass: "`+options+`" (vm-manager passed none)`, "systemd-boot's and systemd-stub's command line quoted once")
+		assert.EqualError(t, kc.check("ignition.firstboot"), `pcr 12: the boot ran with a kernel command line vm-manager did not pass: "`+options+`" (vm-manager passed "ignition.firstboot")`)
+		kc, err = replay([]tpmquote.Event{ipl(options)})
+		require.NoError(t, err)
+		assert.Error(t, kc.check(""), "with Secure Boot systemd-stub ignores the options, systemd-boot still measures them")
+	})
+
+	t.Run("the initrd quote before the os-separator", func(t *testing.T) {
+		events := []tpmquote.Event{ipl("ignition.firstboot")}
+		kc, err := replayKernelConfig(quotetest.EncodeEventLog(events...), nil, extendedWith(make([]byte, sha256.Size), events[0].Digests[tpm2.TPMAlgSHA256]))
+		require.NoError(t, err, "the firmware events alone reproduce it")
+		assert.Equal(t, []string{"ignition.firstboot"}, kc.commandLines)
 	})
 
 	t.Run("tagged events", func(t *testing.T) {

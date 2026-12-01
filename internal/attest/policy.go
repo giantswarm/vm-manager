@@ -96,8 +96,9 @@ const OSSeparator = "os-separator"
 //	    "cni": { "cilium-1.20.5": "<sha256 of cni_cilium-1.20.5.raw>" }
 //	  },
 //	  "pcr15": "layer-certificates",
+//	  "secure_boot": true,
 //	  "golden": { "sha256": { "0": "<hex>", ..., "7": "<hex>", "13": "<hex>" } },
-//	  "golden_firmware": { "sha256": "<hex>", "package": "ovmf-generic", "version": "2025.11-3ubuntu7.2" }
+//	  "golden_firmware": { "sha256": "<hex>", "package": "OVMF", "version": "edk2-stable202611, 1 patch" }
 //	}
 type Policy struct {
 	ImageID      string `json:"image_id,omitempty"`
@@ -121,6 +122,13 @@ type Policy struct {
 	// merged that sysext alone, as images built before Sysexts wrote it;
 	// used only for a VM without a CNI version.
 	PCR13 map[string]string `json:"pcr13,omitempty"`
+	// SecureBoot says the image's UKI and systemd-boot are signed with the
+	// image certificate (<id>_<version>.crt), set by images/scripts/verify
+	// after it checked the signatures: vm-manager boots its VMs with that
+	// certificate as PK, KEK and db, Secure Boot on, so systemd-stub ignores
+	// a command line a loader entry passes. create_vm refuses an image
+	// without it: every VM boots with Secure Boot.
+	SecureBoot bool `json:"secure_boot,omitempty"`
 	// Golden maps bank -> PCR index -> value recorded on a known-good boot.
 	Golden map[string]map[int]string `json:"golden,omitempty"`
 	// GoldenFirmware is the firmware build the golden values were recorded
@@ -333,15 +341,20 @@ func (p Policy) MeasuresLayerCertificates() bool {
 	return p.PCR15 == PCR15LayerCertificates
 }
 
-// RequiredPCRs are the indexes every quote of a stage must cover: 0-7, 11
-// and 12, plus 13 at the ready stage. The ready quote of an image that
-// measures layer certificates must also cover PCR 15 (Policy.RequiredPCRs).
-func RequiredPCRs(stage imds.Stage) []int {
-	pcrs := append(append([]int(nil), firmwarePCRs...), PCRUKI, PCRKernelConfig)
-	if stage == imds.StageReady {
-		pcrs = append(pcrs, PCRSysext)
-	}
-	return pcrs
+// RequiredPCRs are the indexes every quote of a stage must cover: 0-7, 11,
+// 12 and 13. The ready quote of an image that measures layer certificates
+// must also cover PCR 15 (Policy.RequiredPCRs).
+func RequiredPCRs(_ imds.Stage) []int {
+	return append(append([]int(nil), firmwarePCRs...), PCRUKI, PCRKernelConfig, PCRSysext)
+}
+
+// InitrdSysextPCRs are the values PCR 13 may hold at the initrd stage: zero
+// before the initrd's systemd-pcrosseparator.service ran, the os-separator
+// alone after it. Any other value is an extension image systemd-boot or
+// systemd-stub loaded from the ESP into the initrd (an entry's
+// `extra *.sysext.raw`, `<uki>.efi.extra.d/`, `/loader/extensions/`).
+func InitrdSysextPCRs() []string {
+	return []string{hex.EncodeToString(make([]byte, sha256.Size)), SysextPCR()}
 }
 
 // RequiredPCRs are the indexes the image's quote of a stage must cover:

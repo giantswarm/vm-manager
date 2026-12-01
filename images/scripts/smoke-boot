@@ -4,10 +4,13 @@
 # finished; we assert from the captured console log that multi-user.target was
 # reached. The two-phase sysinstall flow is exercised by vm-manager's own tests.
 #
-# The firmware's variable store has the image certificate in db, as vm-manager
-# writes it for every VM (`vm-manager image enroll`): the guest kernel trusts
-# the image's verity signatures and IPE policy only through it, and PID 1
-# refuses to go on without the policy. Secure Boot stays off.
+# The VM boots vm-manager's own firmware (firmware/README.md; `make firmware`
+# builds it into firmware/build, SMOKE_FIRMWARE_DIR names another directory)
+# with Secure Boot on: its variable store has the image certificate as PK, KEK
+# and db, as vm-manager writes it for every VM (`vm-manager image enroll`). The
+# firmware runs only the signed boot loader and UKI, and the guest kernel
+# trusts the image's verity signatures and IPE policy only through db; PID 1
+# refuses to go on without the policy.
 #
 # `mkosi vm` is not used because mkosi 27 unconditionally passes
 # file.aio=io_uring to QEMU, which fails on hosts with kernel.io_uring_disabled;
@@ -25,16 +28,27 @@ timeout="${SMOKE_TIMEOUT:-180}"
 cert="$build/$name.crt"
 [[ -s "$cert" ]] || { echo "smoke-boot: $cert missing, run make base" >&2; exit 1; }
 
-# The variable store template of the host's OVMF, in the order vm-manager
-# looks for it (internal/vm FindOVMF).
-template=
-for t in /usr/share/edk2/x64/OVMF_VARS.4m.fd /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd /usr/share/edk2/ovmf/OVMF_VARS.fd; do
-        [[ -s "$t" ]] && { template="$t"; break; }
+firmware="$(realpath "${SMOKE_FIRMWARE_DIR:-$(dirname "$0")/../../firmware/build}")"
+for f in OVMF_CODE.fd OVMF_VARS.fd; do
+        [[ -s "$firmware/$f" ]] || { echo "smoke-boot: $firmware/$f missing, run make firmware in the repository root" >&2; exit 1; }
 done
-[[ -n "$template" ]] || { echo "smoke-boot: no OVMF variable store template on this host" >&2; exit 1; }
 nvram="$build/smoke-vars.fd"
-cp "$template" "$nvram"
+cp "$firmware/OVMF_VARS.fd" "$nvram"
 go -C "$(dirname "$0")/../.." run . image enroll "$(realpath "$nvram")" --cert "$(realpath "$cert")"
+# systemd-vmspawn takes the firmware as a QEMU firmware description: SMM
+# (requires-smm: the machine runs with smm=on and the variable store flash
+# secure, as vm-manager starts it) and Secure Boot.
+descriptor="$build/smoke-firmware.json"
+jq -n --arg code "$firmware/OVMF_CODE.fd" --arg vars "$firmware/OVMF_VARS.fd" '{
+        description: "vm-manager OVMF (firmware/README.md)",
+        "interface-types": ["uefi"],
+        mapping: {device: "flash", mode: "split",
+                executable: {filename: $code, format: "raw"},
+                "nvram-template": {filename: $vars, format: "raw"}},
+        targets: [{architecture: "x86_64", machines: ["pc-q35-*"]}],
+        features: ["acpi-s3", "requires-smm", "secure-boot", "verbose-dynamic"],
+        tags: []
+}' >| "$descriptor"
 
 # Throw-away copy of the image, grown so systemd-repart can create var on
 # first boot (what happens on the installed disk as well).
@@ -65,8 +79,8 @@ EOF
 
 args=(
         --image="$disk"
-        --firmware=uefi
-        --secure-boot=no
+        --firmware="$descriptor"
+        --secure-boot=yes
         --efi-nvram-template="$(realpath "$nvram")"
         --tpm=yes
         --console=read-only
@@ -83,7 +97,7 @@ set +e
 timeout --foreground "$timeout" systemd-vmspawn "${args[@]}" </dev/null 2>&1 | tee "$log" | tail -n 40
 rc=${PIPESTATUS[0]}
 set -e
-rm -f "$disk" "$disk".efinvramstate* "$nvram"
+rm -f "$disk" "$disk".efinvramstate* "$nvram" "$descriptor"
 
 if ! /usr/bin/grep -q "smoke-boot: ipe policy giantswarm-vm active=1 enforce=1" "$log"; then
         echo "smoke-boot: FAILED, the IPE policy is not active and enforcing (see 'smoke-boot: ipe' in $log)" >&2

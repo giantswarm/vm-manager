@@ -190,7 +190,7 @@ func TestVerifierAcceptsInitrdAndReady(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, r.Verified)
 	assert.Equal(t, tpmquote.Fingerprint(&e.ak.Public), r.AKFingerprint)
-	assert.Len(t, r.PCRs, 10)
+	assert.Len(t, r.PCRs, 11)
 	assert.Equal(t, e.policy.PCR11[attest.PhaseInitrd], r.PCRs[11])
 	assert.Equal(t, e.now, r.At)
 
@@ -327,7 +327,7 @@ func TestVerifierRejectsPolicyMismatch(t *testing.T) {
 		assert.Contains(t, res.Message, "no golden value for pcr 0,7 in the image policy")
 		assert.Contains(t, res.Message, "the build and release pipeline records them (vm-manager image golden)")
 		r, _ := e.v.Result(vmID, imds.StageInitrd)
-		assert.Len(t, r.PCRs, 10, "observed values are kept even on rejection")
+		assert.Len(t, r.PCRs, 11, "observed values are kept even on rejection")
 	})
 
 	t.Run("no policy", func(t *testing.T) {
@@ -420,10 +420,14 @@ func TestVerifierPinsAK(t *testing.T) {
 	fp, otherFP := tpmquote.Fingerprint(&e.ak.Public), tpmquote.Fingerprint(&other.Public)
 	require.NotEqual(t, fp, otherFP)
 
-	// The guest is up; this test is about keys, so let both stages accept
-	// the ready phase path in PCR 11.
-	e.toReady()
+	// The guest is up, without Kubernetes (the os-separator alone in PCR
+	// 13, which an initrd may hold too); this test is about keys, so let
+	// both stages accept the ready phase path in PCR 11.
+	for _, phase := range []string{"leave-initrd", "sysinit", "ready"} {
+		e.sim.Extend(11, phase)
+	}
 	e.policy.PCR11[attest.PhaseInitrd] = e.policy.PCR11[attest.PhaseReady]
+	e.sim.Extend(13, attest.OSSeparator)
 
 	// Ready before any initrd quote: nothing is pinned yet, so nothing is trusted.
 	res := e.submit(e.request(e.ak, imds.StageReady))
@@ -509,9 +513,11 @@ func TestVerifierRejectsBadQuotes(t *testing.T) {
 
 	t.Run("coverage", func(t *testing.T) {
 		req := e.request(e.ak, imds.StageInitrd, 0, 1, 2, 3, 4, 5, 6, 7)
-		assert.Equal(t, "quote covers pcrs 0,1,2,3,4,5,6,7 but stage initrd also needs 11,12", e.submit(req).Message)
+		assert.Equal(t, "quote covers pcrs 0,1,2,3,4,5,6,7 but stage initrd also needs 11,12,13", e.submit(req).Message)
 		req = e.request(e.ak, imds.StageInitrd, 0, 1, 2, 3, 4, 5, 6, 7, 11)
-		assert.Equal(t, "quote covers pcrs 0,1,2,3,4,5,6,7,11 but stage initrd also needs 12 (pcr 12: the image's vm-agent predates kernel command line attestation, boot a guest image of this release)", e.submit(req).Message, "an agent of an earlier release")
+		assert.Equal(t, "quote covers pcrs 0,1,2,3,4,5,6,7,11 but stage initrd also needs 12,13 (the image's vm-agent predates this attestation of pcr 12 and 13, boot a guest image of this release)", e.submit(req).Message, "an agent of 0.29.6 or earlier")
+		req = e.request(e.ak, imds.StageInitrd, 0, 1, 2, 3, 4, 5, 6, 7, 11, 12)
+		assert.Equal(t, "quote covers pcrs 0,1,2,3,4,5,6,7,11,12 but stage initrd also needs 13 (the image's vm-agent predates this attestation of pcr 12 and 13, boot a guest image of this release)", e.submit(req).Message, "an agent of 0.29.7")
 	})
 
 	t.Run("signature", func(t *testing.T) {
@@ -562,7 +568,7 @@ func TestVerifierAcceptsAgentQuotes(t *testing.T) {
 	r, ok := e.v.Result(vmID, imds.StageInitrd)
 	require.True(t, ok)
 	assert.Len(t, r.AKFingerprint, 64)
-	assert.Len(t, r.PCRs, 10)
+	assert.Len(t, r.PCRs, 11)
 
 	// The persistent AK is the same key on the next quote, so the pin holds.
 	e.toReady()

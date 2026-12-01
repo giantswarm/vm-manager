@@ -331,11 +331,15 @@ func startServer(ctx context.Context, t *testing.T, dir, imageDir string, flags 
 	require.NoError(t, err)
 	defer func() { _ = logFile.Close() }()
 
+	ovmfCode, ovmfVars, err := firmwareFiles(repoRoot(t))
+	require.NoError(t, err)
 	args := append([]string{"-v", "serve",
 		"--listen", addr,
 		"--state-dir", filepath.Join(dir, "state"),
 		"--image-dir", imageDir,
 		"--stop-timeout", stopTimeout.String(),
+		"--ovmf-code", ovmfCode,
+		"--ovmf-vars", ovmfVars,
 	}, flags...)
 	cmd := exec.Command(bin, args...) // #nosec G204 -- the binary built above
 	cmd.Stdout, cmd.Stderr = logFile, logFile

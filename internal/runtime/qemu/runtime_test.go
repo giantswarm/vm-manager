@@ -46,15 +46,27 @@ type harness struct {
 	exec     *proc.FakeExec
 	spec     Spec
 	template string
+	cert     *x509.Certificate
 	qmp      *fakeQMP
+}
+
+// variables reads the VM's variable store.
+func (h *harness) variables(t *testing.T) *uefivars.Store {
+	t.Helper()
+	data, err := os.ReadFile(h.spec.OVMFVars)
+	require.NoError(t, err)
+	s, err := uefivars.Parse(data)
+	require.NoError(t, err)
+	return s
 }
 
 func newHarness(t *testing.T, opts Options) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	h := &harness{template: filepath.Join(dir, "OVMF_VARS.fd")}
-	require.NoError(t, os.WriteFile(h.template, []byte("VARS"), 0o600))
+	require.NoError(t, os.WriteFile(h.template, uefivars.Blank(), 0o600))
 	h.spec = bootSpec()
+	h.spec.UEFIDB, h.cert = writeTestCert(t, dir, "image")
 	h.spec.OVMFVars = filepath.Join(dir, "vm", "vars.fd")
 	h.spec.SerialLog = filepath.Join(dir, "vm", "log", "serial.log")
 	h.spec.QMPSocket = filepath.Join(dir, "run", "qmp.sock")
@@ -103,9 +115,9 @@ func TestRuntimeStart(t *testing.T) {
 		assert.Equal(t, h.spec, inst.Spec())
 		assert.False(t, inst.Exited())
 		assert.Empty(t, inst.Stderr())
-		vars, err := os.ReadFile(h.spec.OVMFVars)
-		require.NoError(t, err)
-		assert.Equal(t, "VARS", string(vars), "vars store copied from the template")
+		pk, ok := h.variables(t).Get("PK", uefivars.GlobalVariable)
+		require.True(t, ok, "vars store copied from the template, the image certificate enrolled")
+		assert.Equal(t, uefivars.SignatureList(h.cert), pk.Data)
 		assert.DirExists(t, filepath.Dir(h.spec.SerialLog))
 		st, err := inst.QMP().QueryStatus(ctx)
 		require.NoError(t, err)
@@ -114,14 +126,17 @@ func TestRuntimeStart(t *testing.T) {
 	})
 	t.Run("keeps an existing vars store and removes a stale QMP socket", func(t *testing.T) {
 		h := newHarness(t, Options{})
+		old, err := uefivars.Parse(uefivars.Blank())
+		require.NoError(t, err)
+		require.NoError(t, old.Set("Boot0001", uefivars.GlobalVariable, uefivars.AttrDB, []byte("kept")))
 		require.NoError(t, os.MkdirAll(filepath.Dir(h.spec.OVMFVars), 0o750))
-		require.NoError(t, os.WriteFile(h.spec.OVMFVars, []byte("OLD"), 0o600))
+		require.NoError(t, os.WriteFile(h.spec.OVMFVars, old.Bytes(), 0o600))
 		require.NoError(t, os.MkdirAll(filepath.Dir(h.spec.QMPSocket), 0o750))
 		require.NoError(t, os.WriteFile(h.spec.QMPSocket, []byte("stale"), 0o600))
 		h.start(t)
-		vars, err := os.ReadFile(h.spec.OVMFVars)
-		require.NoError(t, err)
-		assert.Equal(t, "OLD", string(vars))
+		boot, ok := h.variables(t).Get("Boot0001", uefivars.GlobalVariable)
+		require.True(t, ok, "the VM's own store is kept")
+		assert.Equal(t, []byte("kept"), boot.Data)
 		assert.Equal(t, DefaultBinary, h.exec.Started()[0].Path)
 	})
 	t.Run("invalid spec starts nothing", func(t *testing.T) {
@@ -262,48 +277,46 @@ func writeTestCert(t *testing.T, dir, cn string) (string, *x509.Certificate) {
 	return path, c
 }
 
-// TestRuntimeUEFIDB: every start writes Spec.UEFIDB as db and drops the
-// Secure Boot variables a guest in setup mode may have written, so a VM
-// never boots with a trust anchor it chose itself.
-func TestRuntimeUEFIDB(t *testing.T) {
-	readDB := func(t *testing.T, path string) (uefivars.Variable, *uefivars.Store) {
-		t.Helper()
-		data, err := os.ReadFile(path) // #nosec G304 -- the test's temp file
-		require.NoError(t, err)
-		s, err := uefivars.Parse(data)
-		require.NoError(t, err)
-		db, ok := s.Get("db", uefivars.ImageSecurityDatabase)
-		require.True(t, ok, "db in the variable store")
-		return db, s
-	}
+// TestRuntimeSecureBoot: every start writes the image certificate as PK,
+// KEK and db and removes what else a store may hold (dbx, the setup-mode
+// switches), so a VM never boots with a trust anchor anyone but its image
+// chose, and a store the certificate cannot be enrolled in starts nothing.
+func TestRuntimeSecureBoot(t *testing.T) {
+	keys := []struct {
+		name string
+		guid uefivars.GUID
+	}{{"PK", uefivars.GlobalVariable}, {"KEK", uefivars.GlobalVariable}, {"db", uefivars.ImageSecurityDatabase}}
 	h := newHarness(t, Options{})
-	require.NoError(t, os.WriteFile(h.template, uefivars.Blank(), 0o600))
-	certPath, cert := writeTestCert(t, t.TempDir(), "image")
-	h.spec.UEFIDB = certPath
-
 	inst, _ := h.start(t)
-	db, _ := readDB(t, h.spec.OVMFVars)
-	assert.Equal(t, uefivars.SignatureList(cert), db.Data, "db from the image certificate")
 	require.NoError(t, inst.Kill())
 	exited(t, inst)
+	s := h.variables(t)
+	for _, k := range keys {
+		got, ok := s.Get(k.name, k.guid)
+		require.True(t, ok, k.name)
+		assert.Equal(t, uefivars.SignatureList(h.cert), got.Data, "%s is the image certificate", k.name)
+	}
 
-	// What the guest left: its own certificate in db and a PK.
-	_, guest := writeTestCert(t, t.TempDir(), "guest")
-	_, s := readDB(t, h.spec.OVMFVars)
-	require.NoError(t, s.Set("db", uefivars.ImageSecurityDatabase, uefivars.AttrDB, uefivars.SignatureList(cert, guest)))
-	require.NoError(t, s.Set("PK", uefivars.GlobalVariable, uefivars.AttrDB, uefivars.SignatureList(guest)))
-	require.NoError(t, os.WriteFile(h.spec.OVMFVars, s.Bytes(), 0o600))
+	// A store changed outside vm-manager: another certificate in every key.
+	_, other := writeTestCert(t, t.TempDir(), "other")
+	for _, k := range keys {
+		require.NoError(t, s.Set(k.name, k.guid, uefivars.AttrDB, uefivars.SignatureList(other)))
+	}
+	require.NoError(t, s.Set("dbx", uefivars.ImageSecurityDatabase, uefivars.AttrDB, uefivars.SignatureList(h.cert)))
+	require.NoError(t, os.WriteFile(h.spec.OVMFVars, s.Bytes(), 0o600)) // #nosec G703 -- the test's temp file
 	inst, err := h.rt.Start(context.Background(), h.spec)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = inst.Kill() })
-	db, s = readDB(t, h.spec.OVMFVars)
-	assert.Equal(t, uefivars.SignatureList(cert), db.Data, "the guest's db is replaced")
-	_, ok := s.Get("PK", uefivars.GlobalVariable)
-	assert.False(t, ok, "the guest's PK is removed")
+	s = h.variables(t)
+	for _, k := range keys {
+		got, _ := s.Get(k.name, k.guid)
+		assert.Equal(t, uefivars.SignatureList(h.cert), got.Data, "%s is the image certificate again", k.name)
+	}
+	_, ok := s.Get("dbx", uefivars.ImageSecurityDatabase)
+	assert.False(t, ok, "dbx is removed")
 
 	t.Run("an unreadable certificate starts nothing", func(t *testing.T) {
 		h := newHarness(t, Options{})
-		require.NoError(t, os.WriteFile(h.template, uefivars.Blank(), 0o600))
 		h.spec.UEFIDB = filepath.Join(t.TempDir(), "missing.crt")
 		_, err := h.rt.Start(context.Background(), h.spec)
 		assert.ErrorContains(t, err, "UEFI db certificate")
@@ -311,7 +324,7 @@ func TestRuntimeUEFIDB(t *testing.T) {
 	})
 	t.Run("a store that is no variable store starts nothing", func(t *testing.T) {
 		h := newHarness(t, Options{})
-		h.spec.UEFIDB = certPath
+		require.NoError(t, os.WriteFile(h.template, []byte("VARS"), 0o600))
 		_, err := h.rt.Start(context.Background(), h.spec)
 		assert.ErrorContains(t, err, "OVMF vars")
 		assert.Empty(t, h.exec.Started())

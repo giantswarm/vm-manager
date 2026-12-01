@@ -46,10 +46,14 @@ func newIsolation(t *testing.T, uidBase uint32) *isolation {
 	for _, f := range []string{"giantswarm-vm-base_0.1.0.efi", "giantswarm-vm-base_0.1.0.raw", "OVMF_CODE.fd", "OVMF_VARS.fd"} {
 		require.NoError(t, os.WriteFile(filepath.Join(x.imageDir, f), []byte(f), 0o600))
 	}
+	cert := filepath.Join(x.imageDir, "giantswarm-vm-base_0.1.0.crt")
+	require.NoError(t, os.WriteFile(cert, testCertPEM(t), 0o600))
 	x.imgs = vmtest.NewImages(x.imageDir, images.Image{
 		ID: "giantswarm-vm-base", Version: "0.1.0",
-		UKI:  filepath.Join(x.imageDir, "giantswarm-vm-base_0.1.0.efi"),
-		Disk: filepath.Join(x.imageDir, "giantswarm-vm-base_0.1.0.raw"),
+		UKI:         filepath.Join(x.imageDir, "giantswarm-vm-base_0.1.0.efi"),
+		Disk:        filepath.Join(x.imageDir, "giantswarm-vm-base_0.1.0.raw"),
+		Certificate: cert,
+		Policy:      json.RawMessage(signedPolicy),
 	})
 	x.start(uidBase)
 	_, err := x.svc.CreateNetwork(x.ctx, network.Spec{Name: testNetwork, CIDR: "127.0.0.0/24"})

@@ -148,12 +148,6 @@ spec:
             - --install-timeout={{ .Values.vm.installTimeout }}
             - --boot-timeout={{ .Values.vm.bootTimeout }}
             - --stop-timeout={{ .Values.vm.stopTimeout }}
-            {{- with .Values.vm.ovmf.code }}
-            - --ovmf-code={{ . }}
-            {{- end }}
-            {{- with .Values.vm.ovmf.vars }}
-            - --ovmf-vars={{ . }}
-            {{- end }}
             - --metrics-enabled={{ .Values.metrics.enabled }}
             - --metrics-guest-series-limit={{ .Values.metrics.guestSeriesLimit }}
             {{- if .Values.oauth.enabled }}

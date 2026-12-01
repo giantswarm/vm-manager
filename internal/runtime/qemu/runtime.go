@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -22,9 +23,18 @@ const DefaultBinary = "qemu-system-x86_64"
 // UnitRole names the QEMU process in its transient unit (proc.UnitName).
 const UnitRole = "qemu"
 
-// DefaultOVMFVarsTemplate is the pristine variable store each VM's OVMFVars
-// is copied from (Arch edk2-ovmf; host.Info reports the code image).
-const DefaultOVMFVarsTemplate = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+// FirmwareDir is where the vm-manager container image ships the OVMF
+// firmware every VM boots with, the Giant Swarm EDK2 line's build with SMM,
+// Secure Boot and TPM 2.0 (firmware/README.md; `make firmware` fetches it on
+// a host).
+const FirmwareDir = "/usr/share/vm-manager/firmware"
+
+// DefaultOVMFCode is the firmware's code image, DefaultOVMFVarsTemplate the
+// pristine variable store each VM's OVMFVars is copied from.
+const (
+	DefaultOVMFCode         = FirmwareDir + "/OVMF_CODE.fd"
+	DefaultOVMFVarsTemplate = FirmwareDir + "/OVMF_VARS.fd"
+)
 
 // Defaults for Options.
 const (
@@ -271,22 +281,20 @@ func (r *Runtime) prepare(spec Spec) error {
 	if err := copyIfMissing(r.varsTemplate, spec.OVMFVars); err != nil {
 		return fmt.Errorf("OVMF vars: %w", err)
 	}
-	if spec.UEFIDB != "" {
-		certs, err := uefivars.ReadCertificates(spec.UEFIDB)
-		if err != nil {
-			return fmt.Errorf("UEFI db certificate %s: %w", spec.UEFIDB, err)
-		}
-		changes, err := uefivars.EnrollDB(spec.OVMFVars, certs...)
-		if err != nil {
-			return fmt.Errorf("OVMF vars: %w", err)
-		}
-		switch {
-		case len(changes) == 0:
-		case fresh || (len(changes) == 1 && changes[0] == "db written"):
-			r.log.Info("UEFI db set from the image certificate", "vm", spec.ID, "changes", changes)
-		default:
-			r.log.Warn("the guest changed its UEFI Secure Boot variables, restored from the image certificate", "vm", spec.ID, "changes", changes)
-		}
+	certs, err := uefivars.ReadCertificates(spec.UEFIDB)
+	if err != nil {
+		return fmt.Errorf("UEFI db certificate %s: %w", spec.UEFIDB, err)
+	}
+	changes, err := uefivars.EnrollSecureBoot(spec.OVMFVars, uefivars.SecureBootKeys{PK: certs[0], KEK: certs[0], DB: certs})
+	if err != nil {
+		return fmt.Errorf("OVMF vars: %w", err)
+	}
+	switch {
+	case len(changes) == 0:
+	case fresh || slices.Equal(changes, []string{"PK written", "KEK written", "db written"}):
+		r.log.Info("UEFI Secure Boot variables set from the image certificate", "vm", spec.ID, "changes", changes)
+	default:
+		r.log.Warn("the UEFI Secure Boot variables changed outside vm-manager, restored from the image certificate", "vm", spec.ID, "changes", changes)
 	}
 	if err := os.Remove(spec.QMPSocket); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stale QMP socket: %w", err)

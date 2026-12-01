@@ -15,8 +15,8 @@
 //     signing key (tpmquote.Parse);
 //  4. the signature verifies with ak_pub, the qualifying data is the nonce,
 //     the sha256 bank sent reproduces the quoted PCR digest and covers the
-//     PCRs the stage needs (0-7, 11, 12; plus 13 at ready, and 15 at ready
-//     when the image's policy says it measures layer certificates,
+//     PCRs the stage needs (0-7, 11, 12, 13; plus 15 at ready when the
+//     image's policy says it measures layer certificates,
 //     Policy.RequiredPCRs);
 //  5. the AK equals the one pinned for this VM (trust on first use: the
 //     first verified initrd quote enrolls it; a ready quote without an
@@ -38,13 +38,16 @@
 //  8. the PCR 12 events of the firmware event log (QuoteRequest.EventLog)
 //     and then the PCR 12 records of the userspace log replay to the quoted
 //     PCR 12, every one of them bound to what it claims (a command line
-//     whose sha256 digest is that of its UTF-16 text, at most one credential
-//     archive of each kind, the os-separator word; a tagged event such as an
-//     add-on or UKI profile, or anything else, rejects the logs), and the
-//     command lines measured are exactly the one vm-manager passed to
-//     systemd-stub in this boot (Policy.KernelCmdlineExtra) or none: a
-//     loader entry's options, or any other command line that replaced or
-//     extended the UKI's own, is rejected and quoted in the message;
+//     whose sha256 digest is that of its UTF-16 text, the os-separator word;
+//     an archive of credentials or configuration extensions from the ESP, a
+//     tagged event such as an add-on or UKI profile, or anything else,
+//     rejects the logs), and the command lines measured are exactly the one
+//     vm-manager passed to systemd-stub in this boot
+//     (Policy.KernelCmdlineExtra) or none: a loader entry's options, or any
+//     other command line that replaced or extended the UKI's own, is
+//     rejected and quoted in the message; at the initrd stage PCR 13 holds
+//     nothing but the os-separator (InitrdSysextPCRs), so an extension image
+//     from the ESP fails the quote that releases user-data;
 //  9. at the ready stage, an image whose policy does not measure layer
 //     certificates (Policy.PCR15) cannot be served any; when the quote
 //     covers PCR 15 (always for an image that measures them, step 4; an
@@ -246,8 +249,8 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 		switch {
 		case slices.Contains(missing, PCRSystemIdentity):
 			reason = fmt.Sprintf(" (pcr 15: the image's policy has pcr15 %q)", policy.PCR15)
-		case slices.Equal(missing, []int{PCRKernelConfig}):
-			reason = " (pcr 12: the image's vm-agent predates kernel command line attestation, boot a guest image of this release)"
+		case !slices.ContainsFunc(missing, func(i int) bool { return i != PCRKernelConfig && i != PCRSysext }):
+			reason = " (the image's vm-agent predates this attestation of pcr 12 and 13, boot a guest image of this release)"
 		}
 		return reject("quote covers pcrs %s but stage %s also needs %s%s", indexList(q.PCRs), req.Stage, indexList(missing), reason)
 	}
@@ -306,6 +309,10 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 	}
 	if err := kc.check(policy.KernelCmdlineExtra); err != nil {
 		return reject("%v", err)
+	}
+	if got := res.PCRs[PCRSysext]; req.Stage == imds.StageInitrd && !slices.Contains(InitrdSysextPCRs(), got) {
+		return reject("pcr 13 at the initrd stage is %s, not %s: an extension image extended the initrd%s",
+			got, strings.Join(InitrdSysextPCRs(), " or "), loggedSysexts(req.EventLog))
 	}
 	_, quoted15 := values[PCRSystemIdentity]
 	if n := len(policy.LayerCertificates); req.Stage == imds.StageReady && n > 0 && !policy.MeasuresLayerCertificates() {

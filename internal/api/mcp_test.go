@@ -2,14 +2,22 @@ package api_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +68,12 @@ func newServices(t *testing.T) api.Services {
 	for _, f := range []string{testImageRef + ".efi", testImageRef + ".raw", "OVMF_CODE.fd", "OVMF_VARS.fd"} {
 		require.NoError(t, os.WriteFile(filepath.Join(imageDir, f), []byte(f), 0o600))
 	}
+	// Signed for Secure Boot, which every VM boots with: a certificate and a
+	// policy that says so.
+	require.NoError(t, os.WriteFile(filepath.Join(imageDir, testImageRef+".crt"), testCertPEM(t), 0o600))
+	a := strings.Repeat("a", 64)
+	require.NoError(t, os.WriteFile(filepath.Join(imageDir, testImageRef+".policy.json"),
+		[]byte(`{"pcr11":{"enter-initrd":"`+a+`","enter-initrd:leave-initrd:sysinit:ready":"`+a+`"},"secure_boot":true}`), 0o600))
 	sums := filepath.Join(imageDir, images.SysupdateDirName, images.KubernetesComponent)
 	require.NoError(t, os.MkdirAll(sums, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(sums, "SHA256SUMS"), []byte("00  kubernetes_1.32.0.raw\n"), 0o600))
@@ -96,6 +110,17 @@ func newServices(t *testing.T) api.Services {
 		Images:  catalog,
 		Metrics: reg,
 	}
+}
+
+// testCertPEM is a fresh self-signed certificate, the test image's.
+func testCertPEM(t *testing.T) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "image"}, NotBefore: time.Unix(0, 0), NotAfter: time.Unix(1<<31, 0)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
 
 // guestReport is the systemd 261 report fixture of the metrics package.
@@ -248,7 +273,11 @@ func TestMCPContract(t *testing.T) {
 	assert.Equal(t, imgs, restImgs)
 	var img images.Image
 	s.call(api.ToolGetImage, map[string]any{"ref": "giantswarm-vm-base"}, &img)
-	assert.Equal(t, imgs[0], img, "a bare id resolves to the newest version")
+	// The policy is raw JSON, indented where the response nests it.
+	assert.JSONEq(t, string(imgs[0].Policy), string(img.Policy))
+	want := imgs[0]
+	want.Policy, img.Policy = nil, nil
+	assert.Equal(t, want, img, "a bare id resolves to the newest version")
 	assert.Regexp(t, `^not_found: `, s.errText(api.ToolGetImage, map[string]any{"ref": "nope"}))
 	assert.Regexp(t, `^invalid_request: `, s.errText(api.ToolGetImage, nil))
 

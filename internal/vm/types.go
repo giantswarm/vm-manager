@@ -162,8 +162,8 @@ type Paths struct {
 	// swtpm log (tpm.LogName) sits next to it in Dir.
 	QEMULog string `json:"qemuLog"`
 	// UEFIDB is the VM's copy of the certificate of the image it was
-	// created from, which every QEMU start writes into OVMFVars as db
-	// (qemu.Spec.UEFIDB); empty for an image without one.
+	// created from, which every QEMU start writes into OVMFVars as PK, KEK and db
+	// (qemu.Spec.UEFIDB).
 	UEFIDB string `json:"uefiDB,omitempty"`
 }
 
@@ -196,6 +196,11 @@ type VM struct {
 	// Booted is set once an installed boot reached READY=1; only the first
 	// installed boot gets ignition.firstboot.
 	Booted bool `json:"booted"`
+	// SecureBoot is set on every VM created from an image signed for Secure
+	// Boot, which Create requires: every start enrolls the image's
+	// certificate as PK, KEK and db (qemu.Spec.UEFIDB). A VM installed from
+	// an older image has it unset and does not start.
+	SecureBoot bool `json:"secureBoot,omitempty"`
 	// UserDataConsumedAt is when the boot the user-data was released to was
 	// past Ignition, told by its verified ready-stage quote or its READY=1,
 	// whichever came first. The user-data was dropped from memory and from the state

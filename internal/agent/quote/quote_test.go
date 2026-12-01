@@ -105,9 +105,9 @@ func TestBuildQuoteVerifiesLocally(t *testing.T) {
 		})
 	}
 
-	// The two selections differ only in PCRs 13 and 15, and the AK does not
-	// change between stages.
-	for _, idx := range []string{"13", "15"} {
+	// The two selections differ only in PCR 15, and the AK does not change
+	// between stages.
+	for _, idx := range []string{"15"} {
 		_, initrdHas := seen[imds.StageInitrd].PCRs[Bank][idx]
 		_, readyHas := seen[imds.StageReady].PCRs[Bank][idx]
 		assert.False(t, initrdHas, "initrd quotes pcr %s", idx)
@@ -246,7 +246,7 @@ func TestEKPublicPrefersPersistedKey(t *testing.T) {
 func TestSelectionAndBank(t *testing.T) {
 	initrd, err := Selection(imds.StageInitrd)
 	require.NoError(t, err)
-	assert.Equal(t, []uint{0, 1, 2, 3, 4, 5, 6, 7, 11, 12}, initrd)
+	assert.Equal(t, []uint{0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13}, initrd)
 	ready, err := Selection(imds.StageReady)
 	require.NoError(t, err)
 	assert.Equal(t, []uint{0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 15}, ready)

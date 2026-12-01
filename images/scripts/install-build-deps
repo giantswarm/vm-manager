@@ -5,14 +5,15 @@
 # Ignition (cgo), gnupg and openssl for the dev keys, python-pefile for ukify
 # and scripts/verify, file for the static check of `make agent`, zstd for
 # mkosi's initrd compression, git for the CI checkouts, crane for the CNI
-# plugins scripts/fetch-cni-plugins exports from the CNI's image. Run as root in an
+# plugins scripts/fetch-cni-plugins exports from the CNI's image, sbsigntools
+# for scripts/verify's check of the Secure Boot signatures. Run as root in an
 # archlinux container (.github/workflows/image.yml, hack/guest-image-build.sh).
 set -euo pipefail
 
 pacman-key --init
 pacman -Syu --noconfirm --needed \
   base-devel git go mkosi systemd systemd-ukify erofs-utils dosfstools mtools cpio \
-  zstd openssl gnupg jq python-pefile python-cryptography util-linux file crane
+  zstd openssl gnupg jq python-pefile python-cryptography util-linux file crane sbsigntools
 mkosi --version
 systemctl --version | head -1
 go version

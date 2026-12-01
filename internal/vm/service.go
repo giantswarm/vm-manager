@@ -24,7 +24,7 @@ import (
 
 // Defaults for Options.
 const (
-	DefaultOVMFCode         = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+	DefaultOVMFCode         = qemu.DefaultOVMFCode
 	DefaultOVMFVarsTemplate = qemu.DefaultOVMFVarsTemplate
 	DefaultInstallTimeout   = 5 * time.Minute
 	// DefaultBootTimeout leaves room for the two attestation stages (90 s of
@@ -52,26 +52,6 @@ const (
 	volumePrefix = "vm-"
 )
 
-// ovmfCandidates are the firmware pairs FindOVMF probes, in order: Arch
-// edk2-ovmf, Ubuntu/Debian ovmf (4M and legacy names), Fedora edk2-ovmf.
-var ovmfCandidates = [][2]string{
-	{DefaultOVMFCode, DefaultOVMFVarsTemplate},
-	{"/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"},
-	{"/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"},
-	{"/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"},
-}
-
-// FindOVMF returns the first installed firmware pair (code image, variable
-// store template), or the defaults when none is found.
-func FindOVMF() (code, vars string) {
-	for _, c := range ovmfCandidates {
-		if fileExists(c[0]) && fileExists(c[1]) {
-			return c[0], c[1]
-		}
-	}
-	return DefaultOVMFCode, DefaultOVMFVarsTemplate
-}
-
 // Options configure the Service. Images, Storage, TPM, Runtime, Networks and
 // Notify are required.
 type Options struct {
@@ -89,7 +69,9 @@ type Options struct {
 	// Attestor judges guest quotes (attest.Verifier); required: a VM boots
 	// only to be attested.
 	Attestor imds.Attestor
-	// OVMFCode and OVMFVarsTemplate are the firmware files; empty runs FindOVMF.
+	// OVMFCode and OVMFVarsTemplate are the files of the firmware every VM
+	// boots with, vm-manager's own build (firmware/README.md); empty uses
+	// DefaultOVMFCode and DefaultOVMFVarsTemplate.
 	OVMFCode         string
 	OVMFVarsTemplate string
 	// Region is served as /region; empty uses the host name.
@@ -138,14 +120,11 @@ func (o *Options) defaults() error {
 	if o.Vsock == nil {
 		o.Vsock = HostVsock{}
 	}
-	if o.OVMFCode == "" || o.OVMFVarsTemplate == "" {
-		code, vars := FindOVMF()
-		if o.OVMFCode == "" {
-			o.OVMFCode = code
-		}
-		if o.OVMFVarsTemplate == "" {
-			o.OVMFVarsTemplate = vars
-		}
+	if o.OVMFCode == "" {
+		o.OVMFCode = DefaultOVMFCode
+	}
+	if o.OVMFVarsTemplate == "" {
+		o.OVMFVarsTemplate = DefaultOVMFVarsTemplate
 	}
 	if o.Region == "" {
 		o.Region, _ = os.Hostname()
@@ -350,6 +329,11 @@ func (s *Service) loadEntry(id string) (*entry, error) {
 		return nil, fmt.Errorf("record id %q does not match directory", e.rec.ID)
 	}
 	e.rec.Paths = s.paths(id)
+	// The certificate keepCertificate copied at Create: every later start
+	// enrolls it again, a start after a restart of vm-manager included.
+	if cert := filepath.Join(dir, uefiDBFile); fileExists(cert) {
+		e.rec.Paths.UEFIDB = cert
+	}
 	e.userData, _ = os.ReadFile(e.rec.Paths.UserData) // #nosec G304 -- state dir file.
 	e.report, _ = os.ReadFile(e.rec.Paths.Report)     // #nosec G304 -- state dir file.
 	switch {

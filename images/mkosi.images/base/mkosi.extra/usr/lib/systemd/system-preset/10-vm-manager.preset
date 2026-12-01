@@ -34,6 +34,12 @@ disable systemd-sysupdate-reboot.timer
 # and kubelet from a /usr without the CNI extension, then both, leaving the
 # first merge's loop and verity device to whatever was started from it.
 disable systemd-sysupdate-notify-sysext.socket
+# systemd-sysupdate notifies this socket too, and systemd-pcrlock would then
+# write its policy as a credential into the ESP's /loader/credentials/, which
+# systemd-stub loads into the next boot's initrd and measures into PCR 12. The
+# image uses no pcrlock policy, and vm-manager's verifier rejects any archive
+# of the ESP's in PCR 12.
+disable systemd-sysupdate-notify-pcrlock.socket
 # Not part of a single-purpose VM image.
 disable systemd-homed.service
 disable systemd-homed-activate.service
