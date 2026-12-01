@@ -8,7 +8,7 @@ require (
 	github.com/containerd/go-dmverity v0.1.0
 	github.com/containers/gvisor-tap-vsock v0.9.1
 	github.com/elastic/go-seccomp-bpf v1.6.0
-	github.com/giantswarm/mcp-oauth v1.24.0
+	github.com/giantswarm/mcp-oauth v1.25.0
 	github.com/giantswarm/mcp-toolkit v0.16.0
 	github.com/giantswarm/mcp-toolkit/telemetry v0.1.0
 	github.com/go-jose/go-jose/v4 v4.1.9
