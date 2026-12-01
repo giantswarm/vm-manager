@@ -156,7 +156,8 @@ func TestBootConfigAttestation(t *testing.T) {
 	t.Run("a retyped partition refuses the next boot", func(t *testing.T) {
 		v, g := create(t, bootConfigVM+"-gpt")
 		t.Cleanup(func() { remove(t, v.ID) })
-		out := g.sh(ctx, `p=$(findmnt -no SOURCE /boot) && d=${p%%[0-9]*} && `+
+		// The disk is the one holding var (/boot is an automount).
+		out := g.sh(ctx, `d=/dev/$(lsblk -no PKNAME "$(readlink -f /dev/disk/by-partlabel/var)") && `+
 			`slot=$(sfdisk -d "$d" | grep 'name="_empty"' | grep -i 'type=4F68BCE3' | cut -d' ' -f1) && `+
 			`sfdisk --no-reread --no-tell-kernel --part-type "$d" "${slot#$d}" `+linuxGeneric+` && sync && sfdisk -d "$d" | grep "$slot"`)
 		t.Logf("as root: %s", out)
