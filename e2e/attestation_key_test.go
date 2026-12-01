@@ -81,6 +81,9 @@ func TestAttestationKeyCertified(t *testing.T) {
 		assert.NotEqual(t, a.EndorsementKey, b.EndorsementKey, "every vm has a vtpm of its own")
 	})
 
+	// The restarted server belongs to the test, not to the subtest that
+	// starts it: its cleanup ends it with the test.
+	outer := t
 	t.Run("a vtpm whose endorsement key is not the vm's is refused", func(t *testing.T) {
 		var stopped vm.VM
 		m.call(ctx, api.ToolStopVM, map[string]any{"id": a.ID}, &stopped)
@@ -104,8 +107,8 @@ func TestAttestationKeyCertified(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(record, data, 0o600))
 
-		srv = startServer(ctx, t, dir, image.Dir)
-		m = newMCPClient(ctx, t, srv.URL)
+		srv = startServer(ctx, outer, dir, image.Dir)
+		m = newMCPClient(ctx, outer, srv.URL)
 		var v vm.VM
 		m.call(ctx, api.ToolStartVM, map[string]any{"id": a.ID}, &v)
 		v = waitRefused(ctx, t, m, a.ID, vm.DefaultBootTimeout+refusedWithin)
