@@ -295,3 +295,55 @@ func TestEndorsementKeyReadBeforeTheGuest(t *testing.T) {
 		assert.Equal(t, 2, h.tpm.EKReads(v.Paths.TPMState))
 	})
 }
+
+// TestBootConfigRecorded: the boot configuration of a VM's first verified
+// initrd quote is kept in its record, survives a restart and is the policy
+// every later quote is judged against; a later boot's does not replace it,
+// nor does a quote that failed.
+func TestBootConfigRecorded(t *testing.T) {
+	h := newHarness(t)
+	att := &detailedAttestor{results: map[string]attest.Result{}}
+	h.attestor = att
+	h.restart()
+	v := h.create("bootconfig")
+	h.install(v.ID)
+	first := []string{"BootOrder=00", "Boot0001=01", "loader.conf=02"}
+
+	att.Reject = "golden mismatch"
+	att.results[v.ID+"/initrd"] = attest.Result{BootConfig: []string{"BootOrder=ff"}}
+	h.quote(v.ID, imds.StageInitrd)
+	v = h.waitState(v.ID, vm.StateFailed)
+	assert.Empty(t, v.BootConfig, "a rejected quote records nothing")
+
+	att.Reject = ""
+	_, err := h.svc.Start(h.ctx, v.ID)
+	require.NoError(t, err)
+	att.results[v.ID+"/initrd"] = attest.Result{Verified: true, BootConfig: first}
+	att.results[v.ID+"/ready"] = attest.Result{Verified: true, BootConfig: first}
+	v = h.ready(v.ID, v.CID)
+	assert.Equal(t, first, v.BootConfig)
+	a, err := h.svc.Attestation(v.ID)
+	require.NoError(t, err)
+	assert.Equal(t, first, a.Initrd.BootConfig, "get_vm_attestation shows what each quote measured")
+
+	att.results[v.ID+"/initrd"] = attest.Result{Verified: true, BootConfig: []string{"BootOrder=ff"}}
+	_, err = h.svc.Stop(h.ctx, v.ID)
+	require.NoError(t, err)
+	h.waitState(v.ID, vm.StateStopped)
+	_, err = h.svc.Start(h.ctx, v.ID)
+	require.NoError(t, err)
+	h.waitState(v.ID, vm.StateBooting)
+	h.quote(v.ID, imds.StageInitrd)
+	got, err := h.svc.Get(v.ID)
+	require.NoError(t, err)
+	assert.Equal(t, first, got.BootConfig, "a later boot does not replace the first verified boot's")
+
+	h.restart()
+	got, err = h.svc.Get(v.ID)
+	require.NoError(t, err)
+	assert.Equal(t, first, got.BootConfig, "kept in the record")
+	h.restartWithPolicy(`{"image_id":"giantswarm-vm-base","image_version":"0.1.0","pcr11":{"enter-initrd":"` + strings.Repeat("a", 64) + `","enter-initrd:leave-initrd:sysinit:ready":"` + strings.Repeat("b", 64) + `"},"secure_boot":true}`)
+	p, err := h.svc.PolicyFor(h.ctx, v.ID)
+	require.NoError(t, err)
+	assert.Equal(t, first, p.BootConfig, "what pcrs 1 and 5 must measure")
+}

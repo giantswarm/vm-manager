@@ -132,6 +132,10 @@ type Quote struct {
 	// LayerCertificates are the sha256 digests of the layer certificates
 	// the ready quote measured into PCR 15, in order.
 	LayerCertificates []string `json:"layerCertificates,omitempty"`
+	// BootConfig is the boot configuration the quote's PCRs 1 and 5
+	// measured: the firmware's boot variables and systemd-boot's
+	// loader.conf, each as "<name>=<sha256>".
+	BootConfig []string `json:"bootConfig,omitempty"`
 }
 
 // Attestation summarizes the current boot's attestation; it is reset on every
@@ -224,6 +228,13 @@ type VM struct {
 	// attestation key"). A record from before has none until its next
 	// start reads it, before that start's QEMU.
 	EndorsementKey []byte `json:"endorsementKey,omitempty"`
+	// BootConfig is the boot configuration the VM's first verified boot
+	// measured into PCRs 1 and 5 (Quote.BootConfig), kept from its first
+	// verified initrd quote on: every later boot must measure it again, so
+	// a boot variable or loader.conf changed in the guest fails the next
+	// boot (attest.Policy.BootConfig). A record from before has none until
+	// its next verified boot.
+	BootConfig []string `json:"bootConfig,omitempty"`
 	// SSHPublicKey is vm-manager's per-VM key, the first root authorized key.
 	SSHPublicKey string      `json:"sshPublicKey"`
 	Attestation  Attestation `json:"attestation"`
@@ -246,6 +257,7 @@ type VM struct {
 func (v *VM) clone() *VM {
 	c := *v
 	c.LayerCertificates = append([]string(nil), v.LayerCertificates...)
+	c.BootConfig = append([]string(nil), v.BootConfig...)
 	if v.Metadata != nil {
 		c.Metadata = make(map[string]string, len(v.Metadata))
 		for k, val := range v.Metadata {

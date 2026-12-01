@@ -250,7 +250,8 @@ matches the PCR values sent, and then the values:
 | 13 (initrd stage) | zero or the os-separator alone | nothing extended the initrd: an extension image added on the ESP fails the quote that releases user-data |
 | 13 (ready stage) | computed from `policy.json` `sysexts` for the VM's Kubernetes and CNI versions, the os-separator alone for a VM without Kubernetes; never golden | the exact Kubernetes and CNI sysexts, or none |
 | 15 (ready stage; required when `policy.json` has `"pcr15": "layer-certificates"`, which every image of this repository sets) | replay of `userspace_log`, every record bound to its word (sha256 of a `machine-id:`, `file-system:` or `layer-certificate:` word, anything else rejected); its `layer-certificate:<sha256>` words against the VM's `layer_certificates`, in order | the installation layer certificates the initrd enrolled, exactly those served |
-| 1, 5 | recorded, not compared | SMBIOS tables with per-VM credentials, the boot entry, the GPT with per-install UUIDs |
+| 1 | replay of `event_log`: the ACPI and SMBIOS tables QEMU builds from vm-manager's arguments and the SMBIOS structures systemd-boot and systemd-stub measure, which the guest cannot write, replayed; `BootOrder` and the `Boot####` options, each bound to its data, against the VM's first verified boot (`get_vm` `bootConfig`) | the firmware's boot configuration in the VM's variable store: an option root changes fails the next boot |
+| 5 | replay of `event_log`: the GPT, bound to its event, holds the partitions of the image's installed disk and nothing else (the ESP, slots A and B of root, verity and verity signature, var: their types, labels, attributes and counts); systemd-boot's `loader.conf` against the VM's first verified boot; the separator and `ExitBootServices` | the partition table and the boot loader's configuration: a partition added, retyped, relabelled or given another attribute, or an edited `loader.conf`, fails the next boot |
 
 Every attestation key is certified against the VM's own endorsement key (EK), the first
 quote of the VM's first boot included. vm-manager reads the EK from the VM's vTPM itself
@@ -272,10 +273,12 @@ the same boot (a boot that skipped the agent: a masked unit, a command line that
 off), and a boot without one by `--boot-timeout`. A rejected initrd quote ends the boot
 before user-data is released. `start_vm` boots the VM again and judges that boot anew.
 
-Caveats. PCR 1 and 5 cannot be pinned across VMs, because EDK2 measures the SMBIOS tables
-(which carry vm-manager's per-VM credential strings) and the boot entry with the ESP's
-partition GUID into PCR 1, and PCR 5 holds the installed disk's GPT; both stay in every
-quote for forensics. The ESP is writable for root on a node, so the verifier judges what
+Caveats. PCR 1 and 5 have no golden values, because EDK2 measures the ACPI and SMBIOS
+tables (sized for the VM, carrying vm-manager's per-VM credential strings) and the boot
+entry with the ESP's partition GUID into PCR 1, and PCR 5 holds the installed disk's GPT;
+the verifier replays the firmware event log against them instead. The boot variables and
+`loader.conf` are compared with what the VM's first verified boot measured: before it,
+only vm-manager's installer wrote them. The ESP is writable for root on a node, so the verifier judges what
 the boot took from it: the command line and the archives in PCR 12, an extension image in
 PCR 13 at the initrd stage; with Secure Boot on, a loader entry's command line does not take
 effect either. The integrity story rests on PCRs 0, 4, 7 (Secure Boot with the image's keys),

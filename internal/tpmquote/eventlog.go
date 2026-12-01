@@ -14,12 +14,37 @@ import (
 const (
 	// EventNoAction is EV_NO_ACTION: logged, never extended into a PCR.
 	EventNoAction uint32 = 0x03
+	// EventSeparator is EV_SEPARATOR: the end of the pre-OS measurements of
+	// a PCR, the digest of four zero bytes (four 0xff bytes after an error).
+	EventSeparator uint32 = 0x04
 	// EventTag is EV_EVENT_TAG: a TCG_PCClientTaggedEvent, the 32-bit tag,
 	// the size and the data; systemd's newer measurements use it.
 	EventTag uint32 = 0x06
+	// EventPlatformConfigFlags is EV_PLATFORM_CONFIG_FLAGS; EDK2 logs the
+	// ACPI tables QEMU hands it as "ACPI DATA".
+	EventPlatformConfigFlags uint32 = 0x0a
 	// EventIPL is EV_IPL: data of the loaded OS, which systemd-boot and
 	// systemd-stub log with a UTF-16 description.
 	EventIPL uint32 = 0x0d
+	// EventEFIVariableBoot is EV_EFI_VARIABLE_BOOT: a UEFI_VARIABLE_DATA
+	// (Variable) of BootOrder or a Boot#### option, its digest that of the
+	// variable's data.
+	EventEFIVariableBoot uint32 = 0x80000002
+	// EventEFIGPT is EV_EFI_GPT_EVENT: the partition table of the boot disk
+	// (GPT), its digest that of the event data.
+	EventEFIGPT uint32 = 0x80000006
+	// EventEFIAction is EV_EFI_ACTION: an ASCII string, its digest that of
+	// the string.
+	EventEFIAction uint32 = 0x80000007
+	// EventEFIHandoffTables is EV_EFI_HANDOFF_TABLES: the pointer to the
+	// SMBIOS tables, its digest that of the tables.
+	EventEFIHandoffTables uint32 = 0x80000009
+	// EventEFIHandoffTables2 is EV_EFI_HANDOFF_TABLES2, the same with a
+	// description.
+	EventEFIHandoffTables2 uint32 = 0x8000000b
+	// EventEFIVariableBoot2 is EV_EFI_VARIABLE_BOOT2: like
+	// EventEFIVariableBoot, its digest that of the whole event data.
+	EventEFIVariableBoot2 uint32 = 0x8000000c
 )
 
 // ErrEventLog is a firmware event log that does not parse.
