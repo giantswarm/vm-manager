@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/giantswarm/vm-manager/internal/attest"
@@ -96,9 +97,11 @@ func (s *Service) RejectReport(ctx context.Context, vmID, reason string) {
 // PolicyFor implements attest.PolicyProvider: the policy of the image the
 // VM was created from, with the VM's Kubernetes version selecting the PCR
 // 13 entry, the digests of the layer certificates the IMDS serves it as
-// what PCR 15 must measure and the command line its current boot passed to
-// systemd-stub as what PCR 12 must. Errors wrap attest.ErrNoPolicy when the image or its policy is
-// missing or invalid, apierr.ErrNotFound for an unknown VM.
+// what PCR 15 must measure, the command line its current boot passed to
+// systemd-stub as what PCR 12 must and the boot configuration of its first
+// verified boot as what PCRs 1 and 5 must. Errors wrap attest.ErrNoPolicy
+// when the image or its policy is missing or invalid, apierr.ErrNotFound
+// for an unknown VM.
 func (s *Service) PolicyFor(_ context.Context, vmID string) (attest.Policy, error) {
 	v, err := s.Get(vmID)
 	if err != nil {
@@ -118,6 +121,7 @@ func (s *Service) PolicyFor(_ context.Context, vmID string) (attest.Policy, erro
 	p.KubernetesVersion = v.KubernetesVersion
 	p.CNIVersion = v.CNIVersion
 	p.KernelCmdlineExtra = v.KernelCmdlineExtra
+	p.BootConfig = v.BootConfig
 	if p.LayerCertificates, err = layercert.Digests(v.LayerCertificates); err != nil {
 		return attest.Policy{}, fmt.Errorf("%w: vm %s: %v", attest.ErrNoPolicy, vmID, err)
 	}
@@ -191,7 +195,7 @@ func (a recordingAttestor) SubmitQuote(ctx context.Context, vmID string, req imd
 	q := &Quote{Verified: res.Verified, Message: res.Message, At: a.s.clock.Now()}
 	if src, ok := a.inner.(ResultSource); ok {
 		if r, ok := src.Result(vmID, req.Stage); ok {
-			q.AKFingerprint, q.PCRs, q.LayerCertificates = r.AKFingerprint, r.PCRs, r.LayerCertificates
+			q.AKFingerprint, q.PCRs, q.LayerCertificates, q.BootConfig = r.AKFingerprint, r.PCRs, r.LayerCertificates, r.BootConfig
 		}
 	}
 	a.s.recordQuote(vmID, req.Stage, q)
@@ -219,8 +223,10 @@ func (s *Service) onNonce(vmID string) {
 // user-data on a verified initrd quote (imds.ReleasesUserData), consumes it
 // on a verified ready-stage quote of a boot it was released to (that boot is
 // past Ignition) and refuses the boot on a rejected quote of any stage: its
-// QEMU is killed and the VM fails with the verdict (refuseLocked). A quote
-// of a boot that is gone or already refused is dropped.
+// QEMU is killed and the VM fails with the verdict (refuseLocked). The boot
+// configuration of the VM's first verified initrd quote is kept
+// (VM.BootConfig). A quote of a boot that is gone or already refused is
+// dropped.
 func (s *Service) recordQuote(vmID string, stage imds.Stage, q *Quote) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -242,6 +248,10 @@ func (s *Service) recordQuote(vmID string, stage imds.Stage, q *Quote) {
 	}
 	if imds.ReleasesUserData(stage, q.Verified) {
 		e.rec.Attestation.UserDataReleased = true
+	}
+	if stage == imds.StageInitrd && q.Verified && len(e.rec.BootConfig) == 0 && len(q.BootConfig) > 0 {
+		e.rec.BootConfig = slices.Clone(q.BootConfig)
+		s.log.Info("boot configuration recorded", "id", vmID, "entries", len(q.BootConfig))
 	}
 	if stage == imds.StageReady && q.Verified && e.rec.Attestation.UserDataReleased {
 		s.consumeUserDataLocked(e)

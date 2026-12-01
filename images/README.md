@@ -346,10 +346,12 @@ firmware PCRs a golden value can pin across VMs are 0 (firmware code), 2 and 3 (
 ROMs), 4 (boot loader and UKI), 6 (os-separator only) and 7 (Secure Boot policy: Secure
 Boot on, and PK, KEK and db, which are the image certificate vm-manager enrolls, see
 [IPE](#ipe): the values belong to an image's signing key as much as to the firmware). PCR 1
-and 5 are quoted and recorded but not compared: EDK2 measures the SMBIOS tables into
-PCR 1, and the type 11 strings vm-manager passes are per-VM credentials (hostname,
-machine ID, SSH key, notify socket), as is the `Boot####` entry with the ESP's partition
-GUID; PCR 5 holds the GPT of the installed disk with its per-install partition UUIDs.
+and 5 have no golden values: EDK2 measures the SMBIOS tables into PCR 1, and the type 11
+strings vm-manager passes are per-VM credentials (hostname, machine ID, SSH key, notify
+socket), as is the `Boot####` entry with the ESP's partition GUID; PCR 5 holds the GPT of the
+installed disk with its per-install partition UUIDs. The verifier replays the firmware event
+log against them: the GPT must hold the partitions `repart.sysinstall.d` lays out, the boot
+variables and `loader.conf` what the VM's first verified boot measured.
 A local build or another firmware gets its golden values recorded the way the release
 pipeline records them: `vm-manager image golden giantswarm-vm-base --image-dir <dir>` boots
 a reference VM on the firmware the server boots and writes the golden values and

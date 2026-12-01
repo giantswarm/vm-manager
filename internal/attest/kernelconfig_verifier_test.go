@@ -109,7 +109,7 @@ func TestVerifierRejectsLoaderEntryOptions(t *testing.T) {
 	e.firmware = []tpmquote.Event{relabelled, relabelled}
 	res = e.submit(e.request(e.ak, imds.StageInitrd))
 	assert.False(t, res.Verified)
-	assert.Equal(t, `pcr 12: firmware event 1: a credential archive loaded from the ESP ("Entry credentials initrd"), which no boot vm-manager starts has`, res.Message)
+	assert.Equal(t, `pcr 12: firmware event 15: a credential archive loaded from the ESP ("Entry credentials initrd"), which no boot vm-manager starts has`, res.Message)
 }
 
 func TestVerifierRejectsESPArchives(t *testing.T) {
@@ -121,7 +121,7 @@ func TestVerifierRejectsESPArchives(t *testing.T) {
 		e.osSeparator()
 		res := e.submit(e.request(e.ak, imds.StageInitrd))
 		assert.False(t, res.Verified)
-		assert.Equal(t, `pcr 12: firmware event 1: a credential archive loaded from the ESP ("Entry credentials initrd"), which no boot vm-manager starts has`, res.Message)
+		assert.Equal(t, `pcr 12: firmware event 15: a credential archive loaded from the ESP ("Entry credentials initrd"), which no boot vm-manager starts has`, res.Message)
 	})
 
 	t.Run("an extension image", func(t *testing.T) {

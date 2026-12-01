@@ -23,8 +23,6 @@ Follow-ups recorded by reviews and agents, not yet scheduled:
 - `vm-kubernetes.service` merges with `systemd-sysext refresh` on the first boot instead of
   starting `systemd-sysext.service`, so the manager phase does no unmerge there; starting the
   unit would make the no-pod shutdown fully synchronous.
-- PCRs 1 and 5 (SMBIOS credentials, per-install GPT) are quoted but not compared; event-log
-  replay, as PCR 12 already does, is the proper fix.
 - A swtpm that is alive but unreachable at reattach is treated as gone (VM runs without TPM).
 - The caller identity is only logged; VM records carry no `requestedBy` unlike agent-manager.
 - Nine sequential e2e tests take ~10 min; parallelise or shard when the suite grows.

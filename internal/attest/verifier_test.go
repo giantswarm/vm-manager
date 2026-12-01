@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,15 +55,30 @@ type env struct {
 	// records is systemd's userspace measurement log, one record per
 	// element, posted with every quote.
 	records [][]byte
-	// firmware is the firmware event log, posted with every quote when
-	// it has events (logFirmware).
+	// firmware is the firmware event log's events of PCR 12, posted with
+	// every quote after boot (logFirmware).
 	firmware []tpmquote.Event
+	// boot is the firmware event log's events of PCRs 1 and 5, the boot
+	// configuration of an installed VM of the image
+	// (quotetest.BootConfig), extended when the env is made.
+	boot []tpmquote.Event
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	return newEnvBooted(t, quotetest.BootConfig("giantswarm-vm-base_0.1.0"))
+}
+
+// newEnvBooted is newEnv for a VM whose firmware measured boot into PCRs 1
+// and 5.
+func newEnvBooted(t *testing.T, boot []tpmquote.Event) *env {
+	t.Helper()
 	e := &env{t: t, ctx: context.Background(), sim: quotetest.Open(t), now: time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)}
 	e.ak = e.sim.NewAK(tpmquote.AKTemplate)
+	e.boot = boot
+	for _, ev := range e.boot {
+		e.sim.ExtendDigest(ev.PCR, ev.Digests[tpm2.TPMAlgSHA256])
+	}
 	e.sim.Extend(0, "firmware")
 	e.sim.Extend(4, "systemd-boot")
 	e.sim.Extend(7, "secure boot db")
@@ -74,9 +91,11 @@ func newEnv(t *testing.T) *env {
 		ready = quotetest.Extended(ready, phase)
 	}
 	e.policy = attest.Policy{
-		PCR11:  map[string]string{attest.PhaseInitrd: hex.EncodeToString(values[11]), attest.PhaseReady: hex.EncodeToString(ready)},
-		PCR15:  attest.PCR15LayerCertificates,
-		Golden: map[string]map[int]string{attest.Bank: {}},
+		ImageID:      "giantswarm-vm-base",
+		ImageVersion: "0.1.0",
+		PCR11:        map[string]string{attest.PhaseInitrd: hex.EncodeToString(values[11]), attest.PhaseReady: hex.EncodeToString(ready)},
+		PCR15:        attest.PCR15LayerCertificates,
+		Golden:       map[string]map[int]string{attest.Bank: {}},
 	}
 	for i := 0; i <= 7; i++ {
 		e.policy.Golden[attest.Bank][i] = hex.EncodeToString(values[i])
@@ -177,9 +196,7 @@ func (e *env) requestOver(nonce string, ak *quotetest.AK, stage imds.Stage, pcrs
 	}
 	req := imds.QuoteRequest{Stage: stage, Nonce: nonce, AKPub: ak.PubBytes, Quote: quote, Signature: sig,
 		PCRs: map[string]map[string]string{attest.Bank: bank}, UserspaceLog: bytes.Join(e.records, nil)}
-	if len(e.firmware) > 0 {
-		req.EventLog = quotetest.EncodeEventLog(e.firmware...)
-	}
+	req.EventLog = quotetest.EncodeEventLog(append(append([]tpmquote.Event(nil), e.boot...), e.firmware...)...)
 	return req
 }
 
@@ -588,9 +605,12 @@ func TestVerifierRejectsBadQuotes(t *testing.T) {
 // the two halves of the protocol meet on one simulator.
 func TestVerifierAcceptsAgentQuotes(t *testing.T) {
 	e := newEnv(t)
-	// No event logs: the host's are not the guest's and may be unreadable.
-	none := filepath.Join(t.TempDir(), "absent")
-	agent, err := quote.OpenSession(quote.Options{TPM: e.sim.Transport(), FirmwareLog: none, UserspaceLog: none})
+	// The firmware log is the env's boot configuration, not the host's,
+	// which is not the guest's and may be unreadable; no userspace log.
+	dir := t.TempDir()
+	firmware := filepath.Join(dir, "binary_bios_measurements")
+	require.NoError(t, os.WriteFile(firmware, quotetest.EncodeEventLog(e.boot...), 0o600))
+	agent, err := quote.OpenSession(quote.Options{TPM: e.sim.Transport(), FirmwareLog: firmware, UserspaceLog: filepath.Join(dir, "absent")})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = agent.Close() })
 	build := func(stage imds.Stage) imds.QuoteRequest {
@@ -873,4 +893,94 @@ func nilIfEmpty(s []string) []string {
 		return nil
 	}
 	return s
+}
+
+// TestVerifierBootConfig: the boot configuration a VM's first verified boot
+// measured into PCRs 1 and 5 (its boot variables and loader.conf) is in the
+// result for the VM service to keep; a later boot that measures another one,
+// or a partition table the image's disk does not have, is rejected.
+func TestVerifierBootConfig(t *testing.T) {
+	const image = "giantswarm-vm-base_0.1.0"
+	// What the env's boot measured of its configuration: the boot
+	// variables and loader.conf, each with its digest.
+	var recorded []string
+	for _, ev := range quotetest.BootConfig(image) {
+		name := ""
+		switch ev.Type {
+		case tpmquote.EventEFIVariableBoot:
+			v, err := tpmquote.ParseVariable(ev.Data)
+			require.NoError(t, err)
+			name = v.Name
+		case tpmquote.EventTag:
+			if ev.PCR == attest.PCRBootLoaderConfig {
+				name = attest.LoaderConf
+			}
+		}
+		if name != "" {
+			recorded = append(recorded, name+"="+hex.EncodeToString(ev.Digests[tpm2.TPMAlgSHA256]))
+		}
+	}
+	require.Len(t, recorded, 4)
+	t.Run("the first verified boot", func(t *testing.T) {
+		e := newEnv(t)
+		res := e.submit(e.request(e.ak, imds.StageInitrd))
+		require.True(t, res.Verified, res.Message)
+		assert.Contains(t, res.Message, ", pcr 1 and 5 boot configuration recorded, gpt of 8 partitions")
+		r, ok := e.v.Result(vmID, imds.StageInitrd)
+		require.True(t, ok)
+		assert.Equal(t, recorded, r.BootConfig, "the boot variables and loader.conf, in log order")
+		assert.True(t, strings.HasPrefix(r.BootConfig[0], "BootOrder="), r.BootConfig[0])
+
+		e.policy.BootConfig = recorded
+		res = e.submit(e.request(e.ak, imds.StageInitrd))
+		require.True(t, res.Verified, res.Message)
+		assert.Contains(t, res.Message, ", pcr 1 and 5 boot configuration as on the first verified boot, gpt of 8 partitions")
+	})
+
+	for name, tc := range map[string]struct {
+		boot []tpmquote.Event
+		want string
+		// same says the boot measured the recorded configuration.
+		same bool
+	}{
+		"a boot option changed": {
+			boot: replaceEvent(quotetest.BootConfig(image), 4, quotetest.BootVariable("Boot0001", []byte("Linux Boot Managex"))),
+			want: "pcr 1 and 5: the boot configuration changed since the vm's first verified boot: Boot0001 changed",
+		},
+		"loader.conf changed": {
+			boot: replaceEvent(quotetest.BootConfig(image), 11, quotetest.Tagged(5, quotetest.TagLoaderConf, "loader.conf", []byte("editor yes\n"))),
+			want: "pcr 1 and 5: the boot configuration changed since the vm's first verified boot: loader.conf changed",
+		},
+		"a partition added": {
+			boot: replaceEvent(quotetest.BootConfig(image), 10, quotetest.GPTEvent(append(quotetest.InstalledDisk(image),
+				tpmquote.Partition{Type: "0fc63daf-8483-4772-8e79-3d69d8477de4", Name: "data"})...)),
+			want: `pcr 5: the partition table holds a partition of type 0fc63daf-8483-4772-8e79-3d69d8477de4 ("data"), which the image does not define`,
+			same: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnvBooted(t, tc.boot)
+			e.policy.BootConfig = recorded
+			res := e.submit(e.request(e.ak, imds.StageInitrd))
+			assert.False(t, res.Verified)
+			assert.Equal(t, tc.want, res.Message)
+			r, ok := e.v.Result(vmID, imds.StageInitrd)
+			require.True(t, ok)
+			assert.Equal(t, tc.same, slices.Equal(recorded, r.BootConfig), "the result names what the boot measured: %v", r.BootConfig)
+		})
+	}
+
+	t.Run("the reference boot judges the partition table too", func(t *testing.T) {
+		e := newEnvBooted(t, replaceEvent(quotetest.BootConfig(image), 10, quotetest.GPTEvent(quotetest.InstalledDisk("giantswarm-vm-base_0.0.9")...)))
+		e.newRecorder()
+		res := e.submit(e.request(e.ak, imds.StageInitrd))
+		assert.False(t, res.Verified)
+		assert.Contains(t, res.Message, `pcr 5: a root partition is labelled "giantswarm-vm-base_0.0.9"`)
+	})
+}
+
+// replaceEvent is events with the one at i replaced by ev.
+func replaceEvent(events []tpmquote.Event, i int, ev tpmquote.Event) []tpmquote.Event {
+	events[i] = ev
+	return events
 }

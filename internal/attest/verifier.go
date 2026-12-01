@@ -38,8 +38,8 @@
 //     an enrolled AK is rejected);
 //  6. PCR 11 equals the policy's value for the stage's phase path;
 //  7. PCRs 0, 2-4, 6 and 7 equal the golden values (PCR 1 and 5 differ per
-//     VM, see goldenFirmwarePCRs; they are quoted and recorded, not
-//     compared); PCR 13 is compared at the ready stage against the value
+//     VM, see goldenFirmwarePCRs, and are judged in step 8); PCR 13 is
+//     compared at the ready stage against the value
 //     computed from the policy's sysexts entries of the VM's Kubernetes and
 //     CNI versions (or the pcr13 entry of a VM without CNI), or the
 //     os-separator alone for a VM without Kubernetes; it is never golden. A
@@ -62,7 +62,15 @@
 //     other command line that replaced or extended the UKI's own, is
 //     rejected and quoted in the message; at the initrd stage PCR 13 holds
 //     nothing but the os-separator (InitrdSysextPCRs), so an extension image
-//     from the ESP fails the quote that releases user-data;
+//     from the ESP fails the quote that releases user-data; the PCR 1 and 5
+//     events of the firmware event log replay to the quoted PCR 1 and 5,
+//     every one an event of a boot vm-manager starts and bound to what it
+//     claims where the log carries it (replayBootConfig), the boot disk's
+//     partition table holds the partitions of the image's installed disk and
+//     nothing else (checkPartitionTable), and the boot configuration the
+//     guest can change, the firmware's boot variables and systemd-boot's
+//     loader.conf, is the one the VM's first verified boot measured
+//     (Policy.BootConfig);
 //  9. at the ready stage, an image whose policy does not measure layer
 //     certificates (Policy.PCR15) cannot be served any; when the quote
 //     covers PCR 15 (always for an image that measures them, step 4; an
@@ -165,6 +173,11 @@ type Result struct {
 	// the ready quote's PCR 15 measured, in order, set once the userspace
 	// log replayed to the quoted value.
 	LayerCertificates []string `json:"layerCertificates,omitempty"`
+	// BootConfig is the boot configuration PCRs 1 and 5 measured, the
+	// firmware's boot variables and loader.conf as "<name>=<sha256>", set
+	// once the firmware log replayed to the quoted values; the VM service
+	// records the first verified boot's (Policy.BootConfig).
+	BootConfig []string `json:"bootConfig,omitempty"`
 }
 
 // pinMismatch is the rejection for a quote signed by another key than the
@@ -380,6 +393,14 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 	if err := kc.check(policy.KernelCmdlineExtra); err != nil {
 		return reject("%v", err)
 	}
+	bc, err := replayBootConfig(req.EventLog, req.UserspaceLog, values)
+	if err != nil {
+		return reject("%v", err)
+	}
+	res.BootConfig = bc.entries
+	if err := bc.check(policy); err != nil {
+		return reject("%v", err)
+	}
 	if got := res.PCRs[PCRSysext]; req.Stage == imds.StageInitrd && !slices.Contains(InitrdSysextPCRs(), got) {
 		return reject("pcr 13 at the initrd stage is %s, not %s: an extension image extended the initrd%s",
 			got, strings.Join(InitrdSysextPCRs(), " or "), loggedSysexts(req.EventLog))
@@ -405,7 +426,7 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 		verdict = "recorded"
 	}
 	res.Message = fmt.Sprintf("%s: ak %s %s, pcr 11 phase %s", verdict, short(q.AKFingerprint), Certified, phase)
-	res.Message += ", " + kc.summary()
+	res.Message += ", " + kc.summary() + ", " + bc.summary(policy)
 	if sysext != "" {
 		res.Message += ", pcr 13 " + sysext
 	}
@@ -552,6 +573,7 @@ func (r Result) clone() Result {
 		r.PCRs = pcrs
 	}
 	r.LayerCertificates = append([]string(nil), r.LayerCertificates...)
+	r.BootConfig = append([]string(nil), r.BootConfig...)
 	return r
 }
 

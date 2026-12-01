@@ -303,19 +303,26 @@ closed it; open follow-ups are scheduled in [plan.md](plan.md).
   deletes every `kubernetes_*.raw` other than the requested version before it refreshes;
   exactly one file, one merged extension, one PCR 13 measurement per boot. A changed
   `/kubernetes-version` takes effect on the next boot (no live switch of a running node).
-- **PCR 1 and 5 are per VM.** Implemented by exclusion (#32, `attest.GoldenIndexes`). The
-  first golden-path boot showed
-  them differing between two VMs on the same firmware and image: EDK2 measures the SMBIOS
-  tables into PCR 1 (`SmbiosMeasurementDxe`, type 11 OEM strings are not filtered), and
-  vm-manager's type 11 strings are per-VM credentials (hostname, machine ID, SSH key,
-  notify socket), as is the `Boot####` entry whose device path carries the ESP's
-  partition GUID; PCR 5 holds the GPT of the installed disk with per-install partition
-  UUIDs. `attest.GoldenIndexes` is therefore 0, 2-4, 6 and 7 (PCR 13 is computed); PCR 1 and 5 stay in
-  every quote and in `get_vm_attestation` for forensics. The integrity story rests on 0
-  (firmware), 4 (boot loader and UKI), 7 (Secure Boot policy), 11 (UKI and phases) and
-  13 (sysext). A per-VM prediction of 1 and 5 by replaying the firmware event log the
-  agent already posts (`event_log`) against what vm-manager itself passed as SMBIOS and
-  what sysinstall wrote as GPT is the follow-up if they are wanted.
+- **PCR 1 and 5 are per VM.** Implemented by event-log replay (#316,
+  `internal/attest/bootconfig.go`, `e2e/boot_config_attestation_test.go`). They differ
+  between two VMs on the same firmware and image, so `attest.GoldenIndexes` is 0, 2-4, 6 and
+  7: EDK2 measures the ACPI tables (sized for the VM) and the SMBIOS tables into PCR 1
+  (`SmbiosMeasurementDxe`, type 11 OEM strings are not filtered, and vm-manager's are per-VM
+  credentials: hostname, machine ID, SSH key, notify socket), as is the `Boot####` entry
+  whose device path carries the ESP's partition GUID; PCR 5 holds the GPT of the installed
+  disk with per-install partition UUIDs. The verifier replays the PCR 1 and 5 events of the
+  firmware event log (and the initrd's os-separator from the userspace log) to the quoted
+  values, every event one a boot vm-manager starts has and bound to its data where the log
+  carries it. What the guest can change is judged: the GPT must hold the partitions of the
+  image's installed disk and nothing else (`installedDisk`, kept equal to
+  `repart.sysinstall.d` by a test: types, labels with the image's id and version or
+  `_empty`, attributes, counts), so a partition added, retyped, relabelled or given another
+  attribute fails the next boot; `BootOrder`, the `Boot####` options and systemd-boot's
+  `loader.conf` must be what the VM's first verified boot measured (the record's
+  `bootConfig`; before that boot only vm-manager's installer wrote them). The ACPI and SMBIOS
+  tables and the SMBIOS structures systemd-boot and systemd-stub measure come from QEMU and
+  vm-manager's arguments; the guest cannot write them, they are replayed, not compared, so a
+  host's QEMU update does not fail its VMs.
 - **The ESP and the kernel command line.** Implemented (#293,
   `e2e/kernel_cmdline_attestation_test.go`). The installed ESP is writable for root on a
   node. With Secure Boot off, systemd-stub used a command line a Type #1 entry's `options`
@@ -399,8 +406,9 @@ signature over the quote with `ak_pub`, nonce match,
 PCR digest matches `pcrs`, PCR 11 equals the value computed with `systemd-measure calculate`
 for the image's UKI and the stage's phase path (`enter-initrd` for `initrd`,
 `enter-initrd:leave-initrd:sysinit:ready` for `ready`), PCRs 0, 2-4, 6 and 7 equal the
-image policy's golden values recorded by `vm-manager image golden` (PCR 1 and 5 are quoted
-and recorded, not compared: see the open point below), and at `ready` PCR 13 equals the
+image policy's golden values recorded by `vm-manager image golden` (PCR 1 and 5 differ per
+VM: the firmware event log is replayed against them, see the point above), and at `ready`
+PCR 13 equals the
 value computed from the policy's `sysexts` entries of the VM's Kubernetes and CNI
 versions (written by `images/scripts/verify-sysext`; the os-separator alone when the VM has
 none). The image's

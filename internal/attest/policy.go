@@ -43,14 +43,13 @@ var firmwarePCRs = []int{0, 1, 2, 3, 4, 5, 6, 7}
 // goldenFirmwarePCRs are the firmware PCRs a golden value recorded on one
 // known-good boot can vouch for on every VM of the same firmware and image:
 // 0 (firmware code), 2 and 3 (option ROMs), 4 (boot loader and UKI), 6
-// (nothing but the os-separator), 7 (Secure Boot policy). PCR 1 and 5 are
-// quoted and recorded but differ per VM by construction, so they are not
-// compared: EDK2 measures the SMBIOS tables into PCR 1, and vm-manager's type
-// 11 strings carry per-VM credentials (hostname, machine ID, SSH key, notify
-// socket), as does the Boot#### entry with the ESP's partition GUID; PCR 5
-// holds the GPT of the installed disk with its per-install partition UUIDs.
-// Both are in the firmware event log the agent posts (QuoteRequest.EventLog)
-// for a replay-based check per VM (docs/design.md, open points).
+// (nothing but the os-separator), 7 (Secure Boot policy). PCR 1 and 5 differ
+// per VM by construction, so no golden value vouches for them: EDK2
+// measures the ACPI and SMBIOS tables into PCR 1, whose size and type 11
+// strings are the VM's (hostname, machine ID, SSH key, notify socket), as
+// is the Boot#### entry with the ESP's partition GUID; PCR 5 holds the GPT
+// of the installed disk with its per-install partition UUIDs. The verifier
+// replays the firmware event log against both (replayBootConfig).
 var goldenFirmwarePCRs = []int{0, 2, 3, 4, 6, 7}
 
 // GoldenIndexes are the PCRs `vm-manager image golden` records and the
@@ -153,6 +152,12 @@ type Policy struct {
 	// this command line and no other. The PolicyProvider sets it;
 	// policy.json does not carry it.
 	KernelCmdlineExtra string `json:"-"`
+	// BootConfig is the boot configuration the VM's first verified boot
+	// measured into PCRs 1 and 5 (the firmware's boot variables and
+	// loader.conf, Result.BootConfig), which every later boot must measure
+	// again; empty until the VM had one. The PolicyProvider sets it from the
+	// VM's record; policy.json does not carry it.
+	BootConfig []string `json:"-"`
 }
 
 // Firmware identifies a build of the firmware code image VMs boot with, as
