@@ -212,7 +212,7 @@ func (h *harness) start() {
 
 func (h *harness) spec(name string) vm.Spec {
 	return vm.Spec{Name: name, CPUs: 2, MemoryMiB: 2048, DiskGiB: 10, Network: testNetwork,
-		UserData: []byte(`{"ignition":{"version":"3.4.0"}}`), SSHAuthorizedKeys: []string{"ssh-ed25519 AAAAuser user@laptop"},
+		UserData: []byte(`{"ignition":{"version":"3.4.0"}}`),
 		Metadata: map[string]string{"role": "control-plane"}}
 }
 
@@ -331,7 +331,6 @@ func TestCreateValidation(t *testing.T) {
 		{"unknown cni version", func(s *vm.Spec) { s.CNIVersion = "cilium-0.0.1" }, apierr.ErrInvalid},
 		{"bad waitFor", func(s *vm.Spec) { s.WaitFor = "soon" }, apierr.ErrInvalid},
 		{"bad metadata key", func(s *vm.Spec) { s.Metadata = map[string]string{"a/b": "c"} }, apierr.ErrInvalid},
-		{"multiline ssh key", func(s *vm.Spec) { s.SSHAuthorizedKeys = []string{"a\nb"} }, apierr.ErrInvalid},
 		{"layer certificate garbage", func(s *vm.Spec) { s.LayerCertificates = []string{"junk"} }, apierr.ErrInvalid},
 	}
 	for _, tc := range tests {
@@ -389,7 +388,7 @@ func TestLifecycleInstallBootReady(t *testing.T) {
 	assert.Equal(t, "vsock-stream:2:4711", a.Credentials[qemu.CredentialNotifySocket])
 	assert.Equal(t, v.MachineID, a.Credentials[qemu.CredentialMachineID])
 	assert.Equal(t, "node1", a.Credentials[qemu.CredentialHostname])
-	assert.Equal(t, v.SSHPublicKey+"\nssh-ed25519 AAAAuser user@laptop\n", a.Credentials[qemu.CredentialSSHAuthorizedKeysRoot])
+	assert.Equal(t, v.SSHPublicKey+"\n", a.Credentials[qemu.CredentialSSHAuthorizedKeysRoot], "root's one key is vm-manager's")
 	assert.Equal(t, []qemu.Netdev{{ID: "net0", Backend: "stream,addr.type=unix,addr.path=/run/lan/" + v.ID + ".sock,reconnect-ms=1000", MAC: v.MAC}}, a.Netdevs)
 	assert.Equal(t, filepath.Join(v.Paths.TPMState, "swtpm.sock"), a.TPMSocket)
 	assert.Equal(t, v.Paths.OVMFVars, a.OVMFVars)
@@ -867,7 +866,7 @@ func TestAttestationGating(t *testing.T) {
 	assert.Equal(t, testNetwork, inst.Zone)
 	assert.Equal(t, "1.32.0", inst.KubernetesVersion)
 	assert.Equal(t, "cilium-1.20.5", inst.CNIVersion)
-	assert.Equal(t, []string{v.SSHPublicKey, "ssh-ed25519 AAAAuser user@laptop"}, inst.SSHAuthorizedKeys)
+	assert.Equal(t, []string{v.SSHPublicKey}, inst.SSHAuthorizedKeys, "the IMDS serves vm-manager's key alone")
 	assert.Equal(t, map[string]string{"role": "control-plane"}, inst.Metadata)
 	assert.JSONEq(t, `{"ignition":{"version":"3.4.0"}}`, string(inst.UserData))
 	assert.False(t, inst.UserDataReleased, "gated until the initrd quote verifies")

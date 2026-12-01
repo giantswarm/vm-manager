@@ -41,7 +41,6 @@ func TestNetworkIMDSUserDataGone(t *testing.T) {
 	requireHost(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 	imageDir := privateImageDir(t, image.Dir, filepath.Join(dir, "images"), images.SysupdateDirName)
 	srv := startServer(ctx, t, dir, imageDir, "--attestation=verify", flagLearnGolden)
 	m := newMCPClient(ctx, t, srv.URL)
@@ -54,7 +53,6 @@ func TestNetworkIMDSUserDataGone(t *testing.T) {
 		"name":                userDataGoneVM,
 		"hostname":            userDataGoneVM,
 		"network":             userDataGoneNetwork,
-		"ssh_authorized_keys": []string{testKey},
 		"user_data":           userData,
 		"require_attestation": true,
 		"wait_for":            string(vm.WaitReady),

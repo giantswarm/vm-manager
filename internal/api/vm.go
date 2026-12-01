@@ -55,7 +55,6 @@ type CreateVMRequest struct {
 	DiskGiB            int               `json:"disk_gib,omitempty"`
 	Network            string            `json:"network,omitempty"`
 	UserData           string            `json:"user_data,omitempty"`
-	SSHAuthorizedKeys  []string          `json:"ssh_authorized_keys,omitempty"`
 	Hostname           string            `json:"hostname,omitempty"`
 	Metadata           map[string]string `json:"metadata,omitempty"`
 	RequireAttestation *bool             `json:"require_attestation,omitempty"`
@@ -75,7 +74,6 @@ func (r CreateVMRequest) spec(defaultNetwork string) vm.Spec {
 		MemoryMiB:          r.MemoryMiB,
 		DiskGiB:            r.DiskGiB,
 		Network:            r.Network,
-		SSHAuthorizedKeys:  r.SSHAuthorizedKeys,
 		Hostname:           r.Hostname,
 		Metadata:           r.Metadata,
 		LayerCertificates:  r.LayerCertificates,

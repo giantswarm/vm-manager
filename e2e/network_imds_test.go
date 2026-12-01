@@ -101,7 +101,6 @@ func TestNetworkIMDS(t *testing.T) {
 	requireHost(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 
 	// Without its sysupdate tree the image offers no Kubernetes version, so
 	// create_vm pins none and the IMDS has no /kubernetes-version: the plain
@@ -130,7 +129,6 @@ func TestNetworkIMDS(t *testing.T) {
 		"name":                apiVMName,
 		"hostname":            apiHostname,
 		"network":             apiNetwork,
-		"ssh_authorized_keys": []string{testKey},
 		"require_attestation": false,
 		"wait_for":            string(vm.WaitReady),
 	}, &v)
@@ -159,7 +157,7 @@ func TestNetworkIMDS(t *testing.T) {
 
 	g := &guest{m: m, id: v.ID}
 	g.waitSSH(ctx)
-	assertGuest(ctx, t, g, v, testKey)
+	assertGuest(ctx, t, g, v)
 	assertGuestNetworkSurface(ctx, t, g)
 	assertNoKubernetes(ctx, t, g)
 
@@ -206,13 +204,15 @@ func TestNetworkIMDS(t *testing.T) {
 // firstboot.hostname and ssh.authorized_keys.root), so the static hostname
 // alone proves nothing about the IMDS; what does is systemd-imds answering
 // over the virtual network, the import unit's journal and its credentials.
-func assertGuest(ctx context.Context, t *testing.T, g *guest, v vm.VM, testKey string) {
+func assertGuest(ctx context.Context, t *testing.T, g *guest, v vm.VM) {
 	t.Helper()
 	assert.Equal(t, apiHostname, g.sh(ctx, "hostnamectl --static"), "static hostname")
 
 	assert.Equal(t, apiHostname, g.sh(ctx, guestIMDS+" -K hostname"), "IMDS /hostname")
 	assert.Equal(t, v.SSHPublicKey, g.sh(ctx, guestIMDS+" -K ssh-key"), "IMDS /public-keys/0 is vm-manager's per-VM key")
-	assert.Equal(t, testKey, g.sh(ctx, guestIMDS+" /public-keys/1"), "IMDS /public-keys/1 is the caller's key")
+	other, err := g.run(ctx, guestIMDS+" /public-keys/1")
+	require.NoError(t, err)
+	assert.NotEqual(t, 0, other.ExitCode, "the IMDS serves no second key: %q", other.Stdout)
 	assert.Equal(t, v.ID, g.sh(ctx, guestIMDS+" /instance-id"), "IMDS /instance-id")
 
 	journal := g.sh(ctx, "journalctl -b -u "+importUnit+" -o cat --no-pager")
@@ -224,8 +224,7 @@ func assertGuest(ctx context.Context, t *testing.T, g *guest, v vm.VM, testKey s
 	assert.Contains(t, g.sh(ctx, "cat "+guestCredstore+"/ssh.authorized_keys.root"), v.SSHPublicKey, "credential imported from the IMDS")
 
 	authorized := g.sh(ctx, "cat /root/.ssh/authorized_keys")
-	assert.Contains(t, authorized, v.SSHPublicKey, "root's authorized_keys lacks vm-manager's key")
-	assert.Contains(t, authorized, testKey, "root's authorized_keys lacks the caller's key")
+	assert.Equal(t, v.SSHPublicKey, authorized, "root's authorized_keys is vm-manager's per-VM key alone")
 
 	failed := g.sh(ctx, "systemctl --failed --no-legend --plain")
 	assert.Empty(t, failed, "failed units in the installed system:\n%s", failed)

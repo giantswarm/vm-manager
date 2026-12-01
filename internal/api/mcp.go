@@ -60,7 +60,6 @@ const (
 	argDiskGiB            = "disk_gib"
 	argNetwork            = "network"
 	argUserData           = "user_data"
-	argSSHAuthorizedKeys  = "ssh_authorized_keys"
 	argHostname           = "hostname"
 	argMetadata           = "metadata"
 	argRequireAttestation = "require_attestation"
@@ -242,7 +241,6 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 		mcp.WithNumber(argDiskGiB, mcp.Description(fmt.Sprintf("Disk size in GiB, default %d", DefaultDiskGiB))),
 		mcp.WithString(argNetwork, mcp.Description(fmt.Sprintf("Network to attach to, default %q, which every caller shares and which refuses user_data", defaultNetwork))),
 		mcp.WithString(argUserData, mcp.Description("CAPI bootstrap data as Ignition JSON, served at /user-data after attestation, deleted once the first boot is past Ignition; omit for the bare OS")),
-		mcp.WithArray(argSSHAuthorizedKeys, mcp.Description("Public keys appended to root's authorized keys, after vm-manager's own per-VM key"), mcp.WithStringItems()),
 		mcp.WithString(argHostname, mcp.Description("Guest hostname, default: the name")),
 		mcp.WithObject(argMetadata, mcp.Description("String key/value pairs served as /metadata/<key>"), mcp.AdditionalProperties(map[string]any{"type": "string"})),
 		mcp.WithBoolean(argRequireAttestation, mcp.Description("Release user-data only after a verified initrd quote, default true; false releases it as soon as the installed boot starts")),

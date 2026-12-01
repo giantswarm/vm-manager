@@ -49,7 +49,6 @@ func TestKubernetesVersions(t *testing.T) {
 	requireHost(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 
 	sums := readSHA256SUMS(t, filepath.Join(image.Dir, "sysupdate", "kubernetes", "SHA256SUMS"))
 	policy := readPolicy(t, filepath.Join(image.Dir, "policy.json"))
@@ -105,7 +104,6 @@ func TestKubernetesVersions(t *testing.T) {
 			"name":                name,
 			"hostname":            name,
 			"network":             versionsNetwork,
-			"ssh_authorized_keys": []string{testKey},
 			"kubernetes_version":  n.version,
 			"require_attestation": false,
 			"wait_for":            string(vm.WaitReady),

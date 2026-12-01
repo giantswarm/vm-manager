@@ -275,8 +275,7 @@ func TestMCPContract(t *testing.T) {
 	s.call(api.ToolCreateVM, map[string]any{
 		"name": "node-1", "network": testNetwork, "wait_for": "none",
 		"user_data": `{"ignition":{"version":"3.4.0"}}`, "metadata": map[string]any{"role": "control-plane"},
-		"ssh_authorized_keys": []string{"ssh-ed25519 AAAA user@laptop"},
-		"layer_certificates":  []string{cert.PEM},
+		"layer_certificates": []string{cert.PEM},
 	}, &v)
 	assert.NotEmpty(t, v.ID)
 	assert.Equal(t, vm.StateInstalling, v.State)

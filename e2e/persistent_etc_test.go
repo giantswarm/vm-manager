@@ -74,7 +74,6 @@ func TestPersistentEtc(t *testing.T) {
 	requireHost(t)
 	image := locateImage(t)
 	dir := stateDir(t)
-	_, testKey := generateSSHKey(t, dir)
 
 	srv := startServer(ctx, t, dir, image.Dir, flagLearnGolden)
 	m := newMCPClient(ctx, t, srv.URL)
@@ -87,7 +86,6 @@ func TestPersistentEtc(t *testing.T) {
 		"name":                etcVMName,
 		"hostname":            etcHostname,
 		"network":             etcNetwork,
-		"ssh_authorized_keys": []string{testKey},
 		"require_attestation": false,
 		"wait_for":            string(vm.WaitReady),
 	}, &v)

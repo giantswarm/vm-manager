@@ -53,7 +53,7 @@ func instanceOf(e *entry) imds.Instance {
 		Hostname:          rec.Hostname,
 		Region:            rec.Region,
 		Zone:              rec.Zone,
-		SSHAuthorizedKeys: append([]string{rec.SSHPublicKey}, rec.SSHAuthorizedKeys...),
+		SSHAuthorizedKeys: []string{rec.SSHPublicKey},
 		KubernetesVersion: rec.KubernetesVersion,
 		CNIVersion:        rec.CNIVersion,
 		LayerCertificates: rec.LayerCertificates,

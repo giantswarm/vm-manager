@@ -612,10 +612,6 @@ components:
           description: >-
             CAPI bootstrap data as Ignition JSON, served at /user-data only after attestation and deleted once the
             first boot is past Ignition. Refused on the default network.
-        ssh_authorized_keys:
-          type: array
-          items:
-            type: string
         hostname:
           type: string
         metadata:
@@ -730,10 +726,6 @@ components:
           type: integer
         network:
           type: string
-        sshAuthorizedKeys:
-          type: array
-          items:
-            type: string
         hostname:
           type: string
         metadata:

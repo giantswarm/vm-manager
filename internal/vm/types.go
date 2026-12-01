@@ -101,9 +101,6 @@ type Spec struct {
 	// UserData is the CAPI bootstrap data (Ignition JSON) served as /user-data
 	// once released; kept in its own file, never in vm.json.
 	UserData []byte `json:"-"`
-	// SSHAuthorizedKeys are appended to the guest's root authorized keys,
-	// after vm-manager's own per-VM key.
-	SSHAuthorizedKeys []string `json:"sshAuthorizedKeys,omitempty"`
 	// Hostname defaults to Name.
 	Hostname string `json:"hostname,omitempty"`
 	// Metadata is served as /metadata/<key>.
@@ -240,7 +237,6 @@ type VM struct {
 // clone returns a copy the caller may hand out.
 func (v *VM) clone() *VM {
 	c := *v
-	c.SSHAuthorizedKeys = append([]string(nil), v.SSHAuthorizedKeys...)
 	c.LayerCertificates = append([]string(nil), v.LayerCertificates...)
 	if v.Metadata != nil {
 		c.Metadata = make(map[string]string, len(v.Metadata))
@@ -308,12 +304,6 @@ func (s *Spec) validate() error {
 	for k := range s.Metadata {
 		if k == "" || strings.ContainsAny(k, "/ \t\n") {
 			problems = append(problems, fmt.Sprintf("metadata key %q must not be empty or contain slashes or spaces", k))
-		}
-	}
-	for _, key := range s.SSHAuthorizedKeys {
-		if strings.ContainsAny(key, "\n\r") {
-			problems = append(problems, "ssh authorized keys must be single lines")
-			break
 		}
 	}
 	if certs, err := layercert.Normalize(s.LayerCertificates); err != nil {
