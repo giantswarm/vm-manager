@@ -10,7 +10,7 @@ require (
 	github.com/elastic/go-seccomp-bpf v1.6.0
 	github.com/giantswarm/mcp-oauth v1.24.0
 	github.com/giantswarm/mcp-toolkit v0.16.0
-	github.com/giantswarm/mcp-toolkit/telemetry v0.1.0
+	github.com/giantswarm/mcp-toolkit/telemetry v0.1.1
 	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/google/go-containerregistry v0.22.1
 	github.com/google/go-tpm v0.9.8
