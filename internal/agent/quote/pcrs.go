@@ -94,8 +94,8 @@ func hexPCRs(values map[uint][]byte) map[string]string {
 	return out
 }
 
-// DecodeNonce turns the hex nonce from /attest/nonce into the qualifying
-// data bytes of the quote.
+// DecodeNonce turns the hex nonce of a challenge (Session.Activate) into
+// the qualifying data bytes of the quote.
 func DecodeNonce(nonce string) ([]byte, error) {
 	if nonce == "" {
 		return nil, errors.New("empty nonce")

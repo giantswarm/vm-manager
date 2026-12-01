@@ -30,7 +30,7 @@
 //	/cni-version                   GET     CNI sysext version, the same way
 //	/layer-certificates            GET     installation layer certificates, see below
 //	/metadata/<k>                  GET     free-form per-VM values
-//	/attest/nonce                  GET     fresh nonce for the TPM quote
+//	/attest/challenge              POST    ChallengeRequest JSON -> Challenge JSON
 //	/attest/quote                  POST    QuoteRequest JSON -> QuoteResult JSON
 //	/report                        POST    systemd-report upload --url= sink
 //	/sysupdate/<component>/<file>  GET     SHA256SUMS, SHA256SUMS.gpg and artifacts

@@ -10,16 +10,11 @@ import (
 	"github.com/giantswarm/vm-manager/internal/tpmquote"
 )
 
-// Persistent handles. Both lie in the owner-controlled persistent range, in
-// the block the TCG registry sets aside for endorsement-hierarchy objects.
-const (
-	// AKHandle is where the attestation key is made persistent; the verifier
-	// pins the public key it sees there on first use.
-	AKHandle tpm2.TPMHandle = 0x81010002
-	// EKHandle is the TCG-assigned handle of the RSA-2048 EK. It is read when
-	// a TPM has one; otherwise the EK is derived transiently from RSAEKTemplate.
-	EKHandle tpm2.TPMHandle = 0x81010001
-)
+// AKHandle is where the attestation key is made persistent, in the
+// owner-controlled persistent range, in the block the TCG registry sets
+// aside for endorsement-hierarchy objects; the verifier certifies the key
+// against the VM's endorsement key on every quote and pins it on the first.
+const AKHandle tpm2.TPMHandle = 0x81010002
 
 // AK is the loaded persistent attestation key.
 type AK struct {
@@ -157,26 +152,6 @@ func (ak *AK) Quote(tpm transport.TPM, alg tpm2.TPMAlgID, pcrs []uint, nonce []b
 		return nil, nil, err
 	}
 	return rsp.Quoted.Bytes(), tpm2.Marshal(&rsp.Signature), nil
-}
-
-// EKPublic returns the endorsement key's TPMT_PUBLIC bytes: the object at
-// EKHandle when the TPM persists one, otherwise the primary derived from
-// RSAEKTemplate, flushed again after reading.
-func EKPublic(tpm transport.TPM) ([]byte, error) {
-	if rsp, err := (tpm2.ReadPublic{ObjectHandle: EKHandle}).Execute(tpm); err == nil {
-		return rsp.OutPublic.Bytes(), nil
-	} else if !errors.Is(err, tpm2.TPMRCHandle) {
-		return nil, fmt.Errorf("read public 0x%x: %w", uint32(EKHandle), err)
-	}
-	ek, err := tpm2.CreatePrimary{
-		PrimaryHandle: tpm2.TPMRHEndorsement,
-		InPublic:      tpm2.New2B(tpm2.RSAEKTemplate),
-	}.Execute(tpm)
-	if err != nil {
-		return nil, fmt.Errorf("create ek: %w", err)
-	}
-	defer flush(tpm, ek.ObjectHandle)
-	return ek.OutPublic.Bytes(), nil
 }
 
 // flush releases a transient object; a failure only leaks a slot until the

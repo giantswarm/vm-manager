@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/vm-manager/internal/imds"
+	"github.com/giantswarm/vm-manager/internal/imds/imdstest"
 	"github.com/giantswarm/vm-manager/internal/network"
 	"github.com/giantswarm/vm-manager/internal/vm"
 	"github.com/giantswarm/vm-manager/internal/vm/vmtest"
@@ -64,16 +65,24 @@ func (c *imdsClient) get(key string) (int, string) {
 	return c.do(http.MethodGet, key, nil)
 }
 
+// nonce asks for a challenge for imdstest.AKPub and recovers its nonce, as
+// the guest's vm-agent does.
 func (c *imdsClient) nonce() string {
 	c.t.Helper()
-	code, body := c.get("/attest/nonce")
+	req, err := json.Marshal(imds.ChallengeRequest{AKPub: imdstest.AKPub})
+	require.NoError(c.t, err)
+	code, body := c.do(http.MethodPost, "/attest/challenge", req)
 	require.Equal(c.t, http.StatusOK, code, body)
-	return body
+	var ch imds.Challenge
+	require.NoError(c.t, json.Unmarshal([]byte(body), &ch))
+	nonce, err := imdstest.Activate(ch)
+	require.NoError(c.t, err)
+	return nonce
 }
 
 func (c *imdsClient) quote(stage imds.Stage, nonce string) (int, imds.QuoteResult) {
 	c.t.Helper()
-	body, err := json.Marshal(imds.QuoteRequest{Stage: stage, Nonce: nonce, AKPub: []byte("ak"), Quote: []byte("q"),
+	body, err := json.Marshal(imds.QuoteRequest{Stage: stage, Nonce: nonce, AKPub: imdstest.AKPub, Quote: []byte("q"),
 		Signature: []byte("s"), PCRs: map[string]map[string]string{"sha256": {"11": "00"}}})
 	require.NoError(c.t, err)
 	code, out := c.do(http.MethodPost, "/attest/quote", body)

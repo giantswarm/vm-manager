@@ -432,6 +432,9 @@ func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, 
 	if err := s.prepareRun(e, phase, img, att.SocketPath); err != nil {
 		return nil, err
 	}
+	if err := s.readEndorsementKey(ctx, e); err != nil {
+		return nil, err
+	}
 	rec = s.snapshot(e)
 	t, err := s.opts.TPM.Start(ctx, s.tpmConfig(rec))
 	if err != nil {
@@ -477,6 +480,26 @@ func (s *Service) startProcess(ctx context.Context, e *entry, phase qemu.Phase, 
 	p.wait = inst.Wait()
 	p.cmdlineExtra = spec.KernelCmdlineExtra
 	return p, nil
+}
+
+// readEndorsementKey reads the endorsement key of the VM's vTPM into its
+// record when the record has none yet: on the VM's first start, before the
+// installer's QEMU, so the key comes from the vTPM and from no guest, and
+// on the next start of a VM recorded before vm-manager read them. Every
+// attestation key of the VM is certified against it (EndorsementKey).
+func (s *Service) readEndorsementKey(ctx context.Context, e *entry) error {
+	rec := s.snapshot(e)
+	if len(rec.EndorsementKey) > 0 {
+		return nil
+	}
+	ek, err := s.opts.TPM.EndorsementKey(ctx, s.tpmConfig(rec))
+	if err != nil {
+		return fmt.Errorf("read the vtpm's endorsement key: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e.rec.EndorsementKey = ek
+	return s.persist(e)
 }
 
 // prepareRun readies the VM's directory for a fresh start of its processes:
@@ -833,9 +856,9 @@ func (s *Service) boot(e *entry) {
 
 // startBoot starts phase B; the caller holds e.opMu and there is no process.
 func (s *Service) startBoot(ctx context.Context, e *entry) error {
-	// A quote of this boot is taken over a nonce this boot fetched: one an
-	// earlier boot fetched and kept (with a quote of that boot's PCRs) is
-	// unknown from now on.
+	// A quote of this boot is taken over the nonce of a challenge of this
+	// boot: one an earlier boot recovered and kept (with a quote of that
+	// boot's PCRs) is unknown from now on.
 	if r, ok := s.opts.Attestor.(NonceResetter); ok {
 		r.ResetNonces(e.rec.ID)
 	}

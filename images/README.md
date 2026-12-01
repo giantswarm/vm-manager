@@ -222,7 +222,7 @@ cache, `make images verify` (everything, warm) ~30 s.
   routes pod traffic past netfilter (Cilium's eBPF host routing, which needs eBPF
   masquerading) is not covered by it; a cluster-wide network policy that denies
   169.254.169.254/32 to pods is the defense in depth either way. The cluster e2e requests
-  `/user-data`, `/attest/nonce` and `/report` from a pod's network namespace and is refused
+  `/user-data`, `/attest/challenge` and `/report` from a pod's network namespace and is refused
   for each, while the node reaches the IMDS.
 
 ## Ignition

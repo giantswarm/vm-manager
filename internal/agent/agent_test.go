@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/giantswarm/vm-manager/internal/apierr"
 	"github.com/giantswarm/vm-manager/internal/imds"
 	"github.com/giantswarm/vm-manager/internal/imds/imdstest"
 )
@@ -42,7 +44,8 @@ func (noVM) LookupByIP(context.Context, netip.Addr) (imds.Instance, bool) {
 	return imds.Instance{}, false
 }
 
-// recordingAttestor hands out a fixed nonce and records the quote it gets.
+// recordingAttestor hands out a fixed nonce in the clear and records the
+// quote it gets.
 type recordingAttestor struct {
 	verified bool
 	message  string
@@ -50,7 +53,9 @@ type recordingAttestor struct {
 	got      atomic.Pointer[imds.QuoteRequest]
 }
 
-func (a *recordingAttestor) Nonce(context.Context, string) (string, error) { return testNonce, a.err }
+func (a *recordingAttestor) Challenge(context.Context, string, []byte) (imds.Challenge, error) {
+	return imds.Challenge{CredentialBlob: []byte(testNonce), EncryptedSecret: []byte("sealed")}, a.err
+}
 
 func (a *recordingAttestor) SubmitQuote(_ context.Context, _ string, req imds.QuoteRequest) (imds.QuoteResult, error) {
 	a.got.Store(&req)
@@ -80,10 +85,34 @@ func newIMDS(t *testing.T, resolver imds.Resolver, attestor imds.Attestor) strin
 func fakeQuote(stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
 	return imds.QuoteRequest{
 		Stage: stage, Nonce: nonce,
-		AKPub: []byte("ak"), EKPub: []byte("ek"), Quote: []byte("quoted"), Signature: []byte("sig"),
+		AKPub: imdstest.AKPub, Quote: []byte("quoted"), Signature: []byte("sig"),
 		PCRs:     map[string]map[string]string{"sha256": {"0": "00", "11": "0b"}},
 		EventLog: []byte("log"),
 	}, nil
+}
+
+// fakeTPM is the guest's TPM without one: it names imdstest.AKPub, recovers
+// the nonce the test attestors put in the clear (imdstest.Activate) and
+// quotes with quote, fakeQuote when nil.
+type fakeTPM struct {
+	quote       func(imds.Stage, string) (imds.QuoteRequest, error)
+	activateErr error
+}
+
+func (fakeTPM) AKPublic() []byte { return imdstest.AKPub }
+
+func (f fakeTPM) Activate(c imds.Challenge) (string, error) {
+	if f.activateErr != nil {
+		return "", f.activateErr
+	}
+	return imdstest.Activate(c)
+}
+
+func (f fakeTPM) Quote(stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
+	if f.quote != nil {
+		return f.quote(stage, nonce)
+	}
+	return fakeQuote(stage, nonce)
 }
 
 func TestAttestVerifiedThroughTheRealIMDS(t *testing.T) {
@@ -91,7 +120,7 @@ func TestAttestVerifiedThroughTheRealIMDS(t *testing.T) {
 	url := newIMDS(t, anyVM{}, attestor)
 
 	res, err := Attest(context.Background(), Config{
-		IMDSURL: url, Stage: imds.StageInitrd, Quote: fakeQuote, Logger: quiet, UserAgent: "vm-agent/test",
+		IMDSURL: url, Stage: imds.StageInitrd, TPM: fakeTPM{}, Logger: quiet, UserAgent: "vm-agent/test",
 	})
 	require.NoError(t, err)
 	assert.True(t, res.Verified)
@@ -101,7 +130,7 @@ func TestAttestVerifiedThroughTheRealIMDS(t *testing.T) {
 	// The nonce came from the IMDS and was consumed: a second run with the
 	// same nonce must be rejected, which also exercises ErrRejected.
 	res, err = Attest(context.Background(), Config{
-		IMDSURL: url, Stage: imds.StageReady, Quote: fakeQuote, Logger: quiet, Nonce: testNonce,
+		IMDSURL: url, Stage: imds.StageReady, TPM: fakeTPM{}, Logger: quiet, Nonce: testNonce,
 	})
 	assert.ErrorIs(t, err, ErrRejected)
 	assert.ErrorContains(t, err, "unknown or expired nonce")
@@ -113,7 +142,7 @@ func TestAttestJSONShape(t *testing.T) {
 	attestor := &recordingAttestor{verified: true}
 	url := newIMDS(t, anyVM{}, attestor)
 
-	_, err := Attest(context.Background(), Config{IMDSURL: url, Stage: imds.StageReady, Quote: fakeQuote, Logger: quiet})
+	_, err := Attest(context.Background(), Config{IMDSURL: url, Stage: imds.StageReady, TPM: fakeTPM{}, Logger: quiet})
 	require.NoError(t, err)
 
 	got := attestor.got.Load()
@@ -127,44 +156,54 @@ func TestAttestOutcomes(t *testing.T) {
 		name     string
 		resolver imds.Resolver
 		attestor *recordingAttestor
-		quote    QuoteFunc
+		tpm      fakeTPM
 		stage    imds.Stage
 		wantErr  string
 		rejected bool
 	}{
 		{
-			name: "rejected", resolver: anyVM{}, stage: imds.StageInitrd, quote: fakeQuote,
+			name: "rejected", resolver: anyVM{}, stage: imds.StageInitrd,
 			attestor: &recordingAttestor{message: "pcr 11 mismatch"}, wantErr: "pcr 11 mismatch", rejected: true,
 		},
 		{
-			name: "unknown vm", resolver: noVM{}, stage: imds.StageInitrd, quote: fakeQuote,
-			attestor: &recordingAttestor{verified: true}, wantErr: "fetch nonce: HTTP 403: forbidden",
+			name: "unknown vm", resolver: noVM{}, stage: imds.StageInitrd,
+			attestor: &recordingAttestor{verified: true}, wantErr: "challenge: HTTP 403: forbidden",
 		},
 		{
-			name: "attestor down", resolver: anyVM{}, stage: imds.StageInitrd, quote: fakeQuote,
-			attestor: &recordingAttestor{err: errors.New("boom")}, wantErr: "fetch nonce: HTTP 500: attestation unavailable",
+			name: "attestor down", resolver: anyVM{}, stage: imds.StageInitrd,
+			attestor: &recordingAttestor{err: errors.New("boom")}, wantErr: "challenge: HTTP 500: attestation unavailable",
 		},
 		{
 			name: "quote fails", resolver: anyVM{}, stage: imds.StageInitrd, attestor: &recordingAttestor{verified: true},
-			quote:   func(imds.Stage, string) (imds.QuoteRequest, error) { return imds.QuoteRequest{}, errors.New("no tpm") },
+			tpm:     fakeTPM{quote: func(imds.Stage, string) (imds.QuoteRequest, error) { return imds.QuoteRequest{}, errors.New("no tpm") }},
 			wantErr: "build quote: no tpm",
 		},
 		{
+			name: "credential not for this tpm", resolver: anyVM{}, stage: imds.StageInitrd, attestor: &recordingAttestor{verified: true},
+			tpm:     fakeTPM{activateErr: errors.New("activate credential: TPM_RC_INTEGRITY")},
+			wantErr: "challenge: activate credential: TPM_RC_INTEGRITY",
+		},
+		{
+			name: "key refused", resolver: anyVM{}, stage: imds.StageInitrd,
+			attestor: &recordingAttestor{err: fmt.Errorf("%w: ak_pub: unrestricted", apierr.ErrInvalid)},
+			wantErr:  "challenge: HTTP 400: invalid request: ak_pub: unrestricted",
+		},
+		{
 			name: "malformed quote", resolver: anyVM{}, stage: imds.StageInitrd, attestor: &recordingAttestor{verified: true},
-			quote: func(stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
+			tpm: fakeTPM{quote: func(stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
 				return imds.QuoteRequest{Stage: stage, Nonce: nonce}, nil
-			},
+			}},
 			wantErr: "post quote: HTTP 400",
 		},
 		{
-			name: "bad stage", resolver: anyVM{}, stage: "boot", quote: fakeQuote,
+			name: "bad stage", resolver: anyVM{}, stage: "boot",
 			attestor: &recordingAttestor{verified: true}, wantErr: `stage must be "initrd" or "ready"`,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			url := newIMDS(t, tc.resolver, tc.attestor)
-			_, err := Attest(context.Background(), Config{IMDSURL: url, Stage: tc.stage, Quote: tc.quote, Logger: quiet})
+			_, err := Attest(context.Background(), Config{IMDSURL: url, Stage: tc.stage, TPM: tc.tpm, Logger: quiet})
 			require.Error(t, err)
 			assert.ErrorContains(t, err, tc.wantErr)
 			assert.Equal(t, tc.rejected, errors.Is(err, ErrRejected))
@@ -178,7 +217,7 @@ func TestAttestPrintDoesNotPost(t *testing.T) {
 
 	var out bytes.Buffer
 	res, err := Attest(context.Background(), Config{
-		IMDSURL: url, Stage: imds.StageInitrd, Quote: fakeQuote, Logger: quiet, Print: &out,
+		IMDSURL: url, Stage: imds.StageInitrd, TPM: fakeTPM{}, Logger: quiet, Print: &out,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, imds.StageInitrd, res.Stage)
@@ -188,7 +227,7 @@ func TestAttestPrintDoesNotPost(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out.Bytes(), &printed))
 	want, _ := fakeQuote(imds.StageInitrd, testNonce)
 	assert.Equal(t, want, printed)
-	assert.Contains(t, out.String(), `"ak_pub": "YWs="`, "binary fields are base64")
+	assert.Contains(t, out.String(), `"ak_pub": "dGVzdCBhaw=="`, "binary fields are base64")
 }
 
 func TestAttestRetriesUntilTheIMDSIsUp(t *testing.T) {
@@ -221,7 +260,7 @@ func TestAttestRetriesUntilTheIMDSIsUp(t *testing.T) {
 
 	start := time.Now()
 	res, err := Attest(context.Background(), Config{
-		IMDSURL: "http://" + addr + imds.BasePath, Stage: imds.StageInitrd, Quote: fakeQuote, Logger: quiet,
+		IMDSURL: "http://" + addr + imds.BasePath, Stage: imds.StageInitrd, TPM: fakeTPM{}, Logger: quiet,
 		Backoff: 20 * time.Millisecond, Timeout: 10 * time.Second,
 	})
 	require.NoError(t, err)
@@ -229,11 +268,12 @@ func TestAttestRetriesUntilTheIMDSIsUp(t *testing.T) {
 	assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond, "waited for the IMDS")
 }
 
-// TestAttestQuotesAgainOverAFreshNonce: an IMDS that drops the quote's
-// connection (vm-manager restarting between the nonce and the quote) gets a
-// new quote over a new nonce, since the next vm-manager knows only the
-// nonces it issued and refuses the boot on any other.
-func TestAttestQuotesAgainOverAFreshNonce(t *testing.T) {
+// TestAttestQuotesAgainOverAFreshChallenge: an IMDS that drops the quote's
+// connection (vm-manager restarting between the challenge and the quote)
+// gets a new quote over the nonce of a new challenge, since the next
+// vm-manager knows only the nonces it issued and refuses the boot on any
+// other.
+func TestAttestQuotesAgainOverAFreshChallenge(t *testing.T) {
 	attestor := &imdstest.Attestor{}
 	handler := imds.Handler(imds.Deps{Resolver: anyVM{}, Attestor: attestor, Reports: noReports{}, Artifacts: noArtifacts{}, Log: quiet})
 	var posts atomic.Int32
@@ -247,7 +287,7 @@ func TestAttestQuotesAgainOverAFreshNonce(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, r)
-		if strings.HasSuffix(r.URL.Path, "/attest/nonce") {
+		if strings.HasSuffix(r.URL.Path, "/attest/challenge") {
 			nonces = append(nonces, rec.Body.String())
 		}
 		for k, v := range rec.Header() {
@@ -259,12 +299,12 @@ func TestAttestQuotesAgainOverAFreshNonce(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	res, err := Attest(context.Background(), Config{
-		IMDSURL: srv.URL + imds.BasePath, Stage: imds.StageInitrd, Quote: fakeQuote, Logger: quiet, Backoff: time.Millisecond,
+		IMDSURL: srv.URL + imds.BasePath, Stage: imds.StageInitrd, TPM: fakeTPM{}, Logger: quiet, Backoff: time.Millisecond,
 	})
 	require.NoError(t, err)
 	assert.True(t, res.Verified)
-	assert.Equal(t, int32(2), posts.Load(), "the dropped quote and the one over the fresh nonce")
-	require.Len(t, nonces, 2, "a nonce per quote")
+	assert.Equal(t, int32(2), posts.Load(), "the dropped quote and the one over the fresh challenge's nonce")
+	require.Len(t, nonces, 2, "a challenge per quote")
 	assert.NotEqual(t, nonces[0], nonces[1])
 }
 
@@ -275,7 +315,7 @@ func TestAttestGivesUpAtTheTimeout(t *testing.T) {
 	require.NoError(t, ln.Close())
 
 	_, err = Attest(context.Background(), Config{
-		IMDSURL: "http://" + addr, Stage: imds.StageInitrd, Quote: fakeQuote, Logger: quiet,
+		IMDSURL: "http://" + addr, Stage: imds.StageInitrd, TPM: fakeTPM{}, Logger: quiet,
 		Backoff: 10 * time.Millisecond, Timeout: 200 * time.Millisecond,
 	})
 	require.Error(t, err)
@@ -283,9 +323,9 @@ func TestAttestGivesUpAtTheTimeout(t *testing.T) {
 	assert.False(t, errors.Is(err, ErrRejected))
 }
 
-func TestAttestRequiresQuoteFunc(t *testing.T) {
+func TestAttestRequiresTPM(t *testing.T) {
 	_, err := Attest(context.Background(), Config{Stage: imds.StageInitrd})
-	assert.ErrorContains(t, err, "no quote function")
+	assert.ErrorContains(t, err, "no tpm configured")
 }
 
 func TestDescribe(t *testing.T) {

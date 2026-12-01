@@ -3,6 +3,8 @@ package attest_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,10 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-tpm/tpm2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/vm-manager/internal/agent/quote"
+	"github.com/giantswarm/vm-manager/internal/apierr"
 	"github.com/giantswarm/vm-manager/internal/attest"
 	"github.com/giantswarm/vm-manager/internal/imds"
 	"github.com/giantswarm/vm-manager/internal/layercert"
@@ -39,8 +43,13 @@ type env struct {
 	policy attest.Policy
 	// policyErr, when set, is what the provider returns instead.
 	policyErr error
-	now       time.Time
-	v         *attest.Verifier
+	// ek is the endorsement key the verifier is handed for the VM: the
+	// simulator's (quotetest.Sim.EK) unless a test swaps it; ekErr, when
+	// set, is what the provider returns instead.
+	ek    []byte
+	ekErr error
+	now   time.Time
+	v     *attest.Verifier
 	// records is systemd's userspace measurement log, one record per
 	// element, posted with every quote.
 	records [][]byte
@@ -73,8 +82,17 @@ func newEnv(t *testing.T) *env {
 		e.policy.Golden[attest.Bank][i] = hex.EncodeToString(values[i])
 	}
 	require.NoError(t, e.policy.Validate())
+	e.ek = e.sim.EK()
 	e.newVerifier(nil)
 	return e
+}
+
+// endorsementKeys hands the verifier e.ek.
+func (e *env) endorsementKeys() attest.EndorsementKeyProvider {
+	return attest.EndorsementKeyFunc(func(_ context.Context, id string) ([]byte, error) {
+		require.Equal(e.t, vmID, id)
+		return e.ek, e.ekErr
+	})
 }
 
 // newVerifier replaces the verifier; firmware is the build it is told VMs
@@ -90,9 +108,10 @@ func (e *env) newVerifier(firmware *attest.Firmware) {
 			}
 			return e.policy, nil
 		}),
-		Firmware: firmware,
-		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Now:      func() time.Time { return e.now },
+		EndorsementKeys: e.endorsementKeys(),
+		Firmware:        firmware,
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:             func() time.Time { return e.now },
 	})
 	require.NoError(e.t, err)
 }
@@ -102,9 +121,10 @@ func (e *env) newVerifier(firmware *attest.Firmware) {
 func (e *env) newRecorder() {
 	e.t.Helper()
 	r, err := attest.NewRecorder(attest.Options{
-		Policies: attest.PolicyProviderFunc(func(_ context.Context, _ string) (attest.Policy, error) { return e.policy, nil }),
-		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Now:      func() time.Time { return e.now },
+		Policies:        attest.PolicyProviderFunc(func(_ context.Context, _ string) (attest.Policy, error) { return e.policy, nil }),
+		EndorsementKeys: e.endorsementKeys(),
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:             func() time.Time { return e.now },
 	})
 	require.NoError(e.t, err)
 	e.v = r.Verifier
@@ -119,10 +139,27 @@ func (e *env) toReady() {
 	e.sim.Extend(13, attest.OSSeparator)
 }
 
-// request builds what the agent posts: a fresh nonce, a quote over the
-// stage's PCRs (by default those the agent quotes, quote.Selection) with ak
-// and the PCR values read from the TPM.
+// nonce asks the verifier for a challenge for ak and recovers its nonce
+// with the simulator's EK, as the guest's TPM does.
+func (e *env) nonce(ak *quotetest.AK) string {
+	e.t.Helper()
+	ch, err := e.v.Challenge(e.ctx, vmID, ak.PubBytes)
+	require.NoError(e.t, err)
+	raw, err := e.sim.Activate(ak, ch.CredentialBlob, ch.EncryptedSecret)
+	require.NoError(e.t, err)
+	return hex.EncodeToString(raw)
+}
+
+// request builds what the agent posts: the nonce of a challenge for ak, a
+// quote over the stage's PCRs (by default those the agent quotes,
+// quote.Selection) with ak and the PCR values read from the TPM.
 func (e *env) request(ak *quotetest.AK, stage imds.Stage, pcrs ...int) imds.QuoteRequest {
+	e.t.Helper()
+	return e.requestOver(e.nonce(ak), ak, stage, pcrs...)
+}
+
+// requestOver is request over a given nonce.
+func (e *env) requestOver(nonce string, ak *quotetest.AK, stage imds.Stage, pcrs ...int) imds.QuoteRequest {
 	e.t.Helper()
 	if len(pcrs) == 0 {
 		sel, err := quote.Selection(stage)
@@ -131,8 +168,6 @@ func (e *env) request(ak *quotetest.AK, stage imds.Stage, pcrs ...int) imds.Quot
 			pcrs = append(pcrs, int(i)) // #nosec G115 -- PCR indexes are small.
 		}
 	}
-	nonce, err := e.v.Nonce(e.ctx, vmID)
-	require.NoError(e.t, err)
 	raw, err := hex.DecodeString(nonce)
 	require.NoError(e.t, err)
 	quote, sig := e.sim.Quote(ak, raw, pcrs...)
@@ -183,7 +218,7 @@ func TestVerifierAcceptsInitrdAndReady(t *testing.T) {
 
 	res := e.submit(e.request(e.ak, imds.StageInitrd))
 	assert.True(t, res.Verified, res.Message)
-	assert.Contains(t, res.Message, "verified: ak "+tpmquote.Fingerprint(&e.ak.Public)[:16])
+	assert.Contains(t, res.Message, "verified: ak "+tpmquote.Fingerprint(&e.ak.Public)[:16]+" certified against the vm's ek, ")
 	assert.Contains(t, res.Message, "phase enter-initrd")
 
 	r, ok := e.v.Result(vmID, imds.StageInitrd)
@@ -527,9 +562,11 @@ func TestVerifierRejectsBadQuotes(t *testing.T) {
 	})
 
 	t.Run("unrestricted ak", func(t *testing.T) {
+		// The challenge refuses the key (TestVerifierChallenge); a quote by
+		// it over another key's nonce is refused on the key itself.
 		ak := e.sim.NewAK(quotetest.Unrestricted())
 		defer e.sim.Flush(ak)
-		res := e.submit(e.request(ak, imds.StageInitrd))
+		res := e.submit(e.requestOver(e.nonce(e.ak), ak, imds.StageInitrd))
 		assert.Contains(t, res.Message, "quote: attestation key attributes: [restricted] not set")
 	})
 
@@ -553,12 +590,16 @@ func TestVerifierAcceptsAgentQuotes(t *testing.T) {
 	e := newEnv(t)
 	// No event logs: the host's are not the guest's and may be unreadable.
 	none := filepath.Join(t.TempDir(), "absent")
-	agent := quote.Options{TPM: e.sim.Transport(), FirmwareLog: none, UserspaceLog: none}
+	agent, err := quote.OpenSession(quote.Options{TPM: e.sim.Transport(), FirmwareLog: none, UserspaceLog: none})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = agent.Close() })
 	build := func(stage imds.Stage) imds.QuoteRequest {
 		t.Helper()
-		nonce, err := e.v.Nonce(e.ctx, vmID)
+		ch, err := e.v.Challenge(e.ctx, vmID, agent.AKPublic())
 		require.NoError(t, err)
-		req, err := quote.Build(agent, stage, nonce)
+		nonce, err := agent.Activate(ch)
+		require.NoError(t, err)
+		req, err := agent.Quote(stage, nonce)
 		require.NoError(t, err)
 		return req
 	}
@@ -586,6 +627,92 @@ func TestVerifierAcceptsAgentQuotes(t *testing.T) {
 func TestNewRequiresPolicies(t *testing.T) {
 	_, err := attest.New(attest.Options{})
 	assert.ErrorContains(t, err, "Policies")
+	_, err = attest.New(attest.Options{Policies: attest.PolicyProviderFunc(func(context.Context, string) (attest.Policy, error) {
+		return attest.Policy{}, nil
+	})})
+	assert.ErrorContains(t, err, "EndorsementKeys")
+}
+
+// TestVerifierRejectsUncertifiedAK: a quote counts only when its AK is
+// certified against the VM's endorsement key, the very first quote of the
+// VM included. A key of another TPM never recovers a nonce; a key of the
+// VM's own TPM that the nonce was not sealed for is rejected; neither
+// enrolls.
+func TestVerifierRejectsUncertifiedAK(t *testing.T) {
+	t.Run("a quote by another key than the nonce was sealed for", func(t *testing.T) {
+		e := newEnv(t)
+		other := e.sim.NewAK(tpmquote.AKTemplate)
+		// The guest activates the credential for its AK and quotes with
+		// another key over the nonce, on the VM's first quote.
+		res := e.submit(e.requestOver(e.nonce(e.ak), other, imds.StageInitrd))
+		assert.False(t, res.Verified)
+		assert.Equal(t, fmt.Sprintf("ak %s is not certified against this vm's endorsement key: its nonce was sealed for ak %s",
+			tpmquote.Fingerprint(&other.Public)[:16], tpmquote.Fingerprint(&e.ak.Public)[:16]), res.Message)
+		r, ok := e.v.Result(vmID, imds.StageInitrd)
+		require.True(t, ok)
+		assert.Equal(t, tpmquote.Fingerprint(&other.Public), r.AKFingerprint, "the verdict names the key that signed")
+
+		res = e.submit(e.request(e.ak, imds.StageInitrd))
+		assert.True(t, res.Verified, "nothing was enrolled: %s", res.Message)
+	})
+
+	t.Run("a key of another TPM never learns a nonce", func(t *testing.T) {
+		e := newEnv(t)
+		// The VM's record holds another vTPM's endorsement key than the
+		// simulator's, as for a quote from another VM's TPM.
+		e.ek = otherEK(t)
+		ch, err := e.v.Challenge(e.ctx, vmID, e.ak.PubBytes)
+		require.NoError(t, err)
+		_, err = e.sim.Activate(e.ak, ch.CredentialBlob, ch.EncryptedSecret)
+		require.Error(t, err, "the credential is sealed under the vm's ek, which this tpm does not hold")
+
+		// What it can still post, a quote over a nonce of its choosing, is
+		// rejected: on the VM's first quote, and nothing enrolls.
+		res := e.submit(e.requestOver(strings.Repeat("ab", 32), e.ak, imds.StageInitrd))
+		assert.False(t, res.Verified)
+		assert.Equal(t, "unknown or expired nonce", res.Message)
+		e.ek = e.sim.EK()
+		res = e.submit(e.request(e.ak, imds.StageInitrd))
+		assert.True(t, res.Verified, res.Message)
+	})
+
+	t.Run("the reference boot certifies its key too", func(t *testing.T) {
+		e := newEnv(t)
+		e.newRecorder()
+		other := e.sim.NewAK(tpmquote.AKTemplate)
+		res := e.submit(e.requestOver(e.nonce(e.ak), other, imds.StageInitrd))
+		assert.False(t, res.Verified)
+		assert.Contains(t, res.Message, "is not certified against this vm's endorsement key")
+	})
+}
+
+// otherEK is the endorsement key of a TPM that is not the simulator: an RSA
+// key from the EK template with a public modulus of its own.
+func otherEK(t *testing.T) []byte {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	ek := tpmquote.EKTemplate
+	ek.Unique = tpm2.NewTPMUPublicID(tpm2.TPMAlgRSA, &tpm2.TPM2BPublicKeyRSA{Buffer: key.N.Bytes()})
+	return tpm2.Marshal(&ek)
+}
+
+// TestVerifierChallenge refuses to seal a nonce for a key that is no
+// attestation key, and fails without the VM's endorsement key.
+func TestVerifierChallenge(t *testing.T) {
+	e := newEnv(t)
+	unrestricted := e.sim.NewAK(quotetest.Unrestricted())
+	_, err := e.v.Challenge(e.ctx, vmID, unrestricted.PubBytes)
+	require.ErrorIs(t, err, apierr.ErrInvalid)
+	assert.ErrorContains(t, err, "restricted")
+	_, err = e.v.Challenge(e.ctx, vmID, []byte("not a key"))
+	require.ErrorIs(t, err, apierr.ErrInvalid)
+
+	e.ekErr = errors.New("vm vm-1 has no endorsement key on record")
+	_, err = e.v.Challenge(e.ctx, vmID, e.ak.PubBytes)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, apierr.ErrInvalid)
+	assert.ErrorContains(t, err, "no endorsement key on record")
 }
 
 func TestVerifierComparesLayerCertificates(t *testing.T) {

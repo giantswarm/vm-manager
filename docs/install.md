@@ -438,10 +438,6 @@ no `ephemeral-storage` request or limit.
   managed, even if the process is alive.
 - One host per vm-manager; nothing schedules across hosts. The virtual network is
   userspace: hundreds of Mbit/s, IPv4 only, no UDP or ICMP from the host into the network.
-- The attestation key is trusted on first use (vm-manager created the VM and its vTPM
-  moments earlier); EK-certified keys and Secure Boot are follow-ups. PCR 12 (the stub's
-  measurement of the extra command line and credentials) is quoted by neither agent stage
-  and not part of the policy yet.
 - `publish-sysupdate` keeps only the last published Kubernetes version in `SHA256SUMS`
   (above).
 - A Kubernetes version change applies on the next boot of a VM, never to a running node.

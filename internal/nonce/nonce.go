@@ -1,9 +1,10 @@
 // Package nonce is the freshness half of the attestation handshake: the
-// IMDS issues a nonce per GET /attest/nonce and a quote must carry it back
-// as its qualifying data. A Store keeps the outstanding nonces per VM so one
-// nonce proves three things at once: it was issued to this VM, it is younger
-// than the TTL and it has not been used before. attest.Verifier and
-// attest.Recorder are built on it.
+// IMDS issues a nonce per POST /attest/challenge, sealed in a credential for
+// one attestation key, and a quote must carry it back as its qualifying
+// data. A Store keeps the outstanding nonces per VM, each with the key it
+// was issued for, so one nonce proves four things at once: it was issued to
+// this VM, for that key, it is younger than the TTL and it has not been used
+// before. attest.Verifier and attest.Recorder are built on it.
 package nonce
 
 import (
@@ -64,21 +65,28 @@ type Store struct {
 	now      func() time.Time
 
 	mu   sync.Mutex
-	byVM map[string]map[string]time.Time // vmID -> nonce -> issued
+	byVM map[string]map[string]grant // vmID -> nonce -> grant
+}
+
+// grant is when, and for which key, a nonce was issued.
+type grant struct {
+	at  time.Time
+	key string
 }
 
 // New returns an empty Store with the defaults, adjusted by opts.
 func New(opts ...Option) *Store {
-	s := &Store{ttl: DefaultTTL, maxPerVM: DefaultMaxPerVM, now: time.Now, byVM: make(map[string]map[string]time.Time)}
+	s := &Store{ttl: DefaultTTL, maxPerVM: DefaultMaxPerVM, now: time.Now, byVM: make(map[string]map[string]grant)}
 	for _, opt := range opts {
 		opt(s)
 	}
 	return s
 }
 
-// Issue returns a fresh nonce for vmID: 32 random bytes, hex-encoded. When
-// the VM already has the maximum outstanding, the oldest is dropped first.
-func (s *Store) Issue(vmID string) (string, error) {
+// Issue returns a fresh nonce for vmID, issued for key: 32 random bytes,
+// hex-encoded. When the VM already has the maximum outstanding, the oldest
+// is dropped first.
+func (s *Store) Issue(vmID, key string) (string, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
@@ -91,19 +99,20 @@ func (s *Store) Issue(vmID string) (string, error) {
 	s.sweepLocked(now)
 	issued := s.byVM[vmID]
 	if issued == nil {
-		issued = make(map[string]time.Time)
+		issued = make(map[string]grant)
 		s.byVM[vmID] = issued
 	}
 	for len(issued) >= s.maxPerVM {
 		delete(issued, oldest(issued))
 	}
-	issued[nonce] = now
+	issued[nonce] = grant{at: now, key: key}
 	return nonce, nil
 }
 
-// Consume reports whether nonce was issued to vmID within the TTL and
-// forgets it either way: a nonce is accepted at most once.
-func (s *Store) Consume(vmID, nonce string) bool {
+// Consume reports whether nonce was issued to vmID within the TTL, and the
+// key it was issued for, and forgets it either way: a nonce is accepted at
+// most once.
+func (s *Store) Consume(vmID, nonce string) (key string, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -112,7 +121,10 @@ func (s *Store) Consume(vmID, nonce string) bool {
 		delete(s.byVM[vmID], nonce)
 	}
 	s.sweepLocked(now)
-	return ok && now.Sub(issued) <= s.ttl
+	if !ok || now.Sub(issued.at) > s.ttl {
+		return "", false
+	}
+	return issued.key, true
 }
 
 // Forget drops every nonce of a VM.
@@ -125,8 +137,8 @@ func (s *Store) Forget(vmID string) {
 // sweepLocked drops expired nonces and empty per-VM maps; callers hold s.mu.
 func (s *Store) sweepLocked(now time.Time) {
 	for vmID, issued := range s.byVM {
-		for nonce, t := range issued {
-			if now.Sub(t) > s.ttl {
+		for nonce, i := range issued {
+			if now.Sub(i.at) > s.ttl {
 				delete(issued, nonce)
 			}
 		}
@@ -137,15 +149,15 @@ func (s *Store) sweepLocked(now time.Time) {
 }
 
 // oldest returns the nonce with the earliest issue time; issued is not empty.
-func oldest(issued map[string]time.Time) string {
+func oldest(issued map[string]grant) string {
 	var (
-		key string
-		at  time.Time
+		first string
+		at    time.Time
 	)
-	for nonce, t := range issued {
-		if key == "" || t.Before(at) {
-			key, at = nonce, t
+	for nonce, i := range issued {
+		if first == "" || i.at.Before(at) {
+			first, at = nonce, i.at
 		}
 	}
-	return key
+	return first
 }

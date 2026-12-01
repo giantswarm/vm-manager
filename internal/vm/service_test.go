@@ -314,9 +314,9 @@ func (h *harness) quote(id string, stage imds.Stage) *vm.VM {
 		return v.State == vm.StateBooting || v.State == vm.StateAttesting || v.State == vm.StateRunning || v.State == vm.StateReady
 	}, waitAtMost, waitEvery, "vm %s is not booting", id)
 	a := h.svc.IMDSDeps(v.Network).Attestor
-	nonce, err := a.Nonce(h.ctx, id)
+	nonce, err := imdstest.Nonce(h.ctx, a, id)
 	require.NoError(h.t, err)
-	_, err = a.SubmitQuote(h.ctx, id, imds.QuoteRequest{Stage: stage, Nonce: nonce})
+	_, err = a.SubmitQuote(h.ctx, id, imds.QuoteRequest{Stage: stage, Nonce: nonce, AKPub: imdstest.AKPub})
 	require.NoError(h.t, err)
 	v, err = h.svc.Get(id)
 	require.NoError(h.t, err)
@@ -851,7 +851,7 @@ func TestBootRefused(t *testing.T) {
 		// The guest fetches a nonce and keeps it, with a quote of this boot's
 		// PCRs, for the next boot.
 		a := h.svc.IMDSDeps(testNetwork).Attestor
-		kept, err := a.Nonce(h.ctx, v.ID)
+		kept, err := imdstest.Nonce(h.ctx, a, v.ID)
 		require.NoError(t, err)
 		_, err = h.svc.Stop(h.ctx, v.ID)
 		require.NoError(t, err)
@@ -859,7 +859,7 @@ func TestBootRefused(t *testing.T) {
 		_, err = h.svc.Start(h.ctx, v.ID)
 		require.NoError(t, err)
 		h.waitState(v.ID, vm.StateBooting)
-		res, err := a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageInitrd, Nonce: kept})
+		res, err := a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageInitrd, Nonce: kept, AKPub: imdstest.AKPub})
 		require.NoError(t, err)
 		assert.False(t, res.Verified, "the next boot starts without the nonces of the one before")
 		refused(h, v, "initrd attestation rejected: unknown or expired nonce")
@@ -972,7 +972,7 @@ func TestAttestationGating(t *testing.T) {
 		return resp.StatusCode, string(body)
 	}
 	quote := func(stage imds.Stage, nonce string) (int, imds.QuoteResult) {
-		body, err := json.Marshal(imds.QuoteRequest{Stage: stage, Nonce: nonce, AKPub: []byte("ak"), Quote: []byte("q"),
+		body, err := json.Marshal(imds.QuoteRequest{Stage: stage, Nonce: nonce, AKPub: imdstest.AKPub, Quote: []byte("q"),
 			Signature: []byte("s"), PCRs: map[string]map[string]string{"sha256": {"11": "00"}}})
 		require.NoError(t, err)
 		resp, err := client.Post("http://"+h.lan().IMDSAddr+imds.BasePath+"/attest/quote", "application/json", bytes.NewReader(body))
@@ -989,7 +989,7 @@ func TestAttestationGating(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, code, "gated user-data is retryable for Ignition")
 
 	att := h.svc.IMDSDeps(testNetwork).Attestor
-	nonce, err := att.Nonce(h.ctx, v.ID)
+	nonce, err := imdstest.Nonce(h.ctx, att, v.ID)
 	require.NoError(t, err)
 	v = h.waitState(v.ID, vm.StateAttesting)
 	assert.NotNil(t, v.Attestation.NonceIssuedAt)
@@ -1005,7 +1005,7 @@ func TestAttestationGating(t *testing.T) {
 	require.NotNil(t, a.Ready)
 	assert.True(t, a.Ready.Verified)
 
-	nonce, err = att.Nonce(h.ctx, v.ID)
+	nonce, err = imdstest.Nonce(h.ctx, att, v.ID)
 	require.NoError(t, err)
 	code, res = quote(imds.StageInitrd, nonce)
 	assert.Equal(t, http.StatusOK, code)

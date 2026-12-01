@@ -124,6 +124,22 @@ func (s *Service) PolicyFor(_ context.Context, vmID string) (attest.Policy, erro
 	return p, nil
 }
 
+// EndorsementKey implements attest.EndorsementKeyProvider: the key the VM's
+// record holds (VM.EndorsementKey), read from the VM's vTPM before its
+// first QEMU. A VM without one fails the challenge.
+func (s *Service) EndorsementKey(_ context.Context, vmID string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.lookup(vmID)
+	if err != nil {
+		return nil, err
+	}
+	if len(e.rec.EndorsementKey) == 0 {
+		return nil, fmt.Errorf("vm %s has no endorsement key on record", vmID)
+	}
+	return append([]byte(nil), e.rec.EndorsementKey...), nil
+}
+
 // ResultSource is implemented by attestors that keep more than the verdict
 // of a quote (attest.Verifier); the record copies the details.
 type ResultSource interface {
@@ -150,7 +166,7 @@ type Forgetter interface {
 }
 
 // recordingAttestor wraps the configured Attestor and writes its verdicts
-// into the VM record: the first nonce moves a booting VM to attesting, a
+// into the VM record: the first challenge moves a booting VM to attesting, a
 // verified initrd quote releases user-data (imds.ReleasesUserData). The
 // QuoteResult passes through; the IMDS handler fills in UserDataReleased.
 type recordingAttestor struct {
@@ -158,13 +174,13 @@ type recordingAttestor struct {
 	inner imds.Attestor
 }
 
-func (a recordingAttestor) Nonce(ctx context.Context, vmID string) (string, error) {
-	nonce, err := a.inner.Nonce(ctx, vmID)
+func (a recordingAttestor) Challenge(ctx context.Context, vmID string, akPub []byte) (imds.Challenge, error) {
+	ch, err := a.inner.Challenge(ctx, vmID, akPub)
 	if err != nil {
-		return "", err
+		return imds.Challenge{}, err
 	}
 	a.s.onNonce(vmID)
-	return nonce, nil
+	return ch, nil
 }
 
 func (a recordingAttestor) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteRequest) (imds.QuoteResult, error) {

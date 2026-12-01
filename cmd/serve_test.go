@@ -223,6 +223,9 @@ func TestAttestorWiring(t *testing.T) {
 			t.Fatal("an unknown nonce is rejected before the policy is consulted")
 			return attest.Policy{}, nil
 		}),
+		EndorsementKeys: attest.EndorsementKeyFunc(func(context.Context, string) ([]byte, error) {
+			return nil, errors.New("no vm")
+		}),
 		Firmware: &attest.Firmware{SHA256: "00"},
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}

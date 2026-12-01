@@ -185,3 +185,33 @@ func TestBankHash(t *testing.T) {
 	_, err = tpmquote.BankHash("md5")
 	assert.ErrorIs(t, err, tpmquote.ErrBank)
 }
+
+// TestMakeCredential seals a secret for an AK under the simulator's EK: the
+// TPM recovers it for that AK, and for no other key of the same TPM.
+func TestMakeCredential(t *testing.T) {
+	sim := quotetest.Open(t)
+	ak := sim.NewAK(tpmquote.AKTemplate)
+	secret := []byte("0123456789abcdef0123456789abcdef")
+
+	blob, enc, err := tpmquote.MakeCredential(sim.EK(), &ak.Public, secret)
+	require.NoError(t, err)
+	got, err := sim.Activate(ak, blob, enc)
+	require.NoError(t, err)
+	assert.Equal(t, secret, got)
+
+	other := sim.NewAK(tpmquote.AKTemplate)
+	_, err = sim.Activate(other, blob, enc)
+	assert.Error(t, err, "a credential for one ak is not released for another")
+
+	_, _, err = tpmquote.MakeCredential([]byte("not an ek"), &ak.Public, secret)
+	assert.ErrorIs(t, err, tpmquote.ErrEK)
+}
+
+// TestParseAKNameAlg refuses an AK not named with SHA256, the hash a
+// credential binds the key's name with.
+func TestParseAKNameAlg(t *testing.T) {
+	pub := tpmquote.AKTemplate
+	pub.NameAlg = tpm2.TPMAlgSHA1
+	_, err := tpmquote.ParseAK(tpm2.Marshal(&pub))
+	assert.ErrorIs(t, err, tpmquote.ErrAKAlgorithm)
+}

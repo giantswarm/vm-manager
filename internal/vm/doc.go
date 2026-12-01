@@ -7,10 +7,10 @@
 // # States
 //
 //	State       Meaning                                                    Process
-//	creating    id, CID, key, volume and lease being allocated             none
+//	creating    id, CID, key, volume, lease and vTPM EK being prepared     none
 //	installing  installer boot (phase A): sysinstall copies the OS         QEMU -kernel UKI, -no-reboot
 //	booting     installed boot (phase B) started, guest not yet ready      QEMU from the target disk, -no-reboot
-//	attesting   attestation required and the guest asked for a nonce       same
+//	attesting   the guest asked for an attestation challenge (its nonce)   same
 //	ready       guest sent READY=1 over vsock                              same
 //	running     process up, READY=1 not received within BootTimeout        same
 //	stopping    Stop/Reboot/Delete asked the guest to power down           exiting
@@ -25,7 +25,7 @@
 //	installing  -> booting      installer exited 0 (sysinstall rebooted, -no-reboot ended QEMU)
 //	installing  -> failed       installer exited non-zero, or InstallTimeout (killed); console tail in LastError
 //	installing  -> stopped      installer exited 0 but Close began before phase B started; Start resumes it
-//	booting     -> attesting    the guest fetched its first nonce
+//	booting     -> attesting    the guest asked for its first challenge
 //	booting|attesting -> ready  READY=1 after a verified ready-stage quote of the boot
 //	booting|attesting -> stopping  a rejected quote, READY=1 without a verified ready-stage quote, or BootTimeout without one: QEMU is killed (refuseLocked)
 //	stopping    -> failed       the refused boot's process exited; LastError is the reason
@@ -92,7 +92,7 @@
 //	<state>/vms/<id>/ssh_key       vm-manager's per-VM ed25519 key (Exec)
 //	<state>/vms/<id>/ssh_host_key  the guest's host key, pinned on first Exec
 //	<state>/vms/<id>/ovmf_vars.fd  per-VM copy of the OVMF variable store
-//	<state>/vms/<id>/tpm/          swtpm state, shared by both phases
+//	<state>/vms/<id>/tpm/          swtpm state, shared by both phases; its EK is read into vm.json before the first QEMU
 //	<state>/vms/<id>/swtpm.log     swtpm's log (swtpm.prev.log the previous run's)
 //	<state>/vms/<id>/console.log   serial console
 //	<state>/vms/<id>/run/qmp.sock  QMP socket of the running QEMU

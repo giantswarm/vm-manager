@@ -22,10 +22,10 @@ const (
 )
 
 // imdsFromPods is what the IMDS serves that must stay the node's: its
-// bootstrap data, its attestation nonces and its report sink.
+// bootstrap data, its attestation challenges and its report sink.
 var imdsFromPods = []struct{ method, path string }{
 	{"GET", "/user-data"},
-	{"GET", "/attest/nonce"},
+	{"POST", "/attest/challenge"},
 	{"POST", "/report"},
 }
 

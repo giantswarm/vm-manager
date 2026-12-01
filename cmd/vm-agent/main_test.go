@@ -27,7 +27,9 @@ func (anyVM) LookupByIP(context.Context, netip.Addr) (imds.Instance, bool) {
 
 type verdict struct{ verified bool }
 
-func (verdict) Nonce(context.Context, string) (string, error) { return "0badf00d", nil }
+func (verdict) Challenge(context.Context, string, []byte) (imds.Challenge, error) {
+	return imds.Challenge{CredentialBlob: []byte("0badf00d"), EncryptedSecret: []byte("sealed")}, nil
+}
 
 func (v verdict) SubmitQuote(context.Context, string, imds.QuoteRequest) (imds.QuoteResult, error) {
 	return imds.QuoteResult{Verified: v.verified, Message: "policy says " + map[bool]string{true: "yes", false: "no"}[v.verified]}, nil
@@ -50,14 +52,38 @@ func newIMDS(t *testing.T, verified bool) string {
 	return srv.URL + imds.BasePath
 }
 
-// fakeBuild stands in for quote.Build and records the options it got.
-func fakeBuild(got *quote.Options) buildFunc {
-	return func(opts quote.Options, stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
+// fakeSession stands in for quote.Session: the credential blob of a
+// challenge is its nonce, and Quote fails with quoteErr when set.
+type fakeSession struct {
+	quoteErr error
+	closed   bool
+}
+
+func (*fakeSession) AKPublic() []byte { return []byte("ak") }
+
+func (*fakeSession) Activate(c imds.Challenge) (string, error) { return string(c.CredentialBlob), nil }
+
+func (s *fakeSession) Quote(stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
+	if s.quoteErr != nil {
+		return imds.QuoteRequest{}, s.quoteErr
+	}
+	return imds.QuoteRequest{
+		Stage: stage, Nonce: nonce, AKPub: []byte("ak"), Quote: []byte("q"), Signature: []byte("s"),
+		PCRs: map[string]map[string]string{"sha256": {"11": "0b"}},
+	}, nil
+}
+
+func (s *fakeSession) Close() error {
+	s.closed = true
+	return nil
+}
+
+// fakeOpen stands in for openSession, records the options it got and
+// opens s.
+func fakeOpen(got *quote.Options, s *fakeSession) openFunc {
+	return func(opts quote.Options) (session, error) {
 		*got = opts
-		return imds.QuoteRequest{
-			Stage: stage, Nonce: nonce, AKPub: []byte("ak"), Quote: []byte("q"), Signature: []byte("s"),
-			PCRs: map[string]map[string]string{"sha256": {"11": "0b"}},
-		}, nil
+		return s, nil
 	}
 }
 
@@ -66,7 +92,7 @@ func TestRunExitCodes(t *testing.T) {
 		name     string
 		verified bool
 		args     []string
-		build    buildFunc
+		open     openFunc
 		code     int
 		stdout   string
 		stderr   string
@@ -79,9 +105,11 @@ func TestRunExitCodes(t *testing.T) {
 		{name: "bad stage", args: []string{"attest", "--stage=boot"}, code: exitError, stderr: `Error: stage must be "initrd" or "ready"`},
 		{
 			name: "quote error", args: []string{"attest", "--stage=initrd"}, code: exitError, stderr: "Error: build quote: no tpm",
-			build: func(quote.Options, imds.Stage, string) (imds.QuoteRequest, error) {
-				return imds.QuoteRequest{}, errors.New("no tpm")
-			},
+			open: func(quote.Options) (session, error) { return &fakeSession{quoteErr: errors.New("no tpm")}, nil },
+		},
+		{
+			name: "open error", args: []string{"attest", "--stage=initrd"}, code: exitError, stderr: "Error: open tpm /dev/test-tpm: gone",
+			open: func(quote.Options) (session, error) { return nil, errors.New("open tpm /dev/test-tpm: gone") },
 		},
 		{name: "version", args: []string{"version"}, code: exitOK, stdout: "vm-agent version dev"},
 		{name: "unknown command", args: []string{"nope"}, code: exitError, stderr: `unknown command "nope"`},
@@ -90,21 +118,23 @@ func TestRunExitCodes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			url := newIMDS(t, tc.verified)
 			var got quote.Options
-			build := tc.build
-			if build == nil {
-				build = fakeBuild(&got)
+			s := &fakeSession{}
+			open := tc.open
+			if open == nil {
+				open = fakeOpen(&got, s)
 			}
 			var stdout, stderr bytes.Buffer
 			args := append([]string(nil), tc.args...)
 			if args[0] == "attest" {
 				args = append(args, "--imds-url="+url, "--tpm=/dev/test-tpm")
 			}
-			code := run(context.Background(), args, &stdout, &stderr, build)
+			code := run(context.Background(), args, &stdout, &stderr, open)
 			assert.Equal(t, tc.code, code, "stdout=%q stderr=%q", stdout.String(), stderr.String())
 			assert.Contains(t, stdout.String(), tc.stdout)
 			assert.Contains(t, stderr.String(), tc.stderr)
-			if tc.build == nil && args[0] == "attest" && tc.code != exitError {
-				assert.Equal(t, "/dev/test-tpm", got.Device, "the --tpm flag reaches quote.Build")
+			if tc.open == nil && args[0] == "attest" && tc.code != exitError {
+				assert.Equal(t, "/dev/test-tpm", got.Device, "the --tpm flag reaches the session")
+				assert.True(t, s.closed, "the session is closed when the command ends")
 			}
 		})
 	}
@@ -113,7 +143,7 @@ func TestRunExitCodes(t *testing.T) {
 func TestRunPrintIsValidJSON(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	var got quote.Options
-	code := run(context.Background(), []string{"attest", "--stage=initrd", "--print", "--nonce=0102", "--imds-url=http://127.0.0.1:1"}, &stdout, &stderr, fakeBuild(&got))
+	code := run(context.Background(), []string{"attest", "--stage=initrd", "--print", "--nonce=0102", "--imds-url=http://127.0.0.1:1"}, &stdout, &stderr, fakeOpen(&got, &fakeSession{}))
 	require.Equal(t, exitOK, code, stderr.String())
 	var req imds.QuoteRequest
 	require.NoError(t, json.Unmarshal(stdout.Bytes(), &req))
@@ -123,11 +153,11 @@ func TestRunPrintIsValidJSON(t *testing.T) {
 
 func TestRunPCRsWithoutDevice(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"pcrs", "--tpm=" + filepath.Join(t.TempDir(), "none")}, &stdout, &stderr, quote.Build)
+	code := run(context.Background(), []string{"pcrs", "--tpm=" + filepath.Join(t.TempDir(), "none")}, &stdout, &stderr, openSession)
 	assert.Equal(t, exitError, code)
 	assert.Contains(t, stderr.String(), "Error: open tpm")
 
-	code = run(context.Background(), []string{"pcrs", "--bank=md5"}, &stdout, &stderr, quote.Build)
+	code = run(context.Background(), []string{"pcrs", "--bank=md5"}, &stdout, &stderr, openSession)
 	assert.Equal(t, exitError, code)
 	assert.Contains(t, stderr.String(), `unknown pcr bank "md5"`)
 }
@@ -138,6 +168,6 @@ func TestRunHonoursContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var got quote.Options
-	code := run(ctx, []string{"attest", "--stage=initrd", "--imds-url=http://127.0.0.1:1", "--timeout=30s"}, io.Discard, io.Discard, fakeBuild(&got))
+	code := run(ctx, []string{"attest", "--stage=initrd", "--imds-url=http://127.0.0.1:1", "--timeout=30s"}, io.Discard, io.Discard, fakeOpen(&got, &fakeSession{}))
 	assert.Equal(t, exitError, code)
 }

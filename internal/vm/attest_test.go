@@ -2,7 +2,11 @@ package vm_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -132,10 +136,10 @@ func TestQuoteDetailsRecordedAndForgotten(t *testing.T) {
 	h.install(v.ID)
 
 	a := h.svc.IMDSDeps(testNetwork).Attestor
-	nonce, err := a.Nonce(h.ctx, v.ID)
+	nonce, err := imdstest.Nonce(h.ctx, a, v.ID)
 	require.NoError(t, err)
 	att.results[v.ID+"/initrd"] = attest.Result{Verified: true, AKFingerprint: "ak-fp", PCRs: map[int]string{11: "ff", 0: "00"}}
-	res, err := a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageInitrd, Nonce: nonce})
+	res, err := a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageInitrd, Nonce: nonce, AKPub: imdstest.AKPub})
 	require.NoError(t, err)
 	require.True(t, res.Verified)
 
@@ -154,9 +158,9 @@ func TestQuoteDetailsRecordedAndForgotten(t *testing.T) {
 		assert.Empty(t, got.Ready.AKFingerprint)
 		assert.Nil(t, got.Ready.PCRs)
 	}
-	nonce, err = a.Nonce(h.ctx, v.ID)
+	nonce, err = imdstest.Nonce(h.ctx, a, v.ID)
 	require.NoError(t, err)
-	_, err = a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageReady, Nonce: nonce})
+	_, err = a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageReady, Nonce: nonce, AKPub: imdstest.AKPub})
 	require.NoError(t, err)
 	check()
 
@@ -222,14 +226,72 @@ func TestReadyQuoteRecordsLayerCertificates(t *testing.T) {
 	v := h.create("ready")
 
 	a := h.svc.IMDSDeps(testNetwork).Attestor
-	nonce, err := a.Nonce(h.ctx, v.ID)
+	nonce, err := imdstest.Nonce(h.ctx, a, v.ID)
 	require.NoError(t, err)
 	att.results[v.ID+"/ready"] = attest.Result{LayerCertificates: []string{"aa", "bb"}}
-	_, err = a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageReady, Nonce: nonce})
+	_, err = a.SubmitQuote(h.ctx, v.ID, imds.QuoteRequest{Stage: imds.StageReady, Nonce: nonce, AKPub: imdstest.AKPub})
 	require.NoError(t, err)
 
 	got, err := h.svc.Attestation(v.ID)
 	require.NoError(t, err)
 	require.NotNil(t, got.Ready)
 	assert.Equal(t, []string{"aa", "bb"}, got.Ready.LayerCertificates)
+}
+
+// TestEndorsementKeyReadBeforeTheGuest: the VM's record gets the
+// endorsement key of its vTPM before the installer's QEMU starts, read once
+// for the VM's life, and the verifier is handed it (EndorsementKey); a
+// record from before gets it on its next start, before that start's QEMU,
+// and a vTPM whose key cannot be read starts no QEMU.
+func TestEndorsementKeyReadBeforeTheGuest(t *testing.T) {
+	h := newHarness(t)
+	v := h.create("ek")
+	ek := vmtest.EK(v.Paths.TPMState)
+	assert.Equal(t, ek, v.EndorsementKey)
+	events := h.ev.List()
+	read, start := slices.Index(events, "tpm.ek"), slices.Index(events, "tpm.start")
+	require.GreaterOrEqual(t, read, 0)
+	assert.Less(t, read, start, "the key is read before the first swtpm a guest talks to")
+	got, err := h.svc.EndorsementKey(h.ctx, v.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ek, got)
+
+	h.install(v.ID)
+	h.ready(v.ID, v.CID)
+	assert.Equal(t, 1, h.tpm.EKReads(v.Paths.TPMState), "read once: the install and the boot keep it")
+
+	_, err = h.svc.EndorsementKey(h.ctx, "unknown")
+	require.ErrorIs(t, err, apierr.ErrNotFound)
+
+	t.Run("a record from before", func(t *testing.T) {
+		_, err := h.svc.Stop(h.ctx, v.ID)
+		require.NoError(t, err)
+		h.waitState(v.ID, vm.StateStopped)
+		record := filepath.Join(v.Paths.Dir, "vm.json")
+		data, err := os.ReadFile(record) // #nosec G304 -- the test's VM record
+		require.NoError(t, err)
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(data, &raw))
+		delete(raw, "endorsementKey")
+		data, err = json.Marshal(raw)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(record, data, 0o600))
+		h.restart()
+		_, err = h.svc.EndorsementKey(h.ctx, v.ID)
+		require.ErrorContains(t, err, "no endorsement key on record", "nothing to certify a key against: the challenge fails")
+
+		h.tpm.EKErr = errors.New("swtpm: no state")
+		started := h.rt.Count()
+		_, err = h.svc.Start(h.ctx, v.ID)
+		require.ErrorContains(t, err, "read the vtpm's endorsement key: swtpm: no state")
+		assert.Equal(t, started, h.rt.Count(), "no QEMU started")
+
+		h.tpm.EKErr = nil
+		_, err = h.svc.Start(h.ctx, v.ID)
+		require.NoError(t, err)
+		got, err := h.svc.EndorsementKey(h.ctx, v.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ek, got, "the next start reads it")
+		assert.Equal(t, 2, h.tpm.EKReads(v.Paths.TPMState))
+	})
 }
