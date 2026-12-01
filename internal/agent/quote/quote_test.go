@@ -41,6 +41,27 @@ func newSimulator(t *testing.T) *simulator.Simulator {
 
 const nonce = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
+// build opens a session on the TPM of opts, quotes stage over nonce and
+// closes it again.
+func build(opts Options, stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
+	s, err := OpenSession(opts)
+	if err != nil {
+		return imds.QuoteRequest{}, err
+	}
+	defer func() { _ = s.Close() }()
+	return s.Quote(stage, nonce)
+}
+
+// endorsementKey derives the EK of the session's TPM the way vm-manager
+// reads it from a VM's vTPM, and returns its TPMT_PUBLIC.
+func endorsementKey(t *testing.T, s *Session, template tpm2.TPMTPublic) []byte {
+	t.Helper()
+	ek, err := tpm2.CreatePrimary{PrimaryHandle: tpm2.TPMRHEndorsement, InPublic: tpm2.New2B(template)}.Execute(s.tpm)
+	require.NoError(t, err)
+	flush(s.tpm, ek.ObjectHandle)
+	return ek.OutPublic.Bytes()
+}
+
 func TestEnsureAKIsIdempotentAcrossReboots(t *testing.T) {
 	sim := newSimulator(t)
 	tpm := transport.FromReadWriter(sim)
@@ -84,7 +105,7 @@ func TestBuildQuoteVerifiesLocally(t *testing.T) {
 	var seen = map[imds.Stage]imds.QuoteRequest{}
 	for _, stage := range []imds.Stage{imds.StageInitrd, imds.StageReady} {
 		t.Run(string(stage), func(t *testing.T) {
-			req, err := Build(opts, stage, nonce)
+			req, err := build(opts, stage, nonce)
 			require.NoError(t, err)
 			seen[stage] = req
 
@@ -92,7 +113,6 @@ func TestBuildQuoteVerifiesLocally(t *testing.T) {
 			assert.Equal(t, nonce, req.Nonce)
 			assert.Equal(t, []byte("firmware-log"), req.EventLog, "firmware log attached")
 			assert.Nil(t, req.UserspaceLog, "missing userspace log is skipped")
-			assert.NotEmpty(t, req.EKPub)
 
 			want, _ := Selection(stage)
 			values := req.PCRs[Bank]
@@ -114,7 +134,6 @@ func TestBuildQuoteVerifiesLocally(t *testing.T) {
 		assert.True(t, readyHas, "ready quotes pcr %s", idx)
 	}
 	assert.Equal(t, seen[imds.StageInitrd].AKPub, seen[imds.StageReady].AKPub)
-	assert.Equal(t, seen[imds.StageInitrd].EKPub, seen[imds.StageReady].EKPub)
 }
 
 // TestBuildAttachesUserspaceLog posts systemd's measurement log as read:
@@ -126,7 +145,7 @@ func TestBuildAttachesUserspaceLog(t *testing.T) {
 	record := "\x1e{\"pcr\":15,\"content_type\":\"systemd\",\"content\":{\"string\":\"layer-certificate:00\"}}\n"
 	require.NoError(t, os.WriteFile(log, []byte(record), 0o600))
 
-	req, err := Build(Options{TPM: tpm, FirmwareLog: filepath.Join(dir, "missing"), UserspaceLog: log}, imds.StageReady, nonce)
+	req, err := build(Options{TPM: tpm, FirmwareLog: filepath.Join(dir, "missing"), UserspaceLog: log}, imds.StageReady, nonce)
 	require.NoError(t, err)
 	assert.Equal(t, []byte(record), req.UserspaceLog)
 	assert.Contains(t, req.PCRs[Bank], "15")
@@ -172,20 +191,57 @@ func verifyQuote(t *testing.T, req imds.QuoteRequest, want []uint) {
 	digest := sha256.Sum256(req.Quote)
 	assert.True(t, ecdsa.Verify(key, digest[:], new(big.Int).SetBytes(ecc.SignatureR.Buffer), new(big.Int).SetBytes(ecc.SignatureS.Buffer)),
 		"signature over TPMS_ATTEST verifies with ak_pub")
-
-	ek, err := tpm2.Unmarshal[tpm2.TPMTPublic](req.EKPub)
-	require.NoError(t, err)
-	assert.Equal(t, tpm2.TPMAlgRSA, ek.Type)
 }
 
-func TestBuildRejectsBadInput(t *testing.T) {
-	// Neither case touches the TPM, so no simulator is needed.
-	_, err := Build(Options{}, "boot", nonce)
+func TestQuoteRejectsBadInput(t *testing.T) {
+	// No case touches the TPM, so no simulator is needed.
+	s := &Session{}
+	_, err := s.Quote("boot", nonce)
 	assert.ErrorContains(t, err, `unknown stage "boot"`)
-	_, err = Build(Options{}, imds.StageInitrd, "xyz")
+	_, err = s.Quote(imds.StageInitrd, "xyz")
 	assert.ErrorContains(t, err, "nonce is not hex")
-	_, err = Build(Options{}, imds.StageInitrd, "")
+	_, err = s.Quote(imds.StageInitrd, "")
 	assert.ErrorContains(t, err, "empty nonce")
+}
+
+// TestActivate recovers the nonce of a challenge sealed for the session's
+// AK under its TPM's EK, and nothing sealed for another key or under
+// another EK.
+func TestActivate(t *testing.T) {
+	sim := newSimulator(t)
+	s, err := OpenSession(Options{TPM: transport.FromReadWriter(sim)})
+	require.NoError(t, err)
+	raw, _ := hex.DecodeString(nonce)
+	ek := endorsementKey(t, s, tpmquote.EKTemplate)
+
+	blob, secret, err := tpmquote.MakeCredential(ek, &s.ak.Public, raw)
+	require.NoError(t, err)
+	got, err := s.Activate(imds.Challenge{CredentialBlob: blob, EncryptedSecret: secret})
+	require.NoError(t, err)
+	assert.Equal(t, nonce, got, "the nonce, hex as the quote carries it")
+
+	other := tpmquote.AKTemplate
+	other.Unique = s.ak.Public.Unique
+	other.ObjectAttributes.NoDA = false // another name
+	blob, secret, err = tpmquote.MakeCredential(ek, &other, raw)
+	require.NoError(t, err)
+	_, err = s.Activate(imds.Challenge{CredentialBlob: blob, EncryptedSecret: secret})
+	assert.ErrorContains(t, err, "activate credential", "sealed for another key")
+
+	foreign := endorsementKey(t, s, tpm2.ECCEKTemplate)
+	blob, secret, err = tpmquote.MakeCredential(foreign, &s.ak.Public, raw)
+	require.NoError(t, err)
+	_, err = s.Activate(imds.Challenge{CredentialBlob: blob, EncryptedSecret: secret})
+	assert.ErrorContains(t, err, "activate credential", "sealed under another endorsement key")
+
+	// Nothing transient is left behind: the EK of each activation was flushed.
+	caps, err := tpm2.GetCapability{
+		Capability: tpm2.TPMCapHandles, Property: uint32(tpm2.TPMHTTransient) << 24, PropertyCount: 8,
+	}.Execute(s.tpm)
+	require.NoError(t, err)
+	handles, err := caps.CapabilityData.Data.Handles()
+	require.NoError(t, err)
+	assert.Empty(t, handles.Handle)
 }
 
 func TestReadPCRsAllBanksAndRounds(t *testing.T) {
@@ -219,30 +275,6 @@ func TestReadPCRsAllBanksAndRounds(t *testing.T) {
 	assert.Len(t, sha1Values[7], 20)
 }
 
-func TestEKPublicPrefersPersistedKey(t *testing.T) {
-	sim := newSimulator(t)
-	tpm := transport.FromReadWriter(sim)
-
-	derived, err := EKPublic(tpm)
-	require.NoError(t, err)
-
-	// Persist the EK where a provisioned TPM would have it; the same
-	// primary is derived from the endorsement seed, so the bytes match.
-	ek, err := tpm2.CreatePrimary{PrimaryHandle: tpm2.TPMRHEndorsement, InPublic: tpm2.New2B(tpm2.RSAEKTemplate)}.Execute(tpm)
-	require.NoError(t, err)
-	_, err = tpm2.EvictControl{
-		Auth:             tpm2.TPMRHOwner,
-		ObjectHandle:     tpm2.NamedHandle{Handle: ek.ObjectHandle, Name: ek.Name},
-		PersistentHandle: EKHandle,
-	}.Execute(tpm)
-	require.NoError(t, err)
-	flush(tpm, ek.ObjectHandle)
-
-	persisted, err := EKPublic(tpm)
-	require.NoError(t, err)
-	assert.Equal(t, derived, persisted)
-}
-
 func TestSelectionAndBank(t *testing.T) {
 	initrd, err := Selection(imds.StageInitrd)
 	require.NoError(t, err)
@@ -266,7 +298,7 @@ func TestSelectionAndBank(t *testing.T) {
 func TestOpenMissingDevice(t *testing.T) {
 	_, err := Open(Options{Device: filepath.Join(t.TempDir(), "tpmrm0")})
 	assert.ErrorContains(t, err, "open tpm")
-	_, err = Build(Options{Device: filepath.Join(t.TempDir(), "tpmrm0")}, imds.StageInitrd, nonce)
+	_, err = OpenSession(Options{Device: filepath.Join(t.TempDir(), "tpmrm0")})
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 

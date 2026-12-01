@@ -78,13 +78,33 @@ func (s Stage) Valid() bool {
 	return s == StageInitrd || s == StageReady
 }
 
+// ChallengeRequest is the body of POST /attest/challenge: the attestation
+// key the guest will quote with, its TPMT_PUBLIC (base64 in JSON).
+type ChallengeRequest struct {
+	AKPub []byte `json:"ak_pub"`
+}
+
+// Challenge is the answer to a ChallengeRequest: a fresh nonce sealed for
+// the attestation key under the VM's endorsement key, which vm-manager read
+// from the VM's vTPM before the guest first ran (TPM2_MakeCredential). Only
+// that vTPM recovers the nonce, and only while the key is loaded in it
+// (TPM2_ActivateCredential), so a quote over the nonce signed by the key
+// certifies that the key lives in the VM's own vTPM. Binary fields are
+// base64 in JSON; they are the TPM2B_ID_OBJECT and TPM2B_ENCRYPTED_SECRET
+// buffers ActivateCredential takes.
+type Challenge struct {
+	CredentialBlob  []byte `json:"credential_blob"`
+	EncryptedSecret []byte `json:"encrypted_secret"`
+}
+
 // QuoteRequest is the body of POST /attest/quote. Binary fields are base64
 // in JSON; PCRs is bank -> index -> hex digest, e.g. pcrs.sha256["11"].
+// Nonce is the hex of the nonce the guest recovered from its Challenge, and
+// AKPub the key that Challenge was issued for.
 type QuoteRequest struct {
 	Stage        Stage                        `json:"stage"`
 	Nonce        string                       `json:"nonce"`
 	AKPub        []byte                       `json:"ak_pub"`
-	EKPub        []byte                       `json:"ek_pub,omitempty"`
 	Quote        []byte                       `json:"quote"`
 	Signature    []byte                       `json:"signature"`
 	PCRs         map[string]map[string]string `json:"pcrs"`
@@ -109,14 +129,16 @@ func ReleasesUserData(stage Stage, verified bool) bool {
 	return verified && stage == StageInitrd
 }
 
-// Attestor issues nonces and judges quotes. A rejected quote is a
+// Attestor issues challenges and judges quotes. A rejected quote is a
 // QuoteResult with Verified false, not an error; errors wrapping
 // apierr.ErrInvalid answer 400, apierr.ErrNotFound 404, anything else 500.
 // Implementations fill Verified and Message; the handler sets Stage and
 // UserDataReleased (ReleasesUserData) so every Attestor answers by the same
 // rule.
 type Attestor interface {
-	Nonce(ctx context.Context, vmID string) (string, error)
+	// Challenge issues a nonce for the attestation key akPub (its
+	// TPMT_PUBLIC), sealed under the VM's endorsement key.
+	Challenge(ctx context.Context, vmID string, akPub []byte) (Challenge, error)
 	SubmitQuote(ctx context.Context, vmID string, req QuoteRequest) (QuoteResult, error)
 }
 
@@ -158,6 +180,6 @@ func (a FSArtifacts) Open(component, name string) (fs.File, error) {
 	return a.FS.Open(path.Join(component, name))
 }
 
-// NonceTTL is how long a nonce from /attest/nonce stays valid: the
+// NonceTTL is how long the nonce of a /attest/challenge stays valid: the
 // Attestor keeps its nonces in a nonce.Store with the defaults.
 const NonceTTL = nonce.DefaultTTL

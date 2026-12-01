@@ -140,11 +140,8 @@ func Parse(quote, sig, akPub []byte) (*Quote, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: signature: %v", ErrMalformed, err)
 	}
-	pub, err := parsePublic(akPub)
+	pub, err := ParseAK(akPub)
 	if err != nil {
-		return nil, err
-	}
-	if err := checkAK(pub); err != nil {
 		return nil, err
 	}
 	hash, err := signatureHash(pub, signature)
@@ -164,7 +161,22 @@ func Parse(quote, sig, akPub []byte) (*Quote, error) {
 	}, nil
 }
 
-// Fingerprint identifies an AK: the hex sha256 of its marshalled TPMT_PUBLIC.
+// ParseAK decodes the AK public area as Parse does and checks the key's
+// attributes and algorithms; Parse and the attestation challenge accept no
+// other key.
+func ParseAK(akPub []byte) (*tpm2.TPMTPublic, error) {
+	pub, err := parsePublic(akPub)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkAK(pub); err != nil {
+		return nil, err
+	}
+	return pub, nil
+}
+
+// Fingerprint identifies an AK: the hex sha256 of its marshalled TPMT_PUBLIC,
+// the digest of the key's TPM name (its name algorithm is SHA256, checkAK).
 func Fingerprint(pub *tpm2.TPMTPublic) string {
 	sum := sha256.Sum256(tpm2.Marshal(pub))
 	return hex.EncodeToString(sum[:])
@@ -342,8 +354,12 @@ func parsePublic(akPub []byte) (*tpm2.TPMTPublic, error) {
 
 // checkAK requires a key that only ever signs TPM-internal data: fixed to
 // this TPM and parent, TPM-generated, restricted, signing, not decrypting;
-// ECC P-256 with ECDSA or RSA 2048 with RSASSA or RSAPSS.
+// ECC P-256 with ECDSA or RSA 2048 with RSASSA or RSAPSS, named with SHA256,
+// the hash a credential for the key binds its name with (MakeCredential).
 func checkAK(pub *tpm2.TPMTPublic) error {
+	if pub.NameAlg != tpm2.TPMAlgSHA256 {
+		return fmt.Errorf("%w: name algorithm 0x%04x, want SHA256", ErrAKAlgorithm, uint16(pub.NameAlg))
+	}
 	a := pub.ObjectAttributes
 	var missing []string
 	for name, set := range map[string]bool{

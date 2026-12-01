@@ -24,6 +24,8 @@ const (
 
 	// maxJSONBody bounds /attest/quote (event logs).
 	maxJSONBody = 8 << 20
+	// maxChallengeBody bounds /attest/challenge (one public key).
+	maxChallengeBody = 16 << 10
 	// MaxReportBody bounds one /report upload of a guest. A Kubernetes
 	// node's systemd-report passes 1 MiB at boot and grows with its pods.
 	// What reaches the metrics is capped by the per-VM series limit and the
@@ -76,7 +78,7 @@ var routes = map[string]handlerFunc{
 	"/public-keys/0":      (*server).publicKey,
 	"/metadata/":          (*server).metadata,
 	"/user-data":          (*server).userData,
-	"/attest/nonce":       (*server).attestNonce,
+	"/attest/challenge":   (*server).attestChallenge,
 	"/attest/quote":       (*server).attestQuote,
 	"/report":             (*server).report,
 	"/sysupdate/":         (*server).sysupdate,
@@ -222,14 +224,30 @@ func (s *server) userData(w http.ResponseWriter, _ *http.Request, inst Instance)
 	}
 }
 
-func (s *server) attestNonce(w http.ResponseWriter, r *http.Request, inst Instance) {
-	nonce, err := s.Attestor.Nonce(r.Context(), inst.ID)
-	if err != nil {
-		s.Log.ErrorContext(r.Context(), "imds nonce", "vm", inst.ID, "err", err)
-		writeText(w, http.StatusInternalServerError, "attestation unavailable")
+// attestChallenge answers 400 with the reason for an attestation key the
+// Attestor refuses (apierr.ErrInvalid), so the guest's console names it.
+func (s *server) attestChallenge(w http.ResponseWriter, r *http.Request, inst Instance) {
+	var req ChallengeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxChallengeBody)).Decode(&req); err != nil {
+		writeText(w, http.StatusBadRequest, "malformed challenge request: "+err.Error())
 		return
 	}
-	writeText(w, http.StatusOK, nonce)
+	if len(req.AKPub) == 0 {
+		writeText(w, http.StatusBadRequest, "ak_pub is required")
+		return
+	}
+	ch, err := s.Attestor.Challenge(r.Context(), inst.ID, req.AKPub)
+	switch {
+	case errors.Is(err, apierr.ErrInvalid):
+		s.Log.WarnContext(r.Context(), "imds challenge refused", "vm", inst.ID, "err", err)
+		writeText(w, http.StatusBadRequest, err.Error())
+		return
+	case err != nil:
+		s.Log.ErrorContext(r.Context(), "imds challenge", "vm", inst.ID, "err", err)
+		writeText(w, statusFor(err), "attestation unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, ch)
 }
 
 func (s *server) attestQuote(w http.ResponseWriter, r *http.Request, inst Instance) {

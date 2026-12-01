@@ -139,7 +139,8 @@ type Quote struct {
 type Attestation struct {
 	// UserDataReleased says whether /user-data is served.
 	UserDataReleased bool `json:"userDataReleased"`
-	// NonceIssuedAt is when the guest first asked for a nonce in this boot.
+	// NonceIssuedAt is when the guest first asked for a challenge (its
+	// nonce) in this boot.
 	NonceIssuedAt *time.Time `json:"nonceIssuedAt,omitempty"`
 	// Initrd is the quote that gates user-data, Ready the one taken once the
 	// system is up (PCR 13 included).
@@ -216,6 +217,13 @@ type VM struct {
 	KernelCmdlineExtra string `json:"kernelCmdlineExtra,omitempty"`
 	// Status is the last STATUS= the guest sent over the notify socket.
 	Status string `json:"status,omitempty"`
+	// EndorsementKey is the public area (TPMT_PUBLIC) of the endorsement key
+	// of the VM's vTPM, which vm-manager read from the vTPM itself before
+	// the VM's first QEMU (tpm.Manager.EndorsementKey); every attestation
+	// key the VM quotes with is certified against it (attest, "Certified
+	// attestation key"). A record from before has none until its next
+	// start reads it, before that start's QEMU.
+	EndorsementKey []byte `json:"endorsementKey,omitempty"`
 	// SSHPublicKey is vm-manager's per-VM key, the first root authorized key.
 	SSHPublicKey string      `json:"sshPublicKey"`
 	Attestation  Attestation `json:"attestation"`

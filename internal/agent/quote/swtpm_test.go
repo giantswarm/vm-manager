@@ -2,6 +2,7 @@ package quote
 
 import (
 	"context"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/giantswarm/vm-manager/internal/imds"
+	"github.com/giantswarm/vm-manager/internal/tpmquote"
 )
 
 // startSwtpm runs the vTPM the guests really get (swtpm --tpm2) on a unix
@@ -44,10 +46,10 @@ func startSwtpm(t *testing.T, dir string) (sock string, stop func()) {
 	return sock, stop
 }
 
-// TestBuildAgainstSwtpm is the same protocol as the simulator tests, but
+// TestSessionAgainstSwtpm is the same protocol as the simulator tests, but
 // over the socket transport and the real swtpm, including a restart of the
-// process to show the AK survives a reboot of the vTPM.
-func TestBuildAgainstSwtpm(t *testing.T) {
+// process to show the AK and the EK survive a reboot of the vTPM.
+func TestSessionAgainstSwtpm(t *testing.T) {
 	// Unix socket paths are length-limited; keep the directory short.
 	dir, err := os.MkdirTemp("", "swtpm")
 	require.NoError(t, err)
@@ -61,8 +63,18 @@ func TestBuildAgainstSwtpm(t *testing.T) {
 		return Options{Device: sock, FirmwareLog: hostLog, UserspaceLog: hostLog}
 	}
 
-	first, err := Build(opts(sock), imds.StageInitrd, nonce)
+	s, err := OpenSession(opts(sock))
 	require.NoError(t, err)
+	ek := endorsementKey(t, s, tpmquote.EKTemplate)
+	raw, _ := hex.DecodeString(nonce)
+	blob, secret, err := tpmquote.MakeCredential(ek, &s.ak.Public, raw)
+	require.NoError(t, err)
+	got, err := s.Activate(imds.Challenge{CredentialBlob: blob, EncryptedSecret: secret})
+	require.NoError(t, err)
+	assert.Equal(t, nonce, got)
+	first, err := s.Quote(imds.StageInitrd, got)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
 	want, _ := Selection(imds.StageInitrd)
 	verifyQuote(t, first, want)
 	assert.Nil(t, first.EventLog, "host logs are not attached for a socket-backed tpm")
@@ -72,10 +84,13 @@ func TestBuildAgainstSwtpm(t *testing.T) {
 	require.NoError(t, os.Remove(sock))
 	sock, _ = startSwtpm(t, dir)
 
-	second, err := Build(opts(sock), imds.StageReady, nonce)
+	s, err = OpenSession(opts(sock))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	assert.Equal(t, ek, endorsementKey(t, s, tpmquote.EKTemplate), "the ek is derived from the same seed after the restart")
+	second, err := s.Quote(imds.StageReady, nonce)
 	require.NoError(t, err)
 	want, _ = Selection(imds.StageReady)
 	verifyQuote(t, second, want)
 	assert.Equal(t, first.AKPub, second.AKPub, "the persistent AK survives a vTPM restart")
-	assert.Equal(t, first.EKPub, second.EKPub)
 }

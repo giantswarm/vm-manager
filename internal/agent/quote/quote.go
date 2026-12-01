@@ -11,13 +11,16 @@
 // created once under the storage hierarchy's SRK (tpm2.ECCSRKTemplate) and
 // made persistent at AKHandle. The vTPM state of a VM survives the installer
 // boot, the installed boots and every reboot, so all quotes of one VM carry
-// the same AK and the verifier can pin it on first use. The endorsement key
-// public area comes from the TCG RSA-2048 EK template (tpm2.RSAEKTemplate) under
-// the endorsement hierarchy, read from EKHandle when the TPM already
-// persists one there; no EK certificate is handled.
+// the same AK. The verifier certifies the AK against the VM's endorsement key
+// on every quote: the IMDS answers the AK's public area with a nonce sealed
+// for the AK under the EK vm-manager read from the vTPM before the guest
+// first ran (imds.Challenge), and Session.Activate recovers it with
+// TPM2_ActivateCredential and the EK, derived from tpmquote.EKTemplate in
+// the endorsement hierarchy each time. The quote is taken over that nonce.
 //
 // The vTPM has no hierarchy auth values set, so every command uses an empty
-// password session.
+// password session, the EK's policy (PolicySecret of the endorsement
+// hierarchy) included.
 //
 // # Measurements
 //
@@ -32,6 +35,7 @@
 package quote
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +47,7 @@ import (
 	"github.com/google/go-tpm/tpm2/transport/linuxudstpm"
 
 	"github.com/giantswarm/vm-manager/internal/imds"
+	"github.com/giantswarm/vm-manager/internal/tpmquote"
 )
 
 // Defaults for Options.
@@ -88,11 +93,68 @@ func Selection(stage imds.Stage) ([]uint, error) {
 	}
 }
 
-// Build produces the request for stage with nonce (hex, as served by
-// /attest/nonce) as qualifying data. It ensures the persistent AK, reads the
-// EK public area and the PCRs of Selection, quotes them and attaches the
-// event logs.
-func Build(opts Options, stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
+// Session is the guest's TPM for one attestation: the TPM of its Options,
+// open until Close, and the persistent AK, ensured when it opened.
+type Session struct {
+	opts Options
+	tpm  transport.TPMCloser
+	ak   *AK
+}
+
+// OpenSession opens the TPM of opts and ensures the persistent AK.
+func OpenSession(opts Options) (*Session, error) {
+	tpm, err := Open(opts)
+	if err != nil {
+		return nil, err
+	}
+	ak, err := EnsureAK(tpm)
+	if err != nil {
+		_ = tpm.Close()
+		return nil, fmt.Errorf("attestation key: %w", err)
+	}
+	return &Session{opts: opts, tpm: tpm, ak: ak}, nil
+}
+
+// Close closes the TPM.
+func (s *Session) Close() error { return s.tpm.Close() }
+
+// AKPublic is the AK's TPMT_PUBLIC, the ak_pub of the challenge and of the
+// quote.
+func (s *Session) AKPublic() []byte { return s.ak.PublicBytes }
+
+// Activate recovers the nonce a challenge sealed for the AK under the VM's
+// endorsement key (TPM2_ActivateCredential with the EK derived from
+// tpmquote.EKTemplate) and returns it hex-encoded, the quote's nonce. It
+// fails for a challenge sealed under another TPM's EK or for another key.
+func (s *Session) Activate(c imds.Challenge) (string, error) {
+	ek, err := tpm2.CreatePrimary{PrimaryHandle: tpm2.TPMRHEndorsement, InPublic: tpm2.New2B(tpmquote.EKTemplate)}.Execute(s.tpm)
+	if err != nil {
+		return "", fmt.Errorf("create endorsement key: %w", err)
+	}
+	defer flush(s.tpm, ek.ObjectHandle)
+	rsp, err := tpm2.ActivateCredential{
+		ActivateHandle: tpm2.NamedHandle{Handle: s.ak.Handle, Name: s.ak.Name},
+		KeyHandle:      tpm2.AuthHandle{Handle: ek.ObjectHandle, Name: ek.Name, Auth: tpm2.Policy(tpm2.TPMAlgSHA256, 16, ekPolicy)},
+		CredentialBlob: tpm2.TPM2BIDObject{Buffer: c.CredentialBlob},
+		Secret:         tpm2.TPM2BEncryptedSecret{Buffer: c.EncryptedSecret},
+	}.Execute(s.tpm)
+	if err != nil {
+		return "", fmt.Errorf("activate credential: %w", err)
+	}
+	return hex.EncodeToString(rsp.CertInfo.Buffer), nil
+}
+
+// ekPolicy satisfies the policy of the TCG EK templates: PolicySecret of the
+// endorsement hierarchy, whose auth is empty.
+func ekPolicy(tpm transport.TPM, handle tpm2.TPMISHPolicy, nonceTPM tpm2.TPM2BNonce) error {
+	_, err := tpm2.PolicySecret{AuthHandle: tpm2.TPMRHEndorsement, PolicySession: handle, NonceTPM: nonceTPM}.Execute(tpm)
+	return err
+}
+
+// Quote produces the request for stage with nonce (hex, as Activate returns
+// it) as qualifying data: it reads the PCRs of Selection, quotes them with
+// the AK and attaches the event logs.
+func (s *Session) Quote(stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
 	pcrs, err := Selection(stage)
 	if err != nil {
 		return imds.QuoteRequest{}, err
@@ -101,26 +163,11 @@ func Build(opts Options, stage imds.Stage, nonce string) (imds.QuoteRequest, err
 	if err != nil {
 		return imds.QuoteRequest{}, err
 	}
-
-	tpm, closeTPM, err := open(opts)
-	if err != nil {
-		return imds.QuoteRequest{}, err
-	}
-	defer closeTPM()
-
-	ak, err := EnsureAK(tpm)
-	if err != nil {
-		return imds.QuoteRequest{}, fmt.Errorf("attestation key: %w", err)
-	}
-	ekPub, err := EKPublic(tpm)
-	if err != nil {
-		return imds.QuoteRequest{}, fmt.Errorf("endorsement key: %w", err)
-	}
-	values, err := ReadPCRs(tpm, bankAlg, pcrs)
+	values, err := ReadPCRs(s.tpm, bankAlg, pcrs)
 	if err != nil {
 		return imds.QuoteRequest{}, fmt.Errorf("read pcrs: %w", err)
 	}
-	attest, sig, err := ak.Quote(tpm, bankAlg, pcrs, qualifying)
+	attest, sig, err := s.ak.Quote(s.tpm, bankAlg, pcrs, qualifying)
 	if err != nil {
 		return imds.QuoteRequest{}, fmt.Errorf("quote: %w", err)
 	}
@@ -128,12 +175,12 @@ func Build(opts Options, stage imds.Stage, nonce string) (imds.QuoteRequest, err
 	req := imds.QuoteRequest{
 		Stage:     stage,
 		Nonce:     nonce,
-		AKPub:     ak.PublicBytes,
-		EKPub:     ekPub,
+		AKPub:     s.ak.PublicBytes,
 		Quote:     attest,
 		Signature: sig,
 		PCRs:      map[string]map[string]string{Bank: hexPCRs(values)},
 	}
+	opts := s.opts
 	if isSocket(orDefault(opts.Device, DefaultDevice)) {
 		// A socket is a swtpm on a development host; the host's own event
 		// logs describe a different TPM and are left out.
@@ -172,15 +219,6 @@ func Open(opts Options) (transport.TPMCloser, error) {
 func isSocket(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && fi.Mode()&os.ModeSocket != 0
-}
-
-// open is Open with a cleanup func that ignores the close error.
-func open(opts Options) (transport.TPM, func(), error) {
-	tpm, err := Open(opts)
-	if err != nil {
-		return nil, nil, err
-	}
-	return tpm, func() { _ = tpm.Close() }, nil
 }
 
 // nopCloser lets an injected transport be used where a closer is expected

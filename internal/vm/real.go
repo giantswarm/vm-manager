@@ -73,6 +73,10 @@ func (t tpmManager) Start(ctx context.Context, cfg tpm.Config) (TPMInstance, err
 	return inst, nil
 }
 
+func (t tpmManager) EndorsementKey(ctx context.Context, cfg tpm.Config) ([]byte, error) {
+	return t.m.EndorsementKey(ctx, cfg)
+}
+
 func (t tpmManager) Attach(ctx context.Context, cfg tpm.Config, h proc.Handle) (TPMInstance, error) {
 	inst, err := t.m.Attach(ctx, cfg, h)
 	if err != nil {

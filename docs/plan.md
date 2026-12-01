@@ -94,6 +94,5 @@ Order: (18 ∥ 19 ∥ 20 ∥ 21); 20 and 21 touch different packages than 19 (do
 | 27 | Multi-host and capacity: `get_host` per host, scheduling across hosts, tap/bridge network backend for line-rate guests | network backend interface, host inventory | ~120k | design + first backend |
 
 Follow-ups outside the prototype: CAPI infrastructure provider / cluster-manager glue,
-agent-platform wiring (muster MCPServer CR pointing at the host), a predicted PCR 12,
-tap/bridge network backend, host-side pre-install fast path, EK-certified attestation
-keys, secure boot, multi control plane endpoint (kube-vip).
+agent-platform wiring (muster MCPServer CR pointing at the host), tap/bridge network
+backend, host-side pre-install fast path, multi control plane endpoint (kube-vip).

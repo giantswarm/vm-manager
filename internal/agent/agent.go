@@ -1,8 +1,8 @@
 // Package agent runs the guest side of the attestation protocol
-// (docs/design.md "Attestation protocol"): fetch a nonce from the IMDS,
-// have a quote built over it and post the quote. The TPM work is behind
-// QuoteFunc so this package and its tests need no TPM; cmd/vm-agent wires
-// quote.Build in.
+// (docs/design.md "Attestation protocol"): ask the IMDS for a challenge for
+// the attestation key, recover its nonce with the TPM, have a quote built
+// over it and post the quote. The TPM work is behind TPM so this package
+// and its tests need no TPM; cmd/vm-agent wires a quote.Session in.
 package agent
 
 import (
@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/giantswarm/vm-manager/internal/agent/quote"
 	"github.com/giantswarm/vm-manager/internal/imds"
 )
 
@@ -33,8 +32,9 @@ const (
 	// DefaultBackoff is the first retry delay; it doubles up to maxBackoff.
 	DefaultBackoff = 250 * time.Millisecond
 	maxBackoff     = 5 * time.Second
-	// maxNonceBody bounds the /attest/nonce answer (32 hex bytes).
-	maxNonceBody = 1 << 10
+	// maxChallengeBody bounds the /attest/challenge answer (a credential
+	// blob and an RSA-encrypted secret, base64 in JSON).
+	maxChallengeBody = 16 << 10
 	// maxErrorBody bounds what of an error answer ends up in the message.
 	maxErrorBody = 512
 )
@@ -43,9 +43,16 @@ const (
 // accept it. The QuoteResult returned alongside carries its message.
 var ErrRejected = errors.New("quote rejected by the verifier")
 
-// QuoteFunc builds the request for stage over nonce (quote.Build bound to
-// its options).
-type QuoteFunc func(stage imds.Stage, nonce string) (imds.QuoteRequest, error)
+// TPM is the guest's TPM side of the protocol (quote.Session).
+type TPM interface {
+	// AKPublic is the attestation key's TPMT_PUBLIC, the challenge's ak_pub.
+	AKPublic() []byte
+	// Activate recovers the nonce a challenge sealed for the attestation
+	// key, hex-encoded.
+	Activate(imds.Challenge) (string, error)
+	// Quote builds the request for stage over nonce.
+	Quote(stage imds.Stage, nonce string) (imds.QuoteRequest, error)
+}
 
 // Config configures one Attest run.
 type Config struct {
@@ -53,15 +60,16 @@ type Config struct {
 	IMDSURL string
 	// Stage is the boot phase being quoted.
 	Stage imds.Stage
-	// Nonce, when set, is used instead of fetching one from the IMDS.
+	// Nonce, when set, is quoted over instead of the nonce of a challenge,
+	// for Print.
 	Nonce string
 	// Timeout bounds the run; 0 means DefaultTimeout.
 	Timeout time.Duration
 	// Print, when set, receives the request as indented JSON instead of it
 	// being posted.
 	Print io.Writer
-	// Quote builds the request; required.
-	Quote QuoteFunc
+	// TPM answers the challenge and builds the request; required.
+	TPM TPM
 	// Client is the HTTP client; nil uses http.DefaultClient.
 	Client *http.Client
 	// UserAgent is sent with every request when set.
@@ -79,12 +87,12 @@ var errUnreachable = errors.New("imds not reachable")
 // error means Verified is true. ErrRejected (with the result filled) means
 // the verifier turned the quote down; other errors mean it never judged one.
 // Requests are retried with backoff while the IMDS is not reachable, until
-// Timeout. A quote the IMDS did not take is quoted again over a fresh nonce:
-// a vm-manager that restarted in between knows only the nonces it issued,
-// and it refuses the boot on a quote over any other.
+// Timeout. A quote the IMDS did not take is quoted again over the nonce of
+// a fresh challenge: a vm-manager that restarted in between knows only the
+// nonces it issued, and it refuses the boot on a quote over any other.
 func Attest(ctx context.Context, cfg Config) (imds.QuoteResult, error) {
-	if cfg.Quote == nil {
-		return imds.QuoteResult{}, errors.New("no quote function configured")
+	if cfg.TPM == nil {
+		return imds.QuoteResult{}, errors.New("no tpm configured")
 	}
 	if !cfg.Stage.Valid() {
 		return imds.QuoteResult{}, fmt.Errorf("stage must be %q or %q", imds.StageInitrd, imds.StageReady)
@@ -97,13 +105,16 @@ func Attest(ctx context.Context, cfg Config) (imds.QuoteResult, error) {
 	for {
 		nonce := cfg.Nonce
 		if nonce == "" {
-			var err error
-			if nonce, err = a.fetchNonce(ctx); err != nil {
+			ch, err := a.challenge(ctx, cfg.TPM.AKPublic())
+			if err != nil {
 				return imds.QuoteResult{}, err
+			}
+			if nonce, err = cfg.TPM.Activate(ch); err != nil {
+				return imds.QuoteResult{}, fmt.Errorf("challenge: %w", err)
 			}
 		}
 		a.log.DebugContext(ctx, "building quote", "stage", cfg.Stage)
-		req, err := cfg.Quote(cfg.Stage, nonce)
+		req, err := cfg.TPM.Quote(cfg.Stage, nonce)
 		if err != nil {
 			return imds.QuoteResult{}, fmt.Errorf("build quote: %w", err)
 		}
@@ -114,7 +125,7 @@ func Attest(ctx context.Context, cfg Config) (imds.QuoteResult, error) {
 		if !errors.Is(err, errUnreachable) || ctx.Err() != nil {
 			return res, err
 		}
-		a.log.WarnContext(ctx, "imds did not take the quote, quoting again over a fresh nonce", "err", err, "in", delay)
+		a.log.WarnContext(ctx, "imds did not take the quote, quoting again over a fresh challenge", "err", err, "in", delay)
 		select {
 		case <-ctx.Done():
 			return imds.QuoteResult{}, err
@@ -160,28 +171,41 @@ func newAttester(cfg Config) *attester {
 	return a
 }
 
-// fetchNonce GETs /attest/nonce and checks the answer is hex.
-func (a *attester) fetchNonce(ctx context.Context) (string, error) {
+// challenge POSTs the attestation key to /attest/challenge and decodes the
+// credential the IMDS sealed the nonce in.
+func (a *attester) challenge(ctx context.Context, akPub []byte) (imds.Challenge, error) {
+	payload, err := json.Marshal(imds.ChallengeRequest{AKPub: akPub})
+	if err != nil {
+		return imds.Challenge{}, fmt.Errorf("challenge: %w", err)
+	}
 	resp, err := a.do(ctx, true, func() (*http.Request, error) {
-		return http.NewRequestWithContext(ctx, http.MethodGet, a.base+"/attest/nonce", nil)
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+"/attest/challenge", bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		r.Header.Set("Content-Type", "application/json")
+		return r, nil
 	})
 	if err != nil {
-		return "", fmt.Errorf("fetch nonce: %w", err)
+		return imds.Challenge{}, fmt.Errorf("challenge: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxNonceBody))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChallengeBody))
 	if err != nil {
-		return "", fmt.Errorf("fetch nonce: read answer: %w", err)
+		return imds.Challenge{}, fmt.Errorf("challenge: read answer: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("fetch nonce: %s", describe(resp.StatusCode, body))
+		return imds.Challenge{}, fmt.Errorf("challenge: %s", describe(resp.StatusCode, body))
 	}
-	nonce := strings.TrimSpace(string(body))
-	if _, err := quote.DecodeNonce(nonce); err != nil {
-		return "", fmt.Errorf("fetch nonce: %w", err)
+	var ch imds.Challenge
+	if err := json.Unmarshal(body, &ch); err != nil {
+		return imds.Challenge{}, fmt.Errorf("challenge: decode answer: %w", err)
 	}
-	a.log.DebugContext(ctx, "nonce received", "bytes", len(nonce)/2)
-	return nonce, nil
+	if len(ch.CredentialBlob) == 0 || len(ch.EncryptedSecret) == 0 {
+		return imds.Challenge{}, errors.New("challenge: the answer carries no credential")
+	}
+	a.log.DebugContext(ctx, "challenge received")
+	return ch, nil
 }
 
 // postQuote POSTs the request to /attest/quote and decodes the verdict. The

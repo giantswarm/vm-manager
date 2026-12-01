@@ -291,8 +291,40 @@ type TPM struct {
 	// an Attach finds again rather than duplicates.
 	live      map[string]bool
 	configs   []tpm.Config
+	ekReads   map[string]int
 	StartErr  error
 	AttachErr error
+	// EKErr fails EndorsementKey.
+	EKErr error
+}
+
+// EK is the endorsement key the fake reads from a vTPM state dir.
+func EK(stateDir string) []byte { return []byte("ek of " + stateDir) }
+
+// EndorsementKey implements vm.TPMManager: EK(cfg.StateDir), unless EKErr
+// is set; like the real one it refuses a vTPM a swtpm already serves.
+func (m *TPM) EndorsementKey(_ context.Context, cfg tpm.Config) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ev.Add("tpm.ek")
+	switch {
+	case m.EKErr != nil:
+		return nil, m.EKErr
+	case m.live[cfg.StateDir]:
+		return nil, errors.New("endorsement key: the vtpm is in use")
+	}
+	if m.ekReads == nil {
+		m.ekReads = make(map[string]int)
+	}
+	m.ekReads[cfg.StateDir]++
+	return EK(cfg.StateDir), nil
+}
+
+// EKReads is how often EndorsementKey read the vTPM of a state dir.
+func (m *TPM) EKReads(stateDir string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ekReads[stateDir]
 }
 
 // Configs are the configurations Start and Attach were called with, in

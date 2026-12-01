@@ -198,7 +198,9 @@ Phase B, installed boot (every boot from now on):
    (wanted by `initrd.target`, `After=systemd-pcrphase-initrd.service` so PCR 11 carries
    exactly `enter-initrd`, after the IMDS early network, `Before=ignition-fetch.service`
    through a drop-in on the fetch unit) runs `vm-agent attest --stage=initrd --timeout=90s`:
-   a nonce, a quote of PCRs 0-7, 11, 12 and 13 with the VM's AK, posted with both event logs.
+   a challenge for the VM's AK, its nonce recovered with the vTPM's EK
+   (`TPM2_ActivateCredential`), a quote of PCRs 0-7, 11, 12 and 13 over it with the AK,
+   posted with both event logs.
    vm-manager verifies and marks the VM attested; until then `/user-data` is 503 with
    `Retry-After`, which Ignition's fetch stage retries with backoff (see the IMDS
    contract). A rejected quote fails the unit visibly (exit 2), and vm-manager kills the
@@ -378,14 +380,22 @@ table is the single source of truth and generates the hwdb record at image build
 | `/user-data` | none (Ignition's `ignition.config.url`) | CAPI bootstrap data as Ignition JSON; 503 + `Retry-After` while gated by attestation, 204 when the VM has none, 410 once the first boot consumed it |
 | `/instance-id`, `/kubernetes-version`, `/cni-version`, `/metadata/<k>` | extra | plain values |
 | `/layer-certificates` | extra | the installation's layer certificates of `create_vm` as concatenated PEM in the caller's order; 404 when none |
-| `/attest/nonce`, `/attest/quote` | agent only | attestation protocol below |
+| `/attest/challenge`, `/attest/quote` | agent only | attestation protocol below |
 | `/report` | agent only | `systemd-report upload` sink |
 | `/sysupdate/<component>/` | sysupdate | `SHA256SUMS`, `SHA256SUMS.gpg`, artifacts; served unfiltered, the guest picks the version from `/kubernetes-version` and `/cni-version` |
 
-Attestation protocol: `GET /attest/nonce` returns 32 hex bytes valid 5 minutes.
-`POST /attest/quote` with JSON `{stage, nonce, ak_pub, ek_pub, quote, signature,
-pcrs:{sha256:{"0":..}}, event_log, userspace_log}` (binary fields base64, `stage` is
-`initrd` or `ready`). Verification: signature over the quote with `ak_pub`, nonce match,
+Attestation protocol: `POST /attest/challenge` with JSON `{ak_pub}` (the attestation key's
+`TPMT_PUBLIC`) returns `{credential_blob, encrypted_secret}`: a fresh 32-byte nonce, valid 5
+minutes and once, sealed for that key under the VM's endorsement key the way
+`TPM2_MakeCredential` does. vm-manager reads the EK (the TCG default RSA 2048 template) from
+the VM's vTPM itself, before the VM's first QEMU (`internal/tpm` `EndorsementKey`, over a data
+channel of its own), and keeps it in the VM's record. The agent recovers the nonce with
+`TPM2_ActivateCredential`, which only the vTPM holding that EK performs, and only for the key
+the credential names while it is loaded there. `POST /attest/quote` with JSON `{stage, nonce,
+ak_pub, quote, signature, pcrs:{sha256:{"0":..}}, event_log, userspace_log}` (binary fields
+base64, `stage` is `initrd` or `ready`). Verification: the nonce was sealed for `ak_pub`, so
+the key is certified against the VM's EK, the first quote of the VM's first boot included;
+signature over the quote with `ak_pub`, nonce match,
 PCR digest matches `pcrs`, PCR 11 equals the value computed with `systemd-measure calculate`
 for the image's UKI and the stage's phase path (`enter-initrd` for `initrd`,
 `enter-initrd:leave-initrd:sysinit:ready` for `ready`), PCRs 0, 2-4, 6 and 7 equal the
@@ -410,9 +420,9 @@ unknown word such as systemd-cryptsetup's HMAC of a volume key) rejects the quot
 `/layer-certificates` serves, in order (none served, none measured); the initrd extends
 PCR 15 with one such word per certificate before it seals the `.dm-verity` keyring, and
 `get_vm_attestation` shows the digests the node measured (`ready.layerCertificates`). Only the
-`initrd` stage unlocks `/user-data`; the `ready` stage makes the boot `ready`. AK is trusted on first use in the prototype
-(vm-manager created the VM and its network seconds earlier) and kept in the VM's record
-across restarts of vm-manager; EK-certified AKs come later.
+`initrd` stage unlocks `/user-data`; the `ready` stage makes the boot `ready`. The
+certified AK of the first verified initrd quote is pinned and kept in the VM's record across
+restarts of vm-manager.
 
 Every quote is verified; nothing in `serve` turns that off or accepts a PCR without a
 golden value. A rejected quote at either stage, `READY=1` without a verified ready-stage

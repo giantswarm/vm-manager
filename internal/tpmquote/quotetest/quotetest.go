@@ -27,10 +27,18 @@ type Sim struct {
 	// srk is the owner-hierarchy storage primary the AKs live under, made
 	// persistent on first use so it takes no transient slot.
 	srk *tpm2.NamedHandle
+	// ek is the endorsement key (tpmquote.EKTemplate), made persistent on
+	// first use like srk; ekPub its TPMT_PUBLIC.
+	ek    *tpm2.NamedHandle
+	ekPub []byte
 }
 
-// srkHandle is where the storage primary is persisted.
-const srkHandle = tpm2.TPMHandle(0x81000001)
+// srkHandle and ekHandle are where the storage primary and the endorsement
+// key are persisted.
+const (
+	srkHandle = tpm2.TPMHandle(0x81000001)
+	ekHandle  = tpm2.TPMHandle(0x81010001)
+)
 
 // AK is a signing key loaded in the simulator.
 type AK struct {
@@ -83,6 +91,53 @@ func (s *Sim) NewAK(template tpm2.TPMTPublic) *AK {
 	pub, err := created.OutPublic.Contents()
 	require.NoError(s.t, err)
 	return &AK{handle: loaded.ObjectHandle, name: loaded.Name, Public: *pub, PubBytes: tpm2.Marshal(pub)}
+}
+
+// EK returns the simulator's endorsement key, the TPMT_PUBLIC vm-manager
+// reads from a VM's vTPM (internal/tpm EndorsementKey).
+func (s *Sim) EK() []byte {
+	s.t.Helper()
+	if s.ek == nil {
+		rsp, err := tpm2.CreatePrimary{PrimaryHandle: tpm2.TPMRHEndorsement, InPublic: tpm2.New2B(tpmquote.EKTemplate)}.Execute(s.tpm)
+		require.NoError(s.t, err, "create ek")
+		transient := tpm2.NamedHandle{Handle: rsp.ObjectHandle, Name: rsp.Name}
+		_, err = tpm2.EvictControl{Auth: tpm2.TPMRHOwner, ObjectHandle: transient, PersistentHandle: ekHandle}.Execute(s.tpm)
+		require.NoError(s.t, err, "persist ek")
+		_, err = tpm2.FlushContext{FlushHandle: transient.Handle}.Execute(s.tpm)
+		require.NoError(s.t, err, "flush transient ek")
+		s.ek = &tpm2.NamedHandle{Handle: ekHandle, Name: rsp.Name}
+		s.ekPub = rsp.OutPublic.Bytes()
+	}
+	return s.ekPub
+}
+
+// Activate recovers the secret of a credential made for ak under the
+// simulator's EK (tpmquote.MakeCredential) with TPM2_ActivateCredential, as
+// the guest agent does.
+func (s *Sim) Activate(ak *AK, credentialBlob, encryptedSecret []byte) ([]byte, error) {
+	s.t.Helper()
+	s.EK()
+	rsp, err := tpm2.ActivateCredential{
+		ActivateHandle: tpm2.NamedHandle{Handle: ak.handle, Name: ak.name},
+		KeyHandle:      tpm2.AuthHandle{Handle: s.ek.Handle, Name: s.ek.Name, Auth: tpm2.Policy(tpm2.TPMAlgSHA256, 16, ekPolicy)},
+		CredentialBlob: tpm2.TPM2BIDObject{Buffer: credentialBlob},
+		Secret:         tpm2.TPM2BEncryptedSecret{Buffer: encryptedSecret},
+	}.Execute(s.tpm)
+	if err != nil {
+		return nil, err
+	}
+	return rsp.CertInfo.Buffer, nil
+}
+
+// ekPolicy satisfies the policy of the TCG EK templates: PolicySecret of the
+// endorsement hierarchy, whose auth is empty.
+func ekPolicy(tpm transport.TPM, handle tpm2.TPMISHPolicy, nonceTPM tpm2.TPM2BNonce) error {
+	_, err := tpm2.PolicySecret{
+		AuthHandle:    tpm2.TPMRHEndorsement,
+		PolicySession: handle,
+		NonceTPM:      nonceTPM,
+	}.Execute(tpm)
+	return err
 }
 
 // Flush unloads an AK, freeing its transient slot.

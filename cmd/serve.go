@@ -419,13 +419,17 @@ func newComponents(ctx context.Context, o *serveOptions, fw *attest.Firmware, at
 	}
 	warnStaleGolden(c.images, fw, log)
 
-	// The verifier reads each VM's image policy from the VM service, which
-	// is built after it, so the provider resolves c.vm at call time (quotes
-	// only arrive once a VM boots, long after both exist). fw, the firmware
-	// VMs boot with, is named in a golden mismatch.
+	// The verifier reads each VM's image policy and endorsement key from the
+	// VM service, which is built after it, so the providers resolve c.vm at
+	// call time (challenges and quotes only arrive once a VM boots, long
+	// after both exist). fw, the firmware VMs boot with, is named in a golden
+	// mismatch.
 	attestor, err := attestorFor(attest.Options{
 		Policies: attest.PolicyProviderFunc(func(ctx context.Context, vmID string) (attest.Policy, error) {
 			return c.vm.PolicyFor(ctx, vmID)
+		}),
+		EndorsementKeys: attest.EndorsementKeyFunc(func(ctx context.Context, vmID string) ([]byte, error) {
+			return c.vm.EndorsementKey(ctx, vmID)
 		}),
 		Firmware: fw,
 		Logger:   log,

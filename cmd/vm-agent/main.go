@@ -10,14 +10,18 @@
 //	vm-agent pcrs [--bank=sha256] [--tpm=]
 //	vm-agent version
 //
-// attest fetches a nonce, quotes the stage's PCRs with the persistent AK
-// (internal/agent/quote), PCR 12 at both stages, and posts the quote. It exits 0 when the verifier
-// accepted the quote, 2 when it rejected it (the verifier's message is
-// printed) and 1 on every other error. Requests are retried with backoff
-// while the IMDS is not reachable yet, up to --timeout. --print writes the
-// request as JSON to stdout instead of posting it; --nonce uses the given
-// hex nonce instead of fetching one, so a quote can be produced without an
-// IMDS. pcrs prints PCR 0-23 of one bank for debugging.
+// attest asks the IMDS for a challenge for the persistent AK
+// (internal/agent/quote), recovers its nonce with the vTPM's endorsement key
+// (TPM2_ActivateCredential: the IMDS sealed it under the EK vm-manager read
+// from the vTPM, so only this vTPM recovers it), quotes the stage's PCRs
+// over it with the AK, PCR 12 at both stages, and posts the quote. It exits
+// 0 when the verifier accepted the quote, 2 when it rejected it (the
+// verifier's message is printed) and 1 on every other error. Requests are
+// retried with backoff while the IMDS is not reachable yet, up to
+// --timeout. --print writes the request as JSON to stdout instead of
+// posting it; --nonce quotes over the given hex nonce instead of a
+// challenge's, so a quote can be printed without an IMDS. pcrs prints PCR
+// 0-23 of one bank for debugging.
 //
 // # How the image runs it
 //
@@ -39,7 +43,7 @@
 // (exit 2) is a policy decision the host has logged and re-quoting the same
 // PCRs cannot change it; the unit fails visibly, and vm-manager kills the
 // boot. The agent itself retries the IMDS with backoff until --timeout,
-// quoting again over a fresh nonce when a quote was not taken.
+// quoting again over a fresh challenge when a quote was not taken.
 package main
 
 import (
@@ -74,20 +78,36 @@ const (
 	exitRejected = 2
 )
 
-// buildFunc is quote.Build, injected so the command can be tested without a
-// TPM.
-type buildFunc func(opts quote.Options, stage imds.Stage, nonce string) (imds.QuoteRequest, error)
+// session is the TPM side of attest (quote.Session), closed when the
+// command ends.
+type session interface {
+	agent.TPM
+	Close() error
+}
+
+// openFunc opens the TPM of opts (openSession), injected so the command can
+// be tested without a TPM.
+type openFunc func(opts quote.Options) (session, error)
+
+// openSession is quote.OpenSession.
+func openSession(opts quote.Options) (session, error) {
+	s, err := quote.OpenSession(opts)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, quote.Build)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, openSession)
 	stop()
 	os.Exit(code)
 }
 
 // run executes the CLI and maps its outcome to an exit code.
-func run(ctx context.Context, args []string, stdout, stderr io.Writer, build buildFunc) int {
-	root := newRootCmd(stderr, build)
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, open openFunc) int {
+	root := newRootCmd(stderr, open)
 	root.SetArgs(args)
 	root.SetOut(stdout)
 	root.SetErr(stderr)
@@ -104,7 +124,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, build bui
 	}
 }
 
-func newRootCmd(stderr io.Writer, build buildFunc) *cobra.Command {
+func newRootCmd(stderr io.Writer, open openFunc) *cobra.Command {
 	var verbose bool
 	root := &cobra.Command{
 		Use:           "vm-agent",
@@ -122,11 +142,11 @@ func newRootCmd(stderr io.Writer, build buildFunc) *cobra.Command {
 	root.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Enable debug logging")
 	root.Version = version
 	root.SetVersionTemplate("vm-agent version {{.Version}}\n")
-	root.AddCommand(newAttestCmd(build), newPCRsCmd(), newVersionCmd())
+	root.AddCommand(newAttestCmd(open), newPCRsCmd(), newVersionCmd())
 	return root
 }
 
-func newAttestCmd(build buildFunc) *cobra.Command {
+func newAttestCmd(open openFunc) *cobra.Command {
 	var (
 		stage   string
 		imdsURL string
@@ -138,26 +158,30 @@ func newAttestCmd(build buildFunc) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "attest --stage=initrd|ready",
 		Short: "Quote the stage's PCRs and post the quote to the IMDS",
-		Long: `attest fetches a nonce from the IMDS, quotes PCRs 0-7, 11 and 12 (stage initrd)
-or 0-7, 11, 12, 13 and 15 (stage ready) with the persistent attestation key and
-posts the quote with the firmware and systemd measurement logs. Exit 0: verified; 2: rejected by the verifier; 1: any other error.`,
+		Long: `attest asks the IMDS for a challenge for the persistent attestation key,
+recovers its nonce with the vTPM's endorsement key, quotes PCRs 0-7, 11, 12 and
+13 (stage initrd) or 0-7, 11, 12, 13 and 15 (stage ready) over it with the
+attestation key and posts the quote with the firmware and systemd measurement
+logs. Exit 0: verified; 2: rejected by the verifier; 1: any other error.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			opts := quote.Options{Device: tpmDev}
+			s, err := open(quote.Options{Device: tpmDev})
+			if err != nil {
+				return err
+			}
+			defer func() { _ = s.Close() }()
 			cfg := agent.Config{
 				IMDSURL:   imdsURL,
 				Stage:     imds.Stage(stage),
 				Nonce:     nonce,
 				Timeout:   timeout,
 				UserAgent: "vm-agent/" + version,
-				Quote: func(stage imds.Stage, nonce string) (imds.QuoteRequest, error) {
-					return build(opts, stage, nonce)
-				},
+				TPM:       s,
 			}
 			if print {
 				cfg.Print = cmd.OutOrStdout()
 			}
-			_, err := agent.Attest(cmd.Context(), cfg)
+			_, err = agent.Attest(cmd.Context(), cfg)
 			return err
 		},
 	}
@@ -166,7 +190,7 @@ posts the quote with the firmware and systemd measurement logs. Exit 0: verified
 	cmd.Flags().StringVar(&tpmDev, "tpm", quote.DefaultDevice, "TPM device")
 	cmd.Flags().DurationVar(&timeout, "timeout", agent.DefaultTimeout, "Overall timeout, including the wait for the IMDS")
 	cmd.Flags().BoolVar(&print, "print", false, "Print the quote request as JSON instead of posting it")
-	cmd.Flags().StringVar(&nonce, "nonce", "", "Use this hex nonce instead of fetching one from the IMDS")
+	cmd.Flags().StringVar(&nonce, "nonce", "", "Quote over this hex nonce instead of a challenge's")
 	_ = cmd.MarkFlagRequired("stage")
 	return cmd
 }

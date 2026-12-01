@@ -233,12 +233,14 @@ image's layers in its registry and `vm-manager layers verify` checks them as a n
 
 ## Attestation
 
-The guest proves its integrity to vm-manager over the IMDS, twice per boot. `GET
-/attest/nonce` returns a 32-byte nonce valid for 5 minutes and one use; `POST /attest/quote`
-carries `{stage, nonce, ak_pub, ek_pub, quote, signature, pcrs: {sha256: {...}}, event_log,
-userspace_log}`. The verifier (`internal/attest`) judges every quote; nothing turns it off. It
-checks the signature over the quote with the attestation key, the nonce, that the quoted
-PCR digest matches the PCR values sent, and then the values:
+The guest proves its integrity to vm-manager over the IMDS, twice per boot. `POST
+/attest/challenge` with `{ak_pub}` answers `{credential_blob, encrypted_secret}`: a 32-byte
+nonce, valid for 5 minutes and one use, sealed for that attestation key under the VM's
+endorsement key (`TPM2_MakeCredential`); `POST /attest/quote` carries `{stage, nonce, ak_pub,
+quote, signature, pcrs: {sha256: {...}}, event_log, userspace_log}`. The verifier
+(`internal/attest`) judges every quote; nothing turns it off. It checks that the attestation
+key is certified, the signature over the quote with it, the nonce, that the quoted PCR digest
+matches the PCR values sent, and then the values:
 
 | PCR | Compared against | Meaning |
 |---|---|---|
@@ -250,9 +252,14 @@ PCR digest matches the PCR values sent, and then the values:
 | 15 (ready stage; required when `policy.json` has `"pcr15": "layer-certificates"`, which every image of this repository sets) | replay of `userspace_log`, every record bound to its word (sha256 of a `machine-id:`, `file-system:` or `layer-certificate:` word, anything else rejected); its `layer-certificate:<sha256>` words against the VM's `layer_certificates`, in order | the installation layer certificates the initrd enrolled, exactly those served |
 | 1, 5 | recorded, not compared | SMBIOS tables with per-VM credentials, the boot entry, the GPT with per-install UUIDs |
 
-The attestation key is pinned per VM on the first verified initrd quote (trust on first
-use: vm-manager created the VM and its vTPM moments earlier), kept in the VM's record so a
-restarted vm-manager pins it again; a later quote from a different key is rejected. Only
+Every attestation key is certified against the VM's own endorsement key (EK), the first
+quote of the VM's first boot included. vm-manager reads the EK from the VM's vTPM itself
+before the VM's first QEMU starts (`get_vm` shows it as `endorsementKey`), and the guest
+recovers a challenge's nonce only with `TPM2_ActivateCredential` in the vTPM that holds that
+EK, with the attestation key loaded: a quote by a key of another TPM, another VM's included,
+or by a key the nonce was not sealed for is rejected. The certified key of the first verified
+initrd quote is pinned per VM, kept in the VM's record so a restarted vm-manager pins it
+again; a later quote from a different key is rejected. Only
 a verified initrd quote releases `/user-data`, for every VM; the ready stage is what makes
 the boot `ready`. `get_vm_attestation` shows both verdicts, the PCRs quoted and whether
 user-data was released.
@@ -520,8 +527,7 @@ VMs as transient systemd units so that they survive vm-manager restarts, and
 multi-version publishing of the Kubernetes sysext directory.
 
 Follow-ups outside the prototype, in the order they are likely to matter: the CAPI
-infrastructure provider or cluster-manager glue that maps Machines to `create_vm`; a PCR 12
-prediction so the command-line addition is covered by the policy; EK-certified attestation
-keys; a tap/bridge network backend; the host-side pre-install fast path
+infrastructure provider or cluster-manager glue that maps Machines to `create_vm`; a
+tap/bridge network backend; the host-side pre-install fast path
 (`systemd-repart` from the same definitions, skipping the installer boot); a multi
 control plane endpoint (kube-vip on a reserved network address).

@@ -1,7 +1,21 @@
 // Package attest is the imds.Attestor that verifies guest TPM quotes: it
-// issues nonces (internal/nonce), checks each quote cryptographically with
-// internal/tpmquote, pins the attestation key of a VM on its first verified
-// initrd quote and compares the PCRs against the image's policy.
+// seals a nonce for each attestation key a guest names under the VM's
+// endorsement key (internal/nonce, tpmquote.MakeCredential), checks each
+// quote cryptographically with internal/tpmquote, pins the attestation key
+// of a VM on its first verified initrd quote and compares the PCRs against
+// the image's policy.
+//
+// # Certified attestation key
+//
+// A quote counts only when its attestation key (AK) is certified against
+// the VM's own endorsement key (EK), the first quote of the VM's first boot
+// included. Challenge seals a fresh nonce for the AK the guest names under
+// the EK vm-manager read from the VM's vTPM before the guest first ran
+// (EndorsementKeyProvider): only that vTPM recovers the nonce, through
+// TPM2_ActivateCredential, and only while that AK is loaded in it. A quote
+// over the nonce signed by that AK therefore comes from the VM's own vTPM;
+// a key of another TPM, another VM's included, or of software never learns
+// a nonce it could quote over.
 //
 // # Verification order
 //
@@ -9,18 +23,19 @@
 // QuoteResult.Message (expected and observed values included, nothing
 // secret):
 //
-//  1. the nonce was issued to this VM, is unexpired and unused;
+//  1. the nonce was issued to this VM (Challenge), is unexpired and unused;
 //  2. the VM's image has a policy (PolicyProvider);
 //  3. quote, signature and ak_pub parse; the AK is a fixed, restricted
-//     signing key (tpmquote.Parse);
+//     signing key (tpmquote.Parse) and the key the nonce was sealed for,
+//     certified against the VM's EK;
 //  4. the signature verifies with ak_pub, the qualifying data is the nonce,
 //     the sha256 bank sent reproduces the quoted PCR digest and covers the
 //     PCRs the stage needs (0-7, 11, 12, 13; plus 15 at ready when the
 //     image's policy says it measures layer certificates,
 //     Policy.RequiredPCRs);
-//  5. the AK equals the one pinned for this VM (trust on first use: the
-//     first verified initrd quote enrolls it; a ready quote without an
-//     enrolled AK is rejected);
+//  5. the AK equals the one pinned for this VM (the first verified initrd
+//     quote, certified as every quote is, enrolls it; a ready quote without
+//     an enrolled AK is rejected);
 //  6. PCR 11 equals the policy's value for the stage's phase path;
 //  7. PCRs 0, 2-4, 6 and 7 equal the golden values (PCR 1 and 5 differ per
 //     VM, see goldenFirmwarePCRs; they are quoted and recorded, not
@@ -84,6 +99,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/giantswarm/vm-manager/internal/apierr"
 	"github.com/giantswarm/vm-manager/internal/imds"
 	"github.com/giantswarm/vm-manager/internal/nonce"
 	"github.com/giantswarm/vm-manager/internal/tpmquote"
@@ -104,9 +120,25 @@ func (f PolicyProviderFunc) PolicyFor(ctx context.Context, vmID string) (Policy,
 	return f(ctx, vmID)
 }
 
-// Options configure a Verifier; Policies is required.
+// EndorsementKeyProvider hands the verifier a VM's endorsement key, the
+// TPMT_PUBLIC vm-manager read from the VM's vTPM before the guest first ran
+// (internal/tpm Manager.EndorsementKey). An error fails the challenge.
+type EndorsementKeyProvider interface {
+	EndorsementKey(ctx context.Context, vmID string) ([]byte, error)
+}
+
+// EndorsementKeyFunc adapts a function to EndorsementKeyProvider.
+type EndorsementKeyFunc func(ctx context.Context, vmID string) ([]byte, error)
+
+// EndorsementKey implements EndorsementKeyProvider.
+func (f EndorsementKeyFunc) EndorsementKey(ctx context.Context, vmID string) ([]byte, error) {
+	return f(ctx, vmID)
+}
+
+// Options configure a Verifier; Policies and EndorsementKeys are required.
 type Options struct {
-	Policies PolicyProvider
+	Policies        PolicyProvider
+	EndorsementKeys EndorsementKeyProvider
 	// Firmware is the build of the firmware code image VMs boot with, named
 	// in a golden mismatch against the policy's GoldenFirmware; nil when
 	// unknown.
@@ -139,6 +171,14 @@ type Result struct {
 // one enrolled for the VM.
 const pinMismatch = "ak %s is not the key enrolled for this vm (%s)"
 
+// Certified follows the AK in the verdict of every quote that passed: the
+// key was certified against the VM's endorsement key.
+const Certified = "certified against the vm's ek"
+
+// uncertified is the rejection for a quote signed by another key than the
+// one its nonce was sealed for.
+const uncertified = "ak %s is not certified against this vm's endorsement key: its nonce was sealed for ak %s"
+
 // Verifier implements imds.Attestor.
 type Verifier struct {
 	opts   Options
@@ -162,6 +202,9 @@ type vmState struct {
 func New(opts Options) (*Verifier, error) {
 	if opts.Policies == nil {
 		return nil, errors.New("attest: Options.Policies is required")
+	}
+	if opts.EndorsementKeys == nil {
+		return nil, errors.New("attest: Options.EndorsementKeys is required")
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -191,9 +234,32 @@ func NewRecorder(opts Options) (*Recorder, error) {
 	return &Recorder{Verifier: v}, nil
 }
 
-// Nonce implements imds.Attestor.
-func (v *Verifier) Nonce(_ context.Context, vmID string) (string, error) {
-	return v.nonces.Issue(vmID)
+// Challenge implements imds.Attestor: a fresh nonce issued for the AK
+// akPub, sealed for it under the VM's EK (tpmquote.MakeCredential). A key
+// that is no attestation key (tpmquote.ParseAK) is refused with
+// apierr.ErrInvalid; a VM without an EK fails the challenge.
+func (v *Verifier) Challenge(ctx context.Context, vmID string, akPub []byte) (imds.Challenge, error) {
+	ak, err := tpmquote.ParseAK(akPub)
+	if err != nil {
+		return imds.Challenge{}, fmt.Errorf("%w: ak_pub: %v", apierr.ErrInvalid, err)
+	}
+	ek, err := v.opts.EndorsementKeys.EndorsementKey(ctx, vmID)
+	if err != nil {
+		return imds.Challenge{}, fmt.Errorf("endorsement key of vm %s: %w", vmID, err)
+	}
+	nonce, err := v.nonces.Issue(vmID, tpmquote.Fingerprint(ak))
+	if err != nil {
+		return imds.Challenge{}, err
+	}
+	secret, err := hex.DecodeString(nonce)
+	if err != nil {
+		return imds.Challenge{}, err
+	}
+	blob, encrypted, err := tpmquote.MakeCredential(ek, ak, secret)
+	if err != nil {
+		return imds.Challenge{}, fmt.Errorf("credential for vm %s: %w", vmID, err)
+	}
+	return imds.Challenge{CredentialBlob: blob, EncryptedSecret: encrypted}, nil
 }
 
 // SubmitQuote implements imds.Attestor; see the package documentation for
@@ -208,7 +274,8 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 		return imds.QuoteResult{Message: res.Message}, nil
 	}
 
-	if !v.nonces.Consume(vmID, req.Nonce) {
+	certified, ok := v.nonces.Consume(vmID, req.Nonce)
+	if !ok {
 		return reject("unknown or expired nonce")
 	}
 	if !req.Stage.Valid() {
@@ -227,6 +294,9 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 		return reject("quote: %v", err)
 	}
 	res.AKFingerprint = q.AKFingerprint
+	if q.AKFingerprint != certified {
+		return reject(uncertified, short(q.AKFingerprint), short(certified))
+	}
 	if err := tpmquote.VerifySignature(q); err != nil {
 		return reject("signature: %v", err)
 	}
@@ -334,7 +404,7 @@ func (v *Verifier) SubmitQuote(ctx context.Context, vmID string, req imds.QuoteR
 	if v.recording {
 		verdict = "recorded"
 	}
-	res.Message = fmt.Sprintf("%s: ak %s, pcr 11 phase %s", verdict, short(q.AKFingerprint), phase)
+	res.Message = fmt.Sprintf("%s: ak %s %s, pcr 11 phase %s", verdict, short(q.AKFingerprint), Certified, phase)
 	res.Message += ", " + kc.summary()
 	if sysext != "" {
 		res.Message += ", pcr 13 " + sysext
@@ -433,7 +503,8 @@ func (v *Verifier) pinned(vmID string) (string, bool) {
 }
 
 // enroll checks the pin under the lock a verified quote is recorded under:
-// an initrd quote enrolls the first AK, every quote must match the pin.
+// an initrd quote enrolls the first AK, certified as every AK is, and every
+// quote must match the pin.
 func (v *Verifier) enroll(vmID string, stage imds.Stage, fingerprint string) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -441,7 +512,7 @@ func (v *Verifier) enroll(vmID string, stage imds.Stage, fingerprint string) boo
 	switch {
 	case st.ak == "" && stage == imds.StageInitrd:
 		st.ak = fingerprint
-		v.log.Info("attestation key enrolled on first use", "vm", vmID, "ak", fingerprint)
+		v.log.Info("attestation key enrolled", "vm", vmID, "ak", fingerprint)
 		return true
 	case st.ak == "":
 		return false

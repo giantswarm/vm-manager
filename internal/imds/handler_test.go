@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -49,16 +50,19 @@ func (f *fakeResolver) release(ip netip.Addr) {
 	f.instances[ip] = inst
 }
 
-// fakeAttestor answers with a fixed nonce and a scripted verdict.
+// fakeAttestor answers with a fixed nonce in the clear and a scripted
+// verdict, and records the ak_pub it was challenged for.
 type fakeAttestor struct {
 	nonce    string
 	verified bool
 	err      error
 	got      QuoteRequest
+	akPub    []byte
 }
 
-func (f *fakeAttestor) Nonce(_ context.Context, _ string) (string, error) {
-	return f.nonce, f.err
+func (f *fakeAttestor) Challenge(_ context.Context, _ string, akPub []byte) (Challenge, error) {
+	f.akPub = akPub
+	return Challenge{CredentialBlob: []byte(f.nonce), EncryptedSecret: []byte("sealed")}, f.err
 }
 
 func (f *fakeAttestor) SubmitQuote(_ context.Context, _ string, req QuoteRequest) (QuoteResult, error) {
@@ -197,10 +201,13 @@ func TestHandlerPlainKeys(t *testing.T) {
 
 func TestHandlerUnknownClientIsForbidden(t *testing.T) {
 	f := newFixture(t, testInstance())
-	for _, path := range []string{"/hostname", "/user-data", "/attest/nonce", "/sysupdate/base/SHA256SUMS", "/nope"} {
+	for _, path := range []string{"/hostname", "/user-data", "/sysupdate/base/SHA256SUMS", "/nope"} {
 		rec := f.do(t, http.MethodGet, path, "", unknownAddr)
 		assert.Equal(t, http.StatusForbidden, rec.Code, path)
 	}
+	rec := f.do(t, http.MethodPost, "/attest/challenge", `{"ak_pub":"YQ=="}`, unknownAddr)
+	assert.Equal(t, http.StatusForbidden, rec.Code, "/attest/challenge")
+	assert.Nil(t, f.attestor.akPub, "an unknown client is never challenged")
 
 	t.Run("x-forwarded-for is ignored", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, BasePath+"/hostname", nil)
@@ -220,11 +227,11 @@ func TestHandlerUnknownClientIsForbidden(t *testing.T) {
 func TestHandlerMethodNotAllowed(t *testing.T) {
 	f := newFixture(t, testInstance())
 	for path, method := range map[string]string{
-		"/hostname":     http.MethodPost,
-		"/user-data":    http.MethodPut,
-		"/attest/nonce": http.MethodPost,
-		"/attest/quote": http.MethodGet,
-		"/report":       http.MethodGet,
+		"/hostname":         http.MethodPost,
+		"/user-data":        http.MethodPut,
+		"/attest/challenge": http.MethodGet,
+		"/attest/quote":     http.MethodGet,
+		"/report":           http.MethodGet,
 	} {
 		rec := f.do(t, method, path, "", "")
 		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, method+" "+path)
@@ -282,15 +289,33 @@ func quoteJSON(t *testing.T, stage Stage, nonce string) string {
 }
 
 func TestHandlerAttest(t *testing.T) {
-	t.Run("nonce", func(t *testing.T) {
+	t.Run("challenge", func(t *testing.T) {
 		f := newFixture(t, testInstance())
-		rec := f.do(t, http.MethodGet, "/attest/nonce", "", "")
+		rec := f.do(t, http.MethodPost, "/attest/challenge", `{"ak_pub":"YWs="}`, "")
 		assert.Equal(t, http.StatusOK, rec.Code)
-		assert.Equal(t, f.attestor.nonce, rec.Body.String())
+		assert.Equal(t, applicationJSON, rec.Header().Get("Content-Type"))
+		assert.Equal(t, []byte("ak"), f.attestor.akPub, "the attestor is asked for the key the guest named")
+		var ch Challenge
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ch))
+		assert.Equal(t, []byte(f.attestor.nonce), ch.CredentialBlob)
+		assert.Equal(t, []byte("sealed"), ch.EncryptedSecret)
+		assert.Contains(t, rec.Body.String(), `"credential_blob":`)
+		assert.Contains(t, rec.Body.String(), `"encrypted_secret":`)
+
+		for body, why := range map[string]string{"": "no body", "{": "not json", "{}": "no ak_pub", `{"ak_pub":"!"}`: "ak_pub not base64"} {
+			rec = f.do(t, http.MethodPost, "/attest/challenge", body, "")
+			assert.Equal(t, http.StatusBadRequest, rec.Code, why)
+		}
+
+		f.attestor.err = fmt.Errorf("%w: ak_pub: unrestricted", apierr.ErrInvalid)
+		rec = f.do(t, http.MethodPost, "/attest/challenge", `{"ak_pub":"YWs="}`, "")
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "ak_pub: unrestricted", "the guest learns why its key was refused")
 
 		f.attestor.err = errors.New("tpm down")
-		rec = f.do(t, http.MethodGet, "/attest/nonce", "", "")
+		rec = f.do(t, http.MethodPost, "/attest/challenge", `{"ak_pub":"YWs="}`, "")
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "tpm down", "internals stay in the log")
 	})
 
 	tests := []struct {

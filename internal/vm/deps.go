@@ -53,6 +53,10 @@ type Instance interface {
 // TPMManager starts swtpm processes (tpm.Manager through TPM).
 type TPMManager interface {
 	Start(ctx context.Context, cfg tpm.Config) (TPMInstance, error)
+	// EndorsementKey reads the TPMT_PUBLIC of the endorsement key of the
+	// vTPM behind cfg with no client attached, swtpm ended again when it
+	// returns.
+	EndorsementKey(ctx context.Context, cfg tpm.Config) ([]byte, error)
 	// Attach picks up the swtpm an earlier vm-manager started; the errors
 	// are those of Runtime.Attach.
 	Attach(ctx context.Context, cfg tpm.Config, h proc.Handle) (TPMInstance, error)

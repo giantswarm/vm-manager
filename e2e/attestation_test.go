@@ -337,8 +337,8 @@ func getAttestation(ctx context.Context, t *testing.T, m *mcpClient, id string) 
 }
 
 // assertVerified checks a ready VM's attestation: both stages verified by
-// the same key, each verdict naming the key and the PCR 11 phase path of its
-// stage, user-data released, the golden PCRs and PCR 15 quoted at ready, and
+// the same key, certified against the VM's endorsement key, each verdict
+// naming the key and the PCR 11 phase path of its stage, user-data released, the golden PCRs and PCR 15 quoted at ready, and
 // the layer certificates measured into PCR 15 the served ones (digests).
 func assertVerified(t *testing.T, att vm.Attestation, layerCertificates ...string) {
 	t.Helper()
@@ -351,9 +351,10 @@ func assertVerified(t *testing.T, att vm.Attestation, layerCertificates ...strin
 	assert.NotNil(t, att.NonceIssuedAt)
 	require.NotEmpty(t, att.Initrd.AKFingerprint, "the verifier records the attestation key")
 	assert.Equal(t, att.Initrd.AKFingerprint, att.Ready.AKFingerprint, "one key per VM, pinned at initrd")
-	assert.Contains(t, att.Initrd.Message, "verified: ak "+att.Initrd.AKFingerprint[:16], "the verdict names the key")
+	assert.Contains(t, att.Initrd.Message, "verified: ak "+att.Initrd.AKFingerprint[:16]+" "+attest.Certified, "the verdict names the key, certified against the vm's endorsement key")
 	assert.Contains(t, att.Initrd.Message, "pcr 11 phase "+attest.PhaseInitrd, "the initrd quote covers the enter-initrd phase alone")
 	assert.Contains(t, att.Ready.Message, "pcr 11 phase "+attest.PhaseReady, "the ready quote covers the full phase path")
+	assert.Contains(t, att.Ready.Message, attest.Certified, "the ready quote's key is certified too")
 	assert.True(t, att.Ready.At.After(att.Initrd.At), "the ready quote follows the initrd quote")
 	for _, index := range attest.GoldenIndexes {
 		assert.Len(t, att.Ready.PCRs[index], 64, "ready quote carries PCR %d", index)
