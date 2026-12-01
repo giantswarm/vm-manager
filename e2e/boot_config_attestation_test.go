@@ -89,8 +89,9 @@ func TestBootConfigAttestation(t *testing.T) {
 		assert.True(t, deleted.Deleted)
 	}
 	// refused reboots the VM and requires the next boot refused at its
-	// initrd quote with a verdict that starts with prefix.
-	refused := func(t *testing.T, v vm.VM, prefix string) {
+	// initrd quote with a verdict that starts with prefix and contains
+	// every part.
+	refused := func(t *testing.T, v vm.VM, prefix string, parts ...string) {
 		t.Helper()
 		require.NotNil(t, v.BootedAt)
 		before := *v.BootedAt
@@ -99,6 +100,9 @@ func TestBootConfigAttestation(t *testing.T) {
 		require.NotNil(t, v.BootedAt)
 		assert.True(t, v.BootedAt.After(before), "the refused boot is the one after the change")
 		assert.True(t, strings.HasPrefix(v.LastError, "initrd attestation rejected: "+prefix), "get_vm names the rejection: %q", v.LastError)
+		for _, p := range parts {
+			assert.Contains(t, v.LastError, p)
+		}
 		att := getAttestation(ctx, t, m, v.ID)
 		require.NotNil(t, att.Initrd)
 		assert.False(t, att.Initrd.Verified)
@@ -145,7 +149,8 @@ func TestBootConfigAttestation(t *testing.T) {
 		t.Logf("as root: %s", out)
 		option, _, _ := strings.Cut(out, "\n")
 		require.True(t, strings.HasPrefix(option, "Boot"), "the option BootOrder starts with: %q", out)
-		refused(t, v, bootConfigChanged+option+" changed")
+		// The firmware may have written BootOrder again too.
+		refused(t, v, bootConfigChanged, option+" changed")
 	})
 
 	t.Run("a retyped partition refuses the next boot", func(t *testing.T) {
@@ -153,7 +158,7 @@ func TestBootConfigAttestation(t *testing.T) {
 		t.Cleanup(func() { remove(t, v.ID) })
 		out := g.sh(ctx, `p=$(findmnt -no SOURCE /boot) && d=${p%%[0-9]*} && `+
 			`slot=$(sfdisk -d "$d" | grep 'name="_empty"' | grep -i 'type=4F68BCE3' | cut -d' ' -f1) && `+
-			`sfdisk --part-type "$d" "${slot#$d}" `+linuxGeneric+` && sync && sfdisk -d "$d" | grep "$slot"`)
+			`sfdisk --no-reread --no-tell-kernel --part-type "$d" "${slot#$d}" `+linuxGeneric+` && sync && sfdisk -d "$d" | grep "$slot"`)
 		t.Logf("as root: %s", out)
 		refused(t, v, `pcr 5: the partition table holds a partition of type `+strings.ToLower(linuxGeneric)+` ("_empty"), which the image does not define`)
 	})
