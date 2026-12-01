@@ -112,6 +112,11 @@ func TestReplayBootConfigBindsEvents(t *testing.T) {
 	bc, err := replay(quotetest.BootConfig("giantswarm-vm-base_0.1.0")...)
 	require.NoError(t, err)
 	require.NoError(t, bc.check(testImage))
+	retried, err := replay(append(quotetest.BootConfig("giantswarm-vm-base_0.1.0"),
+		quotetest.Action("Exit Boot Services Invocation"), quotetest.Action("Exit Boot Services Returned with Failure"),
+		quotetest.Action("Exit Boot Services Invocation"), quotetest.Action("Exit Boot Services Returned with Success"))...)
+	require.NoError(t, err, "the kernel's EFI stub calls ExitBootServices again after a failure")
+	assert.Equal(t, bc.entries, retried.entries)
 	loaderConf := sha256.Sum256([]byte(quotetest.LoaderConf))
 	assert.Equal(t, LoaderConf+"="+hex.EncodeToString(loaderConf[:]), bc.entries[len(bc.entries)-1])
 
@@ -138,7 +143,7 @@ func TestReplayBootConfigBindsEvents(t *testing.T) {
 		"a second partition table":                {with(-1, quotetest.GPTEvent()), "pcr 5: the firmware event log has 2 partition tables, a boot from the vm's disk one"},
 		"no partition table":                      {with(10, quotetest.Action("Exit Boot Services Invocation")), "pcr 5: the firmware event log has 0 partition tables, a boot from the vm's disk one"},
 		"another pcr 5 tag":                       {with(11, quotetest.Tagged(5, quotetest.TagSMBIOSType1, "smbios:type1", nil)), "pcr 5: firmware event 12: a tagged event 0xd5cb7cbc, which no boot vm-manager starts measures into pcr 5"},
-		"a failed ExitBootServices":               {with(13, quotetest.Action("Exit Boot Services Returned with Failure")), `pcr 5: firmware event 14: the action "Exit Boot Services Returned with Failure", which a boot vm-manager starts does not measure into pcr 5`},
+		"another action":                          {with(13, quotetest.Action("Calling EFI Application from Boot Option")), `pcr 5: firmware event 14: the action "Calling EFI Application from Boot Option", which a boot vm-manager starts does not measure into pcr 5`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := replay(tc.events...)

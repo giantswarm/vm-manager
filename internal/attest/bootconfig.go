@@ -44,8 +44,10 @@ const (
 const LoaderConf = "loader.conf"
 
 // exitBootServices are the EV_EFI_ACTION strings the firmware logs into PCR
-// 5 around ExitBootServices when it succeeds.
-var exitBootServices = []string{"Exit Boot Services Invocation", "Exit Boot Services Returned with Success"}
+// 5 around each ExitBootServices call. The kernel's EFI stub calls it again
+// when the first call fails on a memory map that changed in between, which
+// logs a failure before the success.
+var exitBootServices = []string{"Exit Boot Services Invocation", "Exit Boot Services Returned with Failure", "Exit Boot Services Returned with Success"}
 
 // bootVariable is the name of a boot variable the firmware measures into
 // PCR 1.
