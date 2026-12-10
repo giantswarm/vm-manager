@@ -2,7 +2,7 @@ module github.com/giantswarm/vm-manager
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/containerd/go-dmverity v0.1.0
