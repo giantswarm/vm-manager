@@ -45,7 +45,7 @@ require (
 	google.golang.org/grpc v1.85.1
 	gvisor.dev/gvisor v0.0.0-20261005183124-7d7fec1ac6f4
 	k8s.io/kubelet v0.37.4
-	oras.land/oras-go/v2 v2.7.0
+	oras.land/oras-go/v2 v2.7.1
 )
 
 require (
