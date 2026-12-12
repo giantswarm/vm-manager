@@ -8,7 +8,7 @@ require (
 	github.com/containerd/go-dmverity v0.1.0
 	github.com/containers/gvisor-tap-vsock v0.9.1
 	github.com/elastic/go-seccomp-bpf v1.6.0
-	github.com/giantswarm/mcp-oauth v1.25.0
+	github.com/giantswarm/mcp-oauth v1.34.0
 	github.com/giantswarm/mcp-toolkit v0.21.0
 	github.com/giantswarm/mcp-toolkit/telemetry v0.3.0
 	github.com/go-jose/go-jose/v4 v4.1.9
@@ -40,7 +40,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/crypto v0.61.0
-	golang.org/x/net v0.64.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.85.1
 	gvisor.dev/gvisor v0.0.0-20261005183124-7d7fec1ac6f4
