@@ -113,7 +113,7 @@ the environment variable named in `vm-manager serve --help`, for example
 # /etc/vm-manager/env
 VM_MANAGER_NETWORK_SUBNET=192.168.127.0/24
 VM_MANAGER_BOOT_TIMEOUT=6m
-# Required: the identity provider, see README "Identity". serve does not start without it.
+# Required: the identity provider, see docs/identity.md. serve does not start without it.
 VM_MANAGER_OAUTH_BASE_URL=http://127.0.0.1:8080
 DEX_ISSUER_URL=https://dex.example.com
 DEX_CLIENT_ID=agent-platform
@@ -227,7 +227,7 @@ curl -s -H "$T" -X DELETE $API/vms/$ID -o /dev/null -w '%{http_code}\n'
 A VM meant for a Kubernetes cluster gets `kubernetes_version` (the sysext version the
 guest pulls at boot; default: the newest the image offers) and `user_data`, the CAPI
 bootstrap Secret as Ignition JSON, released to the guest only after a verified initrd
-quote. The [README](../README.md) "VM lifecycle" and "Attestation" sections describe the
+quote. [vm-lifecycle.md](vm-lifecycle.md) and [attestation.md](attestation.md) describe the
 boot; `e2e/kubernetes_cluster_test.go` is a complete control plane plus worker through
 the API.
 
@@ -298,8 +298,8 @@ firmware update on the host) needs `image golden` again.
 [agent-platform](https://github.com/giantswarm/agent-platform) meta chart installs as
 `components.vm-manager` (off by default; a node with KVM is the prerequisite). Released by
 the generated CircleCI pipeline on every release tag: the image
-`gsoci.azurecr.io/giantswarm/vm-manager:<version>` (Ubuntu 26.04's QEMU, swtpm and OVMF next
-to the binary, x86-64), the chart `oci://gsoci.azurecr.io/charts/giantswarm/vm-manager:<version>`
+`gsoci.azurecr.io/giantswarm/vm-manager:<version>` (Ubuntu 26.04's QEMU and swtpm and the OVMF of the
+Giant Swarm EDK2 line next to the binary, x86-64), the chart `oci://gsoci.azurecr.io/charts/giantswarm/vm-manager:<version>`
 in the giantswarm catalog, and the guest image the pod boots as the OCI artifact
 `gsoci.azurecr.io/giantswarm/vm-manager-guest-image:<version>`.
 
@@ -452,8 +452,4 @@ no `ephemeral-storage` request or limit.
   managed, even if the process is alive.
 - One host per vm-manager; nothing schedules across hosts. The virtual network is
   userspace: hundreds of Mbit/s, IPv4 only, no UDP or ICMP from the host into the network.
-- `publish-sysupdate` keeps only the last published Kubernetes version in `SHA256SUMS`
-  (above).
 - A Kubernetes version change applies on the next boot of a VM, never to a running node.
-- The Prometheus endpoint is unauthenticated by design; firewall it or turn it off where
-  that matters.

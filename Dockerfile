@@ -13,7 +13,7 @@
 # reproducible SMM, Secure Boot and TPM 2.0 build published as an OCI
 # artifact, pinned by tag and digest and checked against both
 # (firmware/README.md). PCR 0 measures it, so another build invalidates every
-# recorded golden value (README.md, Attestation). Renovate proposes each new
+# recorded golden value (docs/attestation.md). Renovate proposes each new
 # release of the line with its digest as its own pull request.
 FROM ubuntu:26.04 AS firmware
 RUN apt-get update \
