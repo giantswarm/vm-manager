@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img">
+  <title>vm-manager</title>
+  <!-- The letter V, its corners rounded by a stroke of its own colour. -->
+  <path d="M17.9,24.0 L159.4,24.0 L256.0,279.1 L352.6,24.0 L494.1,24.0 L318.4,488.0 L193.6,488.0 Z" fill="#0e2151" stroke="#0e2151" stroke-width="22" stroke-linejoin="round"/>
+  <!-- The stitch: a dashed outline inside the letter, a machine within the machine. -->
+  <path d="M23.3,27.7 L156.8,27.7 L256.0,289.6 L355.2,27.7 L488.7,27.7 L315.8,484.3 L196.2,484.3 Z" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" pathLength="1914" stroke-dasharray="39.3 26.7" stroke-dashoffset="4.06"/>
+</svg>
