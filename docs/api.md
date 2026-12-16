@@ -12,7 +12,8 @@ The same operations are exposed twice from one process:
   says what to call first; the read-only, destructive, idempotent and open-world
   annotations, set on every tool, say whether it writes; and the server's instructions
   tell a model the call order (`get_host` first, then images and a network, then
-  `create_vm`).
+  `create_vm`). The server's icon (`serverInfo.icons`) is the vm-manager logo, a light and a
+  dark variant, which muster shows for the server.
 
 Both surfaces call the same service and return the same JSON. Every request but the
 probes needs a bearer token ([identity.md](identity.md)).

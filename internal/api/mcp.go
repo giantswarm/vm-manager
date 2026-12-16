@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 
-	brandmcpgo "github.com/giantswarm/mcp-toolkit/brand/mcpgo"
 	tooldescmcpgo "github.com/giantswarm/mcp-toolkit/tooldesc/mcpgo"
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -15,6 +14,7 @@ import (
 	"github.com/giantswarm/vm-manager/internal/host"
 	"github.com/giantswarm/vm-manager/internal/images"
 	"github.com/giantswarm/vm-manager/internal/layercert"
+	"github.com/giantswarm/vm-manager/internal/logo"
 	"github.com/giantswarm/vm-manager/internal/metrics"
 	"github.com/giantswarm/vm-manager/internal/vm"
 )
@@ -155,7 +155,7 @@ func NewMCPServer(svc Services, build buildinfo.Info) *mcpserver.MCPServer {
 	opts := append(tracingOptions(),
 		mcpserver.WithToolCapabilities(false),
 		mcpserver.WithInstructions(fmt.Sprintf(instructionsFormat, svc.defaultNetwork())),
-		brandmcpgo.WithGiantSwarmIcon(),
+		logo.WithIcons(),
 	)
 	s := mcpserver.NewMCPServer("vm-manager", build.Version, opts...)
 	t := &tools{svc: svc, build: build}
