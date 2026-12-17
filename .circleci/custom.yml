@@ -50,7 +50,7 @@ commands:
         description: cosign release to install.
         type: string
         # repo: sigstore/cosign
-        default: "v3.1.6"
+        default: "v3.1.7"
     steps:
       - run:
           name: Install cosign << parameters.version >>
