@@ -134,6 +134,15 @@ metrics:
 mcp:
   # -- MCP endpoint path (the REST API is always served).
   path: /mcp
+  # -- Host header values the server is reached by (MCP_ALLOWED_HOSTS). Empty:
+  # only a request on a loopback listener has its Host checked. With any
+  # listed, every request's Host must be one of them or a loopback host, the
+  # Service name muster calls included.
+  allowedHosts: []  # @schema item: string
+  # -- Browser origins trusted for cross-origin MCP requests
+  # (MCP_ALLOWED_ORIGINS), each scheme://host[:port]. Empty: a browser request
+  # from another origin is refused.
+  allowedOrigins: []  # @schema item: string
 
 # vm-manager is an OAuth 2.1 resource server (mcp-oauth), always: the MCP
 # endpoint, the REST API and the exposition require a bearer token the

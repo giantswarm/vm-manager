@@ -56,6 +56,8 @@ chart installs it as `components.vm-manager`.
 | metrics.existingSecretKey | string | `"token"` | Key of the scrape token in `metrics.existingSecret`. |
 | metrics.guestSeriesLimit | int | `1000` | Series kept per VM from one systemd-report upload, 1 to 1000: the guests' series are tenant data, so the limit can be lowered, never raised. |
 | mcp.path | string | `"/mcp"` | MCP endpoint path (the REST API is always served). |
+| mcp.allowedHosts | list | `[]` | Host header values the server is reached by (MCP_ALLOWED_HOSTS). Empty: only a request on a loopback listener has its Host checked. With any listed, every request's Host must be one of them or a loopback host, the Service name muster calls included. |
+| mcp.allowedOrigins | list | `[]` | Browser origins trusted for cross-origin MCP requests (MCP_ALLOWED_ORIGINS), each scheme://host[:port]. Empty: a browser request from another origin is refused. |
 | oauth.baseURL | string | `""` | Public base URL of this server: the issuer of its own OAuth metadata (https, or http on loopback). Empty derives `https://<fullname>.<global.domain>` when `global.domain` is set. |
 | oauth.provider | string | `"dex"` | Identity provider: `dex` or `google`. |
 | oauth.dex.issuerURL | string | `""` | Dex issuer URL. Empty falls back to `global.identity.issuerUrl`. |
