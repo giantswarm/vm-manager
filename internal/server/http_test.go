@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/giantswarm/mcp-toolkit/httpx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -201,4 +202,41 @@ func TestMCPBodyIsBounded(t *testing.T) {
 	assert.GreaterOrEqual(t, status, 400)
 	status, _ = do(t, http.MethodPost, ts.URL+"/mcp", `{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`, true)
 	assert.Equal(t, http.StatusOK, status)
+}
+
+// A browser request from a foreign origin is refused; one without an Origin,
+// from the server's own origin or from a trusted one passes. A proxy's Host
+// is admitted once listed.
+func TestMCPOriginPolicy(t *testing.T) {
+	svc := bareHost(t)
+	srv, err := newServer(Config{Addr: "127.0.0.1:0", Origins: httpx.OriginPolicy{
+		AllowedHosts:   []string{"mcp.example.com"},
+		TrustedOrigins: []string{"https://portal.example.com"},
+	}}, svc, api.NewMCPServer(svc, buildinfo.Info{Version: "test"}), staticAuth{}, quiet())
+	require.NoError(t, err)
+	for name, tc := range map[string]struct {
+		host, origin string
+		want         int
+	}{
+		"no origin":      {"mcp.example.com", "", http.StatusOK},
+		"own origin":     {"mcp.example.com", "https://mcp.example.com", http.StatusOK},
+		"trusted origin": {"mcp.example.com", "https://portal.example.com", http.StatusOK},
+		"foreign origin": {"mcp.example.com", "https://evil.example", http.StatusForbidden},
+		"unlisted host":  {"evil.example", "", http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", strings.NewReader(body))
+			r.Host = tc.host
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Accept", "application/json, text/event-stream")
+			r.Header.Set("Authorization", "Bearer "+testBearer)
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, r)
+			assert.Equal(t, tc.want, w.Code, w.Body.String())
+		})
+	}
 }

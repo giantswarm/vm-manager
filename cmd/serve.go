@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/giantswarm/mcp-toolkit/httpx"
 	"github.com/giantswarm/mcp-toolkit/telemetry/tracing"
 	"github.com/spf13/cobra"
 
@@ -283,7 +284,7 @@ func runServe(ctx context.Context, o *serveOptions) error {
 	reg.SetSource(c.vm)
 
 	svc := api.Services{Host: hostSvc, VM: c.vm, Images: c.images, Metrics: reg, DefaultNetwork: o.defaultNetwork}
-	cfg := server.Config{Addr: o.listen, MCPPath: o.mcpPath, OAuth: o.oauth()}
+	cfg := server.Config{Addr: o.listen, MCPPath: o.mcpPath, OAuth: o.oauth(), Origins: httpx.OriginPolicyFromEnv()}
 	if o.metricsEnabled {
 		cfg.Metrics = reg.Handler()
 		cfg.MetricsTokenFile = o.metricsTokenFile
