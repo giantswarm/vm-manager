@@ -11,8 +11,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/giantswarm/mcp-toolkit/telemetry/tracing"
 	mcpserver "github.com/mark3labs/mcp-go/server"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/giantswarm/vm-manager/internal/api"
 )
@@ -113,23 +113,13 @@ func newServer(cfg Config, svc api.Services, mcpSrv *mcpserver.MCPServer, auth a
 
 	s.http = &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           otelhttp.NewHandler(mux, "vm-manager", otelhttp.WithFilter(traced)),
+		Handler:           tracing.HTTPHandler(mux, "vm-manager"),
 		ReadHeaderTimeout: 10 * time.Second,
 		// No WriteTimeout: MCP streams and long VM operations outlive any
 		// fixed value.
 		IdleTimeout: 120 * time.Second,
 	}
 	return s, nil
-}
-
-// traced leaves the probes and the Prometheus exposition out of the traces:
-// they are called every few seconds and carry no caller.
-func traced(r *http.Request) bool {
-	switch r.URL.Path {
-	case "/healthz", "/readyz", "/metrics":
-		return false
-	}
-	return true
 }
 
 func ok(w http.ResponseWriter, _ *http.Request) {
