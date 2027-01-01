@@ -27,7 +27,7 @@ require (
 	github.com/opencontainers/runtime-spec v1.3.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
-	github.com/sigstore/protobuf-specs v0.5.3-0.20261223205345-fd8255b00789
+	github.com/sigstore/protobuf-specs v0.5.3-0.20270101214804-bb3557206623
 	github.com/sigstore/sigstore v1.11.4
 	github.com/sigstore/sigstore-go v1.4.2
 	github.com/sirupsen/logrus v1.10.2
